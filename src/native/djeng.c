@@ -1,0 +1,1058 @@
+/* CZ DJ audio engine: two decks (windowed-sinc resampling, loops, jumps), 3-band isolator EQ, resonant
+   filter, faders, crossfader, headphone cue, beat sync and a lookahead peak limiter. Tracks are 44.1 kHz;
+   the output is 48 kHz (PipeWire's clock), so the one resampling step is ours and PipeWire passes it through.
+   On Linux djeng_start() runs the audio in its own thread (mix + write to pw-cat's pipe, no Python
+   and no GIL); on the PC tests czdj.py calls djeng_mix() itself. The UI reads and writes the
+   DjDeck/DjMix fields directly and holds djeng_lock() while it swaps a deck's track. Build: build.sh (zig, aarch64 .so + PC dll). */
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <link.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sched.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+#ifdef _WIN32
+#define API __declspec(dllexport)
+#else
+#define API __attribute__((visibility("default")))
+#endif
+
+#define SR 44100.0                              /* the tracks (.pcm) */
+#define OSR 48000.0                             /* the output */
+#define MAXN 4096
+#define TAPS 24                                 /* resampler: 24-tap Kaiser windowed sinc, flat to 15 kHz, */
+#define HALF (TAPS / 2)                         /* -0.7 dB at 18 kHz, images and aliases below -85 dB */
+#define PH 128                                  /* kernel phases (linearly interpolated between) */
+#ifndef LIM_REL
+#define LIM_REL 0.25f                           /* limiter release (s) */
+#endif
+#ifndef LA
+#define LA 480                                  /* limiter lookahead: 10 ms (1 ms pumped the bass) */
+#endif
+
+typedef struct {
+    /* set by the UI */
+    const int16_t *pcm;
+    int64_t n;
+    double bpm, grid0, gain, tempo, nudge, sync_mult, loop_s, loop_e, jump;
+    int32_t playing, preview, sync, snap, loop_on, jump_req, pfl, ended;
+    float eq[3], filt, vol;
+    int32_t kill[3];
+    /* written by the engine */
+    double pos, rate_now, trim, ofs;            /* ofs: phase offset (beats) a nudge left behind */
+    float level, amp, g;
+    int32_t snap_n;                             /* set by the UI with snap: line up to this many beats (4: the bar);
+                                                   0.3.54: -2 = start on the cue when the master reaches its phase
+                                                   (silent until then), -1 = start now and keep this phase */
+    int32_t blip;                               /* 0.3.56, set by the UI: paused, play this many output frames from
+                                                   pos (the CDJ's pause sound); pos itself stays put */
+} DjDeck;
+
+typedef struct {
+    DjDeck d[2];
+    int32_t master, split;
+    float xf, lim, mlevel, busy;
+    float worst, gap;                           /* slowest mix (s), longest gap between writes (s) */
+    int32_t late;                               /* writes more than 45 ms apart: audible hitches */
+    int32_t cue_mst;                            /* the master goes to the headphones too (with the PFL decks) */
+    float pvol;                                 /* headphone volume 0..1 (USB phones and split cue's left) */
+    int32_t grace_ms;                           /* 0.3.56: a synced start pressed this late after the cue's
+                                                   phase plays at once (from just past the cue), in phase */
+    float mvol;                                 /* 0.3.66: master level knob 0..1 (gain mvol^2, after the
+                                                   limiter; the phones' master cue is not affected) */
+    float mlevel_l, mlevel_r;                   /* 0.3.76: written by the engine: the master's left and right
+                                                   peaks after mvol (before split cue puts the phones on the left) */
+    float comp_thr, comp_ratio, comp_att, comp_rel, comp_mk;    /* 0.3.85: dB, n:1, ms, ms, dB; ratio <= 1: off */
+    float comp_gr;                              /* written by the engine: the compressor's reduction, dB */
+    float spk_hp, spk_lo, spk_hi;              /* 0.3.86: low cut at 90 Hz (0 / 1), 120 Hz and 5 kHz shelves, dB */
+    float deck_db[2];                           /* 0.3.86: each deck's manual gain, dB (-12..12) */
+} DjMix;
+
+typedef struct { float b0, b1, b2, a1, a2; } Coef;
+typedef struct { float z1, z2; } St;
+
+typedef struct {
+    St lp[2][2], hp[2][2], mlp[2][2], mhp[2][2], ap[2], ft[2][2];  /* [stage][channel] */
+    Coef ft_c[2];
+    float ft_key;
+    int ft_on;
+    float g[3];                                 /* EQ band gains of the last block: changes ramp over a block */
+    int g_ok;
+    double bpos;                                /* 0.3.56: the pause sound's own read head, frames left, length */
+    int32_t bleft, btot;
+} Dsp;
+
+static Coef LP220, HP220, LP2600, HP2600, AP2600;
+static float kern[PH + 1][TAPS];                /* kern[p][j]: weight of frame k - HALF + 1 + j at fraction p / PH */
+/* lookahead limiter: the signal is delayed LA - 1 frames; the gain is the minimum needed over the last LA
+   frames (so it is down before a peak comes out), released over ~0.25 s, then averaged over LA frames
+   (so it moves smoothly: no clicks, no steps at block edges) */
+typedef struct {
+    float dl[LA][2], e[LA], sum, env;
+    float qv[LA]; int qi[LA], qh, qn, t;       /* running minimum of the needed gain: a monotonic deque */
+    int w;
+} Lim;
+static Lim lim_m, lim_p;
+static uint32_t rng = 0x9e3779b9u;
+static Dsp dsp[2];
+static float bufA[MAXN * 2], bufB[MAXN * 2], mst[MAXN * 2], cue[MAXN], cuew[MAXN];
+static int inited;
+/* headphones on a second output (a USB sound card): the PFL decks in stereo, plus the master when cue_mst */
+static float ph[MAXN * 2], plim = 1.0f, pv0 = 1.0f, mv0 = 1.0f;
+/* the USB card runs on its own clock (the built-in one was measured 0.7% slow): a PI loop keeps its
+   pipe near PTARGET frames by playing the phones mix up to 3% faster or slower. The stretch is the same
+   windowed sinc as the decks, with its phase carried from block to block (no seams at block edges) */
+#define PTARGET0 1536
+static volatile int ptarget = PTARGET0;         /* grows with the master pipe, so cue and master stay in step */
+#define PTARGET ((double)ptarget)
+static int16_t pstr[(MAXN * 21 / 20 + 4) * 2];
+static float prh[(TAPS + MAXN) * 2];            /* TAPS frames of the last block, then this block */
+static double ppos;                             /* the next output frame's position in this block */
+static volatile int pnew = 1;
+static volatile double pfill = -1;
+static double prate_i, prate = 1;
+static int64_t padj;
+static volatile int phon;
+
+static Coef biquad(int hp, double fc, double q) {
+    double w = 2 * M_PI * fc / OSR, c = cos(w), s = sin(w), al = s / (2 * q), a0 = 1 + al;
+    Coef k;
+    if (hp) {
+        k.b0 = (float)((1 + c) / 2 / a0); k.b1 = (float)(-(1 + c) / a0); k.b2 = k.b0;
+    } else {
+        k.b0 = (float)((1 - c) / 2 / a0); k.b1 = (float)((1 - c) / a0); k.b2 = k.b0;
+    }
+    k.a1 = (float)(-2 * c / a0); k.a2 = (float)((1 - al) / a0);
+    return k;
+}
+
+static inline float run(const Coef *k, St *s, float x) {
+    float y = k->b0 * x + s->z1;
+    s->z1 = k->b1 * x - k->a1 * y + s->z2;
+    s->z2 = k->b2 * x - k->a2 * y;
+    return y;
+}
+
+static double i0(double x) {                    /* modified Bessel function of the first kind, order 0 */
+    double s = 1, t = 1;
+    for (int k = 1; k < 30; k++) { t *= (x / (2 * k)) * (x / (2 * k)); s += t; }
+    return s;
+}
+
+static void lim_reset(Lim *s) {
+    memset(s, 0, sizeof *s);
+    for (int i = 0; i < LA; i++) s->e[i] = 1;
+    s->sum = LA; s->env = 1;
+}
+
+/* limit x (n stereo frames) in place to peaks of c; returns the lowest gain used */
+static float limit(Lim *s, float *x, int n, float c) {
+    const float rel = 1.0f / (LIM_REL * (float)OSR);
+    float gmin = 1, sum = 0;
+    for (int j = 0; j < LA; j++) sum += s->e[j];    /* a fresh sum each block: no float drift */
+    s->sum = sum;
+    for (int i = 0; i < n; i++) {
+        float l = x[i * 2], r = x[i * 2 + 1];
+        float a = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
+        int w = s->w;
+        float v = a > c ? c / a : 1.0f;
+        int t = s->t++;
+        while (s->qn && s->qv[(s->qh + s->qn - 1) % LA] >= v) s->qn--;
+        int b = (s->qh + s->qn) % LA;
+        s->qv[b] = v; s->qi[b] = t; s->qn++;
+        if (t - s->qi[s->qh] >= LA) { s->qh = s->qh + 1 == LA ? 0 : s->qh + 1; s->qn--; }
+        float h = s->qv[s->qh];
+        if (s->t > 1 << 30) { s->t -= 1 << 29; for (int j = 0; j < LA; j++) s->qi[j] -= 1 << 29; }
+        float e = s->env;
+        e = h < e ? h : e + (h - e) * rel;
+        s->env = e;
+        s->sum += e - s->e[w];
+        s->e[w] = e;
+        float g = s->sum * (1.0f / LA);
+        if (g > 1) g = 1;
+        if (g < gmin) gmin = g;
+        s->dl[w][0] = l; s->dl[w][1] = r;
+        int o = w + 1 == LA ? 0 : w + 1;            /* the frame from LA - 1 frames ago */
+        x[i * 2] = s->dl[o][0] * g; x[i * 2 + 1] = s->dl[o][1] * g;
+        s->w = o;
+    }
+    return gmin;
+}
+
+/* float to s16 with TPDF dither (+-1 LSB), none on digital silence */
+static inline int16_t s16(float y, int dither) {
+    float v = (y > 1 ? 1 : y < -1 ? -1 : y) * 32767;
+    if (dither) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        v += ((float)(rng >> 16) - (float)(rng & 0xffff)) * (1.0f / 65536);
+    }
+    long q = lrintf(v);
+    return (int16_t)(q > 32767 ? 32767 : q < -32768 ? -32768 : q);
+}
+
+static void init(void) {
+    /* Linkwitz-Riley 3-way: low = LR4 LP 220, mid/high = LR4 split of the rest at 2600; the low band goes
+       through the 2600 Hz allpass so the three always add back up to a flat (allpass) signal */
+    LP220 = biquad(0, 220, M_SQRT1_2);
+    HP220 = biquad(1, 220, M_SQRT1_2);
+    LP2600 = biquad(0, 2600, M_SQRT1_2);
+    HP2600 = biquad(1, 2600, M_SQRT1_2);
+    double w = 2 * M_PI * 2600 / OSR, c = cos(w), al = sin(w) / (2 * M_SQRT1_2), a0 = 1 + al;
+    AP2600.b0 = (float)((1 - al) / a0); AP2600.b1 = (float)(-2 * c / a0); AP2600.b2 = (float)((1 + al) / a0);
+    AP2600.a1 = AP2600.b1; AP2600.a2 = AP2600.b0;
+    /* the resampler's kernel: sinc cut at 0.92 of the tracks' Nyquist, Kaiser window (beta 8), each phase
+       normalised to a gain of exactly 1 */
+    for (int p = 0; p <= PH; p++) {
+        double fr = (double)p / PH, sum = 0, k[TAPS];
+        for (int j = 0; j < TAPS; j++) {
+            double t = j - HALF + 1 - fr, u = 2 * t / TAPS, x = M_PI * 0.92 * t;
+            k[j] = (fabs(t) < 1e-9 ? 1.0 : sin(x) / x) * (fabs(u) < 1 ? i0(8 * sqrt(1 - u * u)) / i0(8) : 0);
+            sum += k[j];
+        }
+        for (int j = 0; j < TAPS; j++) kern[p][j] = (float)(k[j] / sum);
+    }
+    memset(dsp, 0, sizeof dsp);
+    lim_reset(&lim_m); lim_reset(&lim_p);
+    inited = 1;
+}
+
+static float eq_gain(float k) {
+    if (k >= 0.5f) return 1.0f + (k - 0.5f) * 2 * (1.9953f - 1);   /* up to +6 dB */
+    return (2 * k) * (2 * k);
+}
+
+/* Each deck plays from a RAM ring that a reader thread fills from the track file (pread) about
+   9 s ahead of the play position, so the audio thread never page-faults on the SD card. Frames
+   outside the ring (just after a jump) come from the memory map. */
+#ifndef _WIN32
+#define RING (1 << 19)                          /* frames per deck: 11.9 s, 2 MB */
+#define BEHIND 88200                            /* keep 2 s behind the play position */
+#define CHUNK 16384
+typedef struct {
+    int16_t *buf;
+    int64_t lo, hi, n;                          /* frames [lo, hi) are at buf[(f & (RING-1)) * 2] */
+    int fd;
+    unsigned gen;
+    pthread_mutex_t mu;
+    int64_t hits, misses;
+    int64_t pf;                                 /* loop start whose page cache was last warmed */
+} Ring;
+static Ring rg[2] = { { .fd = -1, .mu = PTHREAD_MUTEX_INITIALIZER }, { .fd = -1, .mu = PTHREAD_MUTEX_INITIALIZER } };
+#else
+#define RING 1
+#endif
+
+typedef struct { const int16_t *pcm, *rb; int64_t n, lo, hi; } Src;
+
+static inline float smp(const Src *s, int64_t i, int ch) {
+    if (i >= s->lo && i < s->hi) return s->rb[(i & (RING - 1)) * 2 + ch] * (1.0f / 32768);
+    return (i >= 0 && i < s->n) ? s->pcm[i * 2 + ch] * (1.0f / 32768) : 0.0f;
+}
+
+/* TAPS frames from s0 on as one contiguous run, or 0 (then smp() fetches them one by one) */
+static inline const int16_t *span(const Src *S, int64_t s0) {
+    if (s0 >= S->lo && s0 + TAPS <= S->hi && (s0 & (RING - 1)) + TAPS <= RING) return S->rb + (s0 & (RING - 1)) * 2;
+    if (s0 >= 0 && s0 + TAPS <= S->n && !(s0 + TAPS > S->lo && s0 < S->hi)) return S->pcm + s0 * 2;
+    return 0;
+}
+
+/* n frames from position p at rate r (track frames per output frame) into out (interleaved); returns the new position */
+static double voice(const DjDeck *d, const Src *S, double p, double r, int n, float *out) {
+    int inloop = d->loop_on && p >= d->loop_s - 1 && p < d->loop_e;
+    double L = d->loop_e - d->loop_s;
+    for (int i = 0; i < n; i++) {
+        if (inloop && p >= d->loop_e) p -= L;
+        int64_t k = (int64_t)floor(p);
+        float fp = (float)(p - k) * PH;
+        int pi = (int)fp;
+        if (pi >= PH) pi = PH - 1;
+        float t = fp - pi, w[TAPS], l = 0, rr = 0;
+        const float *k0 = kern[pi], *k1 = kern[pi + 1];
+        for (int j = 0; j < TAPS; j++) w[j] = k0[j] + (k1[j] - k0[j]) * t;
+        int64_t s0 = k - HALF + 1;
+        const int16_t *q = span(S, s0);
+        if (q)
+            for (int j = 0; j < TAPS; j++) { l += w[j] * q[j * 2]; rr += w[j] * q[j * 2 + 1]; }
+        else
+            for (int j = 0; j < TAPS; j++) { l += w[j] * smp(S, s0 + j, 0); rr += w[j] * smp(S, s0 + j, 1); }
+        float sc = q ? 1.0f / 32768 : 1.0f;       /* smp() is already scaled */
+        out[i * 2] = l * sc; out[i * 2 + 1] = rr * sc;
+        p += r;
+    }
+    if (inloop && p >= d->loop_e) p -= L;
+    return p;
+}
+
+static double beat(const DjDeck *d, double pos) { return (pos / SR - d->grid0) * d->bpm / 60.0; }
+
+static int waiting(const DjDeck *d) { return d->snap && d->snap_n == -2 && (d->playing || d->preview); }
+
+static void rates(DjMix *m, int n) {
+    DjDeck *ms = &m->d[m->master];
+    for (int i = 0; i < 2; i++) {
+        DjDeck *d = &m->d[i];
+        if (d->sync && i != m->master && ms->pcm && d->pcm) {
+            double base = ms->bpm * (1 + ms->tempo / 100) * d->sync_mult / d->bpm;
+            d->tempo = (base - 1) * 100;
+            d->rate_now = base;
+            if ((d->playing || d->preview) && ms->playing) {
+                double bl = SR * 60 / d->bpm;
+                double p = d->jump_req ? d->jump : d->pos;     /* a pending jump (to the cue) is where it plays from */
+                double e = beat(d, p) - beat(ms, ms->pos) * d->sync_mult + 0.5;
+                e = e - floor(e) - 0.5;
+                if (d->snap && d->snap_n == -2) {
+                    /* 0.3.54: the cue stays exact: wait (silent) until the master's beat reaches the cue's
+                       phase, then start up to one block before it, in phase (or at once if just past: grace_ms) */
+                    double rm = ms->rate_now * (1 + ms->nudge + ms->trim) * (SR / OSR);
+                    double db = n * rm * ms->bpm / (SR * 60) * d->sync_mult;
+                    /* 0.3.56: pressed up to grace_ms late (the speaker's lag: the beat was heard late), so
+                       play now from that far past the cue, in phase, instead of waiting a beat */
+                    double g = m->grace_ms * 0.001 * ms->rate_now * (1 + ms->nudge + ms->trim) * ms->bpm / 60 * d->sync_mult;
+                    if ((e >= 0 && e < db) || (e < 0 && e >= -g)) {
+                        d->jump = p - e * bl; d->jump_req = 1;
+                        d->snap = 0; d->snap_n = 0; d->trim = 0; d->ofs = 0;
+                    }
+                } else if (d->snap && d->snap_n == -1) {
+                    d->ofs = e; d->trim = 0;          /* 0.3.54: Quantize off: play from the cue, keep its phase */
+                    d->snap = 0; d->snap_n = 0;
+                } else if (d->snap) {
+                    if (d->snap_n > 1) {
+                        double q = d->snap_n, x = beat(d, p) - beat(ms, ms->pos) * d->sync_mult;
+                        e = x - floor(x / q + 0.5) * q;
+                    }
+                    d->jump = p - e * bl; d->jump_req = 1;
+                    d->snap = 0; d->snap_n = 0; d->trim = 0; d->ofs = 0;
+                } else if (d->nudge != 0) {
+                    d->trim = 0; d->ofs = e;            /* the user is moving the phase: keep it */
+                } else {
+                    double err = e - d->ofs + 0.5;
+                    err = err - floor(err) - 0.5;
+                    double te = err * 60 / (d->bpm * base), t = -te / 0.6;
+                    if (t > 0.01) t = 0.01;
+                    if (t < -0.01) t = -0.01;
+                    d->trim = 0.7 * d->trim + 0.3 * t;
+                }
+            } else {
+                d->trim = 0;
+                if (d->snap_n < 0) { d->snap = 0; d->snap_n = 0; }  /* no master playing: start at once */
+            }
+        } else {
+            d->rate_now = 1 + d->tempo / 100;
+            d->trim = 0;
+            d->snap = 0; d->snap_n = 0;
+            d->ofs = 0;
+        }
+    }
+}
+
+static void filter_coefs(Dsp *s, float filt) {
+    if (filt == s->ft_key) return;
+    s->ft_key = filt;
+    float x = fabsf(filt);
+    if (x <= 0.02f) { s->ft_on = 0; return; }
+    x = (x - 0.02f) / 0.98f;
+    int hp = filt > 0;
+    double fc = hp ? 25 * pow(9000.0 / 25, x) : 18000 * pow(70.0 / 18000, x);
+    if (!s->ft_on) memset(s->ft, 0, sizeof s->ft);
+    s->ft_on = 1;
+    s->ft_c[0] = biquad(hp, fc, 0.541);
+    s->ft_c[1] = biquad(hp, fc, 1.307 + 2.2 * x);       /* resonance grows with the sweep */
+}
+
+/* one deck: voice + EQ + filter, scaled by its auto gain; returns 0 if silent */
+static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
+    if (!d->pcm) { d->amp = 0; return 0; }
+    Src S = { d->pcm, 0, d->n, 0, 0 };
+#ifndef _WIN32
+    Ring *R = &rg[k];
+    pthread_mutex_lock(&R->mu);                 /* the reader waits while we read the ring */
+    if (R->buf && R->n == d->n) { S.rb = R->buf; S.lo = R->lo; S.hi = R->hi; }
+#else
+    (void)k;
+#endif
+    float target = (d->playing || d->preview) && !waiting(d) ? 1.0f : 0.0f;
+    double r = d->rate_now * (1 + d->nudge + d->trim) * (SR / OSR);
+    double jp = -1;
+    if (d->jump_req) { jp = d->jump < 0 ? 0 : d->jump; d->jump_req = 0; }
+    float a0 = d->amp;
+    if (target > 0 || a0 > 0) { s->bleft = 0; d->blip = 0; }
+    if (a0 == 0 && target == 0) {
+        if (jp >= 0) d->pos = jp;
+        if (d->blip > 0) { s->bpos = d->pos; s->bleft = s->btot = d->blip; d->blip = 0; }
+        int ready = 1;
+#ifndef _WIN32
+        /* only from the ring: the track's mmap may fault to the SD card and stall the other deck */
+        ready = S.rb && s->bpos - 2 * TAPS >= S.lo && s->bpos + (n + 1) * r + 2 * TAPS < S.hi;
+#endif
+        if (s->bleft > 0 && ready) {            /* 0.3.56: the pause sound: ~0.1 s from pos, 2 ms in, 10 ms out
+                                                   (it waits, silent, for the reader to fill the ring there) */
+            int t0 = s->btot - s->bleft;
+            s->bpos = voice(d, &S, s->bpos, r, n, out);
+            for (int i = 0; i < n; i++) {
+                float t = (float)(t0 + i), a = t / 96, b = (s->btot - t) / 480;
+                if (b < a) a = b;
+                if (a > 1) a = 1;
+                if (a < 0) a = 0;
+                out[i * 2] *= a; out[i * 2 + 1] *= a;
+            }
+            s->bleft = s->bleft > n ? s->bleft - n : 0;
+            a0 = 1e-6f;                         /* not silent: run the EQ below */
+        } else memset(out, 0, sizeof(float) * 2 * n);
+    } else {
+        if (a0 == 0 && jp >= 0) { d->pos = jp; jp = -1; }
+        double p1 = voice(d, &S, d->pos, r, n, out);
+        if (jp >= 0) {
+            if (target > 0) {
+                p1 = voice(d, &S, jp, r, n, bufB);
+                for (int i = 0; i < n; i++) {
+                    float fi = (float)i / n;
+                    out[i * 2] = out[i * 2] * (1 - fi) + bufB[i * 2] * fi;
+                    out[i * 2 + 1] = out[i * 2 + 1] * (1 - fi) + bufB[i * 2 + 1] * fi;
+                }
+            } else p1 = jp;
+        }
+        if (a0 != 1 || target != 1)
+            for (int i = 0; i < n; i++) {
+                float a = a0 + (target - a0) * i / n;
+                out[i * 2] *= a; out[i * 2 + 1] *= a;
+            }
+        d->pos = p1;
+        if (d->pos >= d->n && !d->loop_on) {
+            d->pos = (double)d->n;
+            d->playing = d->preview = 0;
+            d->ended = 1;
+            target = 0;
+        }
+    }
+#ifndef _WIN32
+    if (target > 0 || a0 > 0) {
+        int64_t p = (int64_t)d->pos;
+        if (p >= S.lo && p + 2 < S.hi) R->hits++; else R->misses++;
+    }
+    pthread_mutex_unlock(&R->mu);
+#endif
+    d->amp = target;
+    float g[3];
+    for (int i = 0; i < 3; i++) g[i] = d->kill[i] ? 0.0f : eq_gain(d->eq[i]);
+    if (!s->g_ok) { memcpy(s->g, g, sizeof g); s->g_ok = 1; }
+    float g0[3], dg[3];                         /* a kill or EQ jump without a ramp clicks */
+    for (int i = 0; i < 3; i++) { g0[i] = s->g[i]; dg[i] = (g[i] - g0[i]) / n; s->g[i] = g[i]; }
+    filter_coefs(s, d->filt);
+    float gain = (float)d->gain, pk = 0;
+    for (int i = 0; i < n; i++) {
+        g[0] = g0[0] + dg[0] * i; g[1] = g0[1] + dg[1] * i; g[2] = g0[2] + dg[2] * i;
+        for (int ch = 0; ch < 2; ch++) {
+            float x = out[i * 2 + ch] + 1e-20f;
+            float lo = run(&AP2600, &s->ap[ch], run(&LP220, &s->lp[1][ch], run(&LP220, &s->lp[0][ch], x)));
+            float rest = run(&HP220, &s->hp[1][ch], run(&HP220, &s->hp[0][ch], x));
+            float mid = run(&LP2600, &s->mlp[1][ch], run(&LP2600, &s->mlp[0][ch], rest));
+            float hi = run(&HP2600, &s->mhp[1][ch], run(&HP2600, &s->mhp[0][ch], rest));
+            float y = g[0] * lo + g[1] * mid + g[2] * hi;
+            if (s->ft_on) y = run(&s->ft_c[1], &s->ft[1][ch], run(&s->ft_c[0], &s->ft[0][ch], y));
+            y *= gain;
+            out[i * 2 + ch] = y;
+            float a = fabsf(y);
+            if (a > pk) pk = a;
+        }
+    }
+    return pk > 1e-6f || a0 > 0;
+}
+
+/* stereo-linked peak compressor on the master, before the limiter; the gain is worked out every 16 frames
+   and ramped between */
+static float cp_env, cp_gain = 1, cp_mk = 1;
+
+static void compress(DjMix *m, float *x, int n) {
+    int on = m->comp_ratio > 1.0f;
+    m->comp_gr = 0;
+    if (!on && fabsf(cp_gain - 1) < 1e-3f) { cp_env = 0; cp_gain = cp_mk = 1; return; }
+    float att = 1 - expf(-1 / (0.001f * (m->comp_att > 0.1f ? m->comp_att : 0.1f) * (float)OSR));
+    float rel = 1 - expf(-1 / (0.001f * (m->comp_rel > 1 ? m->comp_rel : 1) * (float)OSR));
+    float thr = powf(10, m->comp_thr / 20), slope = on ? 1 / m->comp_ratio - 1 : 0;
+    float mk = on ? powf(10, m->comp_mk / 20) : 1, low = 1;
+    for (int i = 0; i < n; i += 16) {
+        int k = n - i < 16 ? n - i : 16;
+        for (int j = i; j < i + k; j++) {
+            float a = fabsf(x[j * 2]), b = fabsf(x[j * 2 + 1]);
+            if (b > a) a = b;
+            cp_env += (a - cp_env) * (a > cp_env ? att : rel);
+        }
+        float red = on && cp_env > thr ? powf(cp_env / thr, slope) : 1;
+        if (red < low) low = red;
+        cp_mk += (mk - cp_mk) * 0.05f;                  /* a preset change glides in */
+        float target = on ? red * cp_mk : cp_gain + (1 - cp_gain) * 0.05f;
+        float g = cp_gain, dg = (target - g) / k;
+        for (int j = i; j < i + k; j++) { g += dg; x[j * 2] *= g; x[j * 2 + 1] *= g; }
+        cp_gain = target;
+    }
+    m->comp_gr = -20 * log10f(low);
+}
+
+/* 0.3.86: speaker preset, after the compressor and before the limiter. Changes glide over about 0.1 s */
+static float sp_mix, sp_lo, sp_hi, mg[2] = {1, 1};
+static St sp_st[3][2];
+
+static Coef shelf(int high, double fc, double db) {
+    double A = pow(10, db / 40), w = 2 * M_PI * fc / OSR, c = cos(w), k = sqrt(A) * sin(w) * M_SQRT2;
+    double g = high ? -1 : 1;                       /* the high shelf mirrors the low one's signs */
+    double a0 = (A + 1) + g * (A - 1) * c + k;
+    Coef f;
+    f.b0 = (float)(A * ((A + 1) - g * (A - 1) * c + k) / a0);
+    f.b1 = (float)(g * 2 * A * ((A - 1) - g * (A + 1) * c) / a0);
+    f.b2 = (float)(A * ((A + 1) - g * (A - 1) * c - k) / a0);
+    f.a1 = (float)(g * -2 * ((A - 1) + g * (A + 1) * c) / a0);
+    f.a2 = (float)(((A + 1) + g * (A - 1) * c - k) / a0);
+    return f;
+}
+
+static float glide(float v, float to, float step) { return to > v + step ? v + step : to < v - step ? v - step : to; }
+
+static float clamp12(float v) { return v > 12 ? 12 : v < -12 ? -12 : v; }
+
+static void speaker(DjMix *m, float *x, int n) {
+    float hp = m->spk_hp > 0.5f, lo = clamp12(m->spk_lo), hi = clamp12(m->spk_hi);
+    if (hp == 0 && lo == 0 && hi == 0 && sp_mix == 0 && sp_lo == 0 && sp_hi == 0) {
+        memset(sp_st, 0, sizeof sp_st);
+        return;
+    }
+    float m0 = sp_mix, pre0 = sp_lo > sp_hi ? sp_lo : sp_hi;
+    float step = n / (float)OSR;                    /* seconds in this block */
+    sp_mix = glide(sp_mix, hp, step * 10);
+    sp_lo = glide(sp_lo, lo, step * 50);
+    sp_hi = glide(sp_hi, hi, step * 50);
+    float pre1 = sp_lo > sp_hi ? sp_lo : sp_hi;
+    /* half the biggest boost comes off the level, so the limiter is not driven the whole time */
+    float p0 = powf(10, -(pre0 > 0 ? pre0 : 0) / 40), p1 = powf(10, -(pre1 > 0 ? pre1 : 0) / 40);
+    Coef h = biquad(1, 90, M_SQRT1_2), l = shelf(0, 120, sp_lo), t = shelf(1, 5000, sp_hi);
+    for (int i = 0; i < n; i++) {
+        float mix = m0 + (sp_mix - m0) * i / n, p = p0 + (p1 - p0) * i / n;
+        for (int c = 0; c < 2; c++) {
+            float v = x[i * 2 + c], y = run(&h, &sp_st[0][c], v);
+            v += (y - v) * mix;
+            v = run(&l, &sp_st[1][c], v);
+            v = run(&t, &sp_st[2][c], v);
+            x[i * 2 + c] = v * p;
+        }
+    }
+}
+
+API int djeng_sizeof(void) { return (int)sizeof(DjMix); }
+
+API void djeng_reset(DjMix *m, int i) {
+    if (!inited) init();
+    memset(&dsp[i], 0, sizeof(Dsp));
+    m->d[i].amp = 0; m->d[i].g = 0; m->d[i].level = 0;
+}
+
+/* mix n frames into out (s16 stereo interleaved) */
+API void djeng_mix(DjMix *m, int n, int16_t *out) {
+    if (!inited) init();
+    if (n > MAXN) n = MAXN;
+    rates(m, n);
+    memset(mst, 0, sizeof(float) * 2 * n);
+    memset(cue, 0, sizeof(float) * n);
+    memset(cuew, 0, sizeof(float) * n);
+    int phones = phon;
+    float pv1 = m->pvol < 0 ? 0 : m->pvol > 1 ? 1 : m->pvol, pva = pv0;
+    pv0 = pv1;                                      /* ramped over the block: no zipper noise */
+    float mv1 = m->mvol < 0 ? 0 : m->mvol > 1 ? 1 : m->mvol, mva = mv0;
+    mv1 *= mv1;
+    mv0 = mv1;
+    if (phones) memset(ph, 0, sizeof(float) * 2 * n);
+    const float hr = 0.8f;                          /* headroom for two decks */
+    for (int k = 0; k < 2; k++) {
+        DjDeck *d = &m->d[k];
+        float gt = powf(10, clamp12(m->deck_db[k]) / 20), gp = mg[k];
+        mg[k] = gt;
+        if (!render(d, &dsp[k], k, n, bufA)) {
+            d->level *= 0.8f;
+            d->g = 0;
+            continue;
+        }
+        float xf = m->xf, gx;
+        if (k == 0) gx = xf <= 0.5f ? 1.0f : cosf((xf - 0.5f) * (float)M_PI);
+        else gx = xf >= 0.5f ? 1.0f : cosf((0.5f - xf) * (float)M_PI);
+        if (gt != 1 || gp != 1)                     /* before the fader, so the cue and the meter follow it */
+            for (int i = 0; i < n; i++) {
+                float g = gp + (gt - gp) * i / n;
+                bufA[i * 2] *= g; bufA[i * 2 + 1] *= g;
+            }
+        float g1 = gx * d->vol * d->vol, g0 = d->g, pk = 0;
+        d->g = g1;
+        for (int i = 0; i < n; i++) {
+            float g = (g0 + (g1 - g0) * i / n) * hr;
+            float l = bufA[i * 2], r = bufA[i * 2 + 1];
+            mst[i * 2] += l * g;
+            mst[i * 2 + 1] += r * g;
+            if (d->pfl) {
+                float cv = 0.5f * (l + r);
+                cue[i] += cv;
+                cuew[i] += fabsf(cv);
+                if (phones) { ph[i * 2] += l * hr; ph[i * 2 + 1] += r * hr; }
+            }
+            float a = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
+            if (a > pk) pk = a;
+        }
+        pk *= g1;
+        d->level = d->level * 0.85f > pk ? d->level * 0.85f : pk;
+    }
+    compress(m, mst, n);
+    speaker(m, mst, n);
+    m->lim = limit(&lim_m, mst, n, 0.97f);
+    float mpk = 0, mpl = 0, mpr = 0;
+    for (int i = 0; i < n; i++) {
+        float l = mst[i * 2], r = mst[i * 2 + 1];
+        if (m->cue_mst) {
+            if (phones) { ph[i * 2] += l; ph[i * 2 + 1] += r; }
+            float cv = 0.5f * (l + r);
+            cue[i] += cv;
+            cuew[i] += fabsf(cv);
+        }
+        float gm = mva + (mv1 - mva) * i / n;           /* 0.3.66: the master level */
+        l *= gm; r *= gm;
+        if (fabsf(l) > mpl) mpl = fabsf(l);
+        if (fabsf(r) > mpr) mpr = fabsf(r);
+        if (m->split) {
+            float mono = 0.5f * (l + r);
+            float cg = cuew[i] > 0.97f ? 0.97f / cuew[i] : 1.0f;  /* several cues: keep the sum below full scale */
+            l = cue[i] * cg * (pva + (pv1 - pva) * i / n);
+            r = mono;
+        }
+        float a = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
+        if (a > mpk) mpk = a;
+        mst[i * 2] = l; mst[i * 2 + 1] = r;
+    }
+    int dth = mpk > 1e-6f;
+    for (int i = 0; i < 2 * n; i++) out[i] = s16(mst[i], dth);
+    m->mlevel = m->mlevel * 0.85f > mpk ? m->mlevel * 0.85f : mpk;
+    m->mlevel_l = m->mlevel_l * 0.85f > mpl ? m->mlevel_l * 0.85f : mpl;
+    m->mlevel_r = m->mlevel_r * 0.85f > mpr ? m->mlevel_r * 0.85f : mpr;
+    if (phones) {
+        plim = limit(&lim_p, ph, n, 0.97f);
+        for (int i = 0; i < n; i++) {
+            float g = pva + (pv1 - pva) * i / n;
+            ph[i * 2] *= g; ph[i * 2 + 1] *= g;
+        }
+    }
+}
+/* ---- mix recorder: a lock-free single-producer / single-consumer tap on the master ----
+   The audio thread only copies into a preallocated ring (at most two memcpys plus a few atomics):
+   no malloc, no locks, no file I/O and no printf on that path. The UI thread drains it from
+   mixrec.py's writer thread via djeng_rec_take(). 1<<17 stereo frames = 512 KiB (2.73 s at 48 kHz). */
+#define RECCAP (1 << 17)                        /* power of two, so the fast path uses a mask */
+
+static int16_t rec_ring[RECCAP * 2];            /* static: allocated once, never freed */
+static volatile int64_t rec_head, rec_tail;     /* absolute frame indices, never wrapped */
+static volatile int64_t rec_cap, rec_drop, rec_used, rec_seq;
+static volatile int64_t rec_base_cap, rec_base_drop, rec_base_used, rec_base_seq;
+static volatile int rec_on, rec_busy;
+static int rec_faulted;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RLOAD(p)    __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define RSTORE(p,v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define RADD(p,v)   __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
+#else
+/* fallback (e.g. MSVC): volatile accesses; the SPSC discipline still protects the ring */
+#define RLOAD(p)    (*(p))
+#define RSTORE(p,v) (*(p) = (v))
+#define RADD(p,v)   (*(p) += (v))
+#endif
+
+/* called from audio_loop() right after djeng_mix(): read-only tap, audible output untouched.
+   If the writer cannot keep up the whole block is dropped and counted, never partially copied. */
+static void rec_push(const int16_t *buf, int n) {
+    int64_t h, t;
+    int i, first;
+    if (!RLOAD(&rec_on) || !buf || n <= 0) return;
+    RADD(&rec_busy, 1);
+    if (RLOAD(&rec_on)) {
+        RADD(&rec_seq, 1);
+        h = RLOAD(&rec_head);
+        t = RLOAD(&rec_tail);
+        if (h - t + n > RECCAP) {
+            RADD(&rec_drop, n);                 /* full: drop this block cleanly */
+        } else {
+            i = (int)(h & (RECCAP - 1));
+            first = RECCAP - i;
+            if (first > n) first = n;
+            memcpy(rec_ring + i * 2, buf, (size_t)first * 4);
+            if (first < n) memcpy(rec_ring, buf + first * 2, (size_t)(n - first) * 4);
+            RSTORE(&rec_head, h + n);            /* publish only after the copy */
+            RADD(&rec_cap, n);
+        }
+    }
+    RADD(&rec_busy, -1);                        /* begin() waits for this before resetting */
+}
+
+/* start a take: 1 when a new recording began, 0 if one was already running */
+API int djeng_rec_begin(void) {
+    int spins = 0;
+    if (RLOAD(&rec_on)) return 0;
+    while (RLOAD(&rec_busy) && spins++ < 100000) { }   /* an in-flight push belongs to the old run */
+    if (!rec_faulted) {
+        memset(rec_ring, 0, sizeof rec_ring);    /* touch every page off the RT thread */
+#ifndef _WIN32
+        mlock(rec_ring, sizeof rec_ring);        /* best effort: no page faults while recording */
+#endif
+        rec_faulted = 1;
+    }
+    /* discard anything left in the ring; counters are monotonic and subtracted at read time,
+       so an in-flight block cannot leak into this run's statistics */
+    RSTORE(&rec_tail, RLOAD(&rec_head));
+    RSTORE(&rec_base_cap, RLOAD(&rec_cap));
+    RSTORE(&rec_base_drop, RLOAD(&rec_drop));
+    RSTORE(&rec_base_used, RLOAD(&rec_used));
+    RSTORE(&rec_base_seq, RLOAD(&rec_seq));
+    RSTORE(&rec_on, 1);
+    return 1;
+}
+
+/* stop the tap; the writer may keep draining until the ring is empty */
+API void djeng_rec_end(void) { RSTORE(&rec_on, 0); }
+
+/* copy up to max_frames frames (s16 stereo interleaved) out of the ring; 0 when empty.
+   Safe to call with the patched library on PC tests too; no-op when nothing was recorded. */
+API int djeng_rec_take(int16_t *out, int max_frames) {
+    int64_t h, t;
+    int n, i, first;
+    if (!out || max_frames <= 0) return 0;
+    h = RLOAD(&rec_head);
+    t = RLOAD(&rec_tail);
+    n = (int)(h - t);
+    if (n <= 0) return 0;
+    if (n > max_frames) n = max_frames;
+    i = (int)(t & (RECCAP - 1));
+    first = RECCAP - i;
+    if (first > n) first = n;
+    memcpy(out, rec_ring + i * 2, (size_t)first * 4);
+    if (first < n) memcpy(out + first * 2, rec_ring, (size_t)(n - first) * 4);
+    RSTORE(&rec_tail, t + n);                    /* publish only after the copy */
+    RADD(&rec_used, n);
+    return n;
+}
+
+/* out[0] frames captured, [1] frames dropped, [2] frames consumed, [3] blocks offered */
+API void djeng_rec_stats(int64_t out[4]) {
+    if (!out) return;
+    out[0] = RLOAD(&rec_cap) - RLOAD(&rec_base_cap);
+    out[1] = RLOAD(&rec_drop) - RLOAD(&rec_base_drop);
+    out[2] = RLOAD(&rec_used) - RLOAD(&rec_base_used);
+    out[3] = RLOAD(&rec_seq) - RLOAD(&rec_base_seq);
+}
+
+
+/* the phones block (ph, n frames) played at rate r into pstr; returns the frames made (about n * r) */
+static int stretch(int n, double r) {
+    if (pnew) { memset(prh, 0, sizeof prh); ppos = -HALF; pnew = 0; }
+    memmove(prh, prh + n * 2, sizeof(float) * TAPS * 2);
+    memcpy(prh + TAPS * 2, ph, sizeof(float) * n * 2);
+    const float *x0 = prh + TAPS * 2;               /* frame 0 of this block */
+    double st = 1.0 / r, x = ppos;
+    float pk = 0;
+    for (int i = 0; i < 2 * n; i++) { float a = fabsf(ph[i]); if (a > pk) pk = a; }
+    int m = 0;
+    while (x < n - HALF) {
+        int k = (int)floor(x);
+        float fp = (float)(x - k) * PH;
+        int pi = (int)fp;
+        if (pi >= PH) pi = PH - 1;
+        float t = fp - pi, l = 0, rr = 0;
+        const float *a = kern[pi], *b = kern[pi + 1], *s = x0 + (k - HALF + 1) * 2;
+        for (int j = 0; j < TAPS; j++) {
+            float w = a[j] + (b[j] - a[j]) * t;
+            l += s[j * 2] * w; rr += s[j * 2 + 1] * w;
+        }
+        pstr[m * 2] = s16(l, pk > 1e-6f); pstr[m * 2 + 1] = s16(rr, pk > 1e-6f);
+        m++;
+        x += st;
+    }
+    ppos = x - n;
+    return m;
+}
+
+#ifndef _WIN32
+/* the audio thread: mix a block, write it to fd (pw-cat), repeat */
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t th;
+static volatile int running;
+static int ofd, oblock;
+static volatile int pfd = -1;
+static int64_t pdrop;
+static DjMix *om;
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static volatile long atid;
+
+
+/* 0.3.85: major page faults the audio thread took; and since the last djeng_diag(): the longest wait for
+   mu, the longest mix (s) and the CPU time and major faults of that block (us) */
+static int64_t dg_flt, dg_wait, dg_mix, dg_cpu, dg_mixflt;
+
+static int64_t thread_cpu_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+static int64_t thread_majflt(void) {
+    struct rusage u;
+    return getrusage(RUSAGE_THREAD, &u) ? 0 : u.ru_majflt;
+}
+
+API void djeng_diag(int64_t *out) {
+    out[0] = dg_flt; out[1] = dg_wait; out[2] = dg_mix; out[3] = dg_cpu; out[4] = dg_mixflt;
+    dg_wait = dg_mix = dg_cpu = dg_mixflt = 0;
+}
+
+static void *audio_loop(void *arg) {
+    static int16_t buf[MAXN * 2];
+    (void)arg;
+    atid = syscall(SYS_gettid);
+    double last = now_s();
+    int warm = 20;                              /* the pipe fills at start: ignore the first gaps */
+    while (running) {
+        double t0 = now_s();
+        int64_t c0 = thread_cpu_us(), f0 = thread_majflt();
+        pthread_mutex_lock(&mu);
+        int64_t waited = (int64_t)((now_s() - t0) * 1e6);
+        if (waited > dg_wait) dg_wait = waited;
+        djeng_mix(om, oblock, buf);
+        rec_push(buf, oblock);        /* read-only tap; the write to ofd below is unchanged */
+        pthread_mutex_unlock(&mu);
+        double dt = now_s() - t0;
+        int64_t flt = thread_majflt() - f0;
+        dg_flt += flt;
+        if ((int64_t)(dt * 1e6) > dg_mix) { dg_mix = (int64_t)(dt * 1e6); dg_cpu = thread_cpu_us() - c0; dg_mixflt = flt; }
+        om->busy = 0.9f * om->busy + 0.1f * (float)(dt / (oblock / OSR));
+        if (dt > om->worst) om->worst = (float)dt;
+        const char *p = (const char *)buf;
+        size_t left = (size_t)oblock * 4;
+        while (left) {
+            ssize_t k = write(ofd, p, left);
+            if (k < 0) {
+                if (errno == EINTR) continue;
+                running = 0;
+                return 0;
+            }
+            p += k; left -= (size_t)k;
+        }
+        int pf = pfd;
+        if (pf >= 0 && phon) {
+            int q = 0, m = oblock;
+            if (ioctl(pf, FIONREAD, &q) == 0) {
+                double f = q / 4.0, pf0 = pfill;
+                if (pf0 < 0) { pf0 = f; prate_i = 0; }
+                pfill = pf0 + (f - pf0) * 0.002;                  /* ~6 s average: pw-cat reads in bursts */
+                double e = (PTARGET - pfill) / PTARGET;           /* > 0: running dry, play more frames */
+                prate_i += 1e-6 * e;                              /* slow and smooth: settles in ~20 s */
+                if (prate_i > 0.03) prate_i = 0.03;
+                if (prate_i < -0.03) prate_i = -0.03;
+                double r = 1 + prate_i + 0.003 * e;
+                if (r > 1.03) r = 1.03;
+                if (r < 0.97) r = 0.97;
+                prate = r;
+            }
+            m = stretch(oblock, prate);
+            padj += m - oblock;
+            if (q / 4 > 2 * PTARGET + 512) m = 0;               /* a backlog (pw-cat starting): skip, don't add latency */
+            /* non-blocking (a block is under PIPE_BUF, so all or nothing): the headphones never hold up the master */
+            ssize_t k = m > 0 ? write(pf, pstr, (size_t)m * 4) : 0;
+            if (k < 0) {
+                if (errno == EAGAIN || errno == EINTR) pdrop++;
+                else { phon = 0; pfd = -1; }
+            }
+        }
+        double t1 = now_s(), gap = t1 - last;
+        last = t1;
+        if (warm) { warm--; continue; }
+        if (gap > om->gap) om->gap = (float)gap;
+        if (gap > 0.045 && gap > fcntl(ofd, 1032 /* F_GETPIPE_SZ */) / 4 / OSR + 0.003) om->late++;
+    }
+    return 0;
+}
+
+/* the reader thread: keep each deck's ring filled from BEHIND before the play position to RING after */
+static pthread_t rth;
+static volatile int rrunning;
+
+static int fill(int k) {
+    Ring *r = &rg[k];
+    DjDeck *d = &om->d[k];
+    pthread_mutex_lock(&r->mu);
+    int fd = r->fd;
+    unsigned gen = r->gen;
+    int64_t n = r->n;
+    double p = d->jump_req ? d->jump : d->pos;
+    double L = d->loop_e - d->loop_s;
+    int inloop = d->loop_on && p >= d->loop_s - 1 && p < d->loop_e;
+    int64_t want, pf = -1;
+    if (inloop && L < RING - 4 * TAPS) {        /* 0.3.43: a loop that fits stays in the ring as it wraps */
+        p = d->loop_s;
+        want = (int64_t)p - 2 * TAPS;
+    } else want = (int64_t)p - BEHIND;
+    if (inloop && L >= RING - 4 * TAPS) {       /* too long for the ring: warm the cache at its start before each wrap */
+        if (d->pos <= d->loop_e - 2 * SR) r->pf = -1;
+        else if (r->pf != (int64_t)d->loop_s) pf = r->pf = (int64_t)d->loop_s;
+    }
+    if (want < 0) want = 0;
+    int64_t pp = (int64_t)p - 2 * TAPS;         /* the oldest frame the play position still reads */
+    if (pp < 0) pp = 0;
+    if (fd < 0 || !r->buf || pp >= n) { pthread_mutex_unlock(&r->mu); return 0; }
+    if (pp < r->lo || pp > r->hi) r->lo = r->hi = pp;   /* the play position left the ring: start again there */
+    if (want < r->lo) want = r->lo;             /* 0.3.43: was a full reset, so a loop start or a short jump back flushed the ring */
+    if (pf >= 0) {
+        pthread_mutex_unlock(&r->mu);
+        int64_t a0 = pf > 2 * TAPS ? pf - 2 * TAPS : 0;
+        posix_fadvise(fd, (off_t)a0 * 4, (off_t)(2 * SR) * 4, POSIX_FADV_WILLNEED);
+        return 1;
+    }
+    int64_t hi = r->hi;
+    int64_t limit = want + RING;
+    if (limit > n) limit = n;
+    if (hi >= limit) { pthread_mutex_unlock(&r->mu); return 0; }
+    int64_t c = CHUNK, off = hi & (RING - 1);
+    if (hi + c > limit) c = limit - hi;
+    if (off + c > RING) c = RING - off;
+    if (r->lo < hi + c - RING) r->lo = hi + c - RING;          /* free the space we overwrite */
+    pthread_mutex_unlock(&r->mu);
+    ssize_t got = pread(fd, r->buf + off * 2, (size_t)c * 4, hi * 4);
+    if (got < 4) return 0;
+    pthread_mutex_lock(&r->mu);
+    if (r->gen == gen && r->hi == hi) r->hi = hi + got / 4;
+    pthread_mutex_unlock(&r->mu);
+    return 1;
+}
+
+static void *reader_loop(void *arg) {
+    (void)arg;
+    while (rrunning) {
+        int busy = 0;
+        for (int k = 0; k < 2; k++) busy |= fill(k);
+        if (!busy) { struct timespec ts = { 0, 10000000 }; nanosleep(&ts, 0); }
+    }
+    return 0;
+}
+
+static int locked;
+
+static int lock_obj(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    if ((void *)info->dlpi_addr != data) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && mlock((void *)(info->dlpi_addr + ph->p_vaddr), ph->p_memsz) == 0) locked++;
+    }
+    return 1;
+}
+
+/* pin what the audio thread touches (our code and buffers, the rings, the shared struct) so it is never swapped */
+static void pin(DjMix *m) {
+    Dl_info di;
+    if (dladdr((void *)djeng_mix, &di)) dl_iterate_phdr(lock_obj, di.dli_fbase);
+    if (mlock(m, sizeof *m) == 0) locked++;
+    for (int k = 0; k < 2; k++) {
+        if (!rg[k].buf && posix_memalign((void **)&rg[k].buf, 4096, (size_t)RING * 4)) rg[k].buf = 0;
+        if (rg[k].buf) {
+            memset(rg[k].buf, 0, (size_t)RING * 4);
+            if (mlock(rg[k].buf, (size_t)RING * 4) == 0) locked++;
+        }
+    }
+}
+
+/* 0.3.105: the same .pcm only got longer (call with djeng_lock held): keep what the ring already holds, so a
+   playing deck never falls back to the card. gen++ drops a read still in flight on a replaced fd. */
+API void djeng_grow(int k, int fd, int64_t n) {
+    Ring *r = &rg[k & 1];
+    pthread_mutex_lock(&r->mu);
+    if (fd < 0 || r->fd < 0 || n < r->n) { r->lo = r->hi = 0; r->pf = -1; }
+    r->fd = fd; r->n = n; r->gen++;
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* a deck's track changed (call with djeng_lock held): fd of its .pcm (or -1) and its length in frames */
+API void djeng_track(int k, int fd, int64_t n) {
+    Ring *r = &rg[k & 1];
+    pthread_mutex_lock(&r->mu);
+    r->fd = fd; r->n = n; r->lo = r->hi = 0; r->pf = -1; r->gen++;
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* 0.3.107: all the mixer must see change at once, under the mutex, without the caller ever holding it.
+   flags: 1 = the same .pcm only longer, 2 = reset the deck's DSP. bg: NULL or { bpm, grid0 } */
+API void djeng_swap(DjMix *m, int k, const int16_t *pcm, int64_t n, int fd, int flags, const double *bg) {
+    pthread_mutex_lock(&mu);
+    DjDeck *d = &m->d[k & 1];
+    d->pcm = pcm; d->n = n;
+    if (bg) { d->bpm = bg[0]; d->grid0 = bg[1]; }
+    if (flags & 1) djeng_grow(k, fd, n);
+    else djeng_track(k, fd, n);
+    if (flags & 2) djeng_reset(m, k & 1);
+    pthread_mutex_unlock(&mu);
+}
+
+/* stats: hits A, misses A, hits B, misses B (blocks played from the ring / not), pinned regions,
+   headphone blocks dropped, headphone fd (-1 after the device went away), frames added (-dropped)
+   to follow the headphone card's clock */
+API void djeng_ringstats(int64_t *out) {
+    for (int k = 0; k < 2; k++) { out[k * 2] = rg[k].hits; out[k * 2 + 1] = rg[k].misses; }
+    out[4] = locked;
+    out[5] = pdrop;
+    out[6] = pfd;
+    out[7] = padj;
+    out[8] = (int64_t)pfill;
+    out[9] = (int64_t)((prate - 1) * 1e6);
+}
+
+/* headphones to a second output: fd of its (non-blocking) pipe, or -1 for off */
+API void djeng_ptarget(int extra) { ptarget = PTARGET0 + (extra < 0 ? 0 : extra > 8192 ? 8192 : extra); }
+
+API void djeng_phones(int fd) { pfill = -1; pnew = 1; pfd = fd; phon = fd >= 0; }
+
+API int djeng_start(DjMix *m, int fd, int block) {
+    if (!inited) init();
+    if (running) return 0;
+    om = m; ofd = fd; oblock = block > MAXN ? MAXN : block;
+    pin(m);
+    rrunning = 1;
+    if (pthread_create(&rth, 0, reader_loop, 0)) rrunning = 0;
+    running = 1;
+    if (pthread_create(&th, 0, audio_loop, 0)) { running = 0; return -1; }
+    struct sched_param sp = { .sched_priority = 20 };
+    if (pthread_setschedparam(th, SCHED_FIFO, &sp) == 0) return 1;   /* real-time if allowed */
+    return 0;
+}
+
+API void djeng_stop(void) {
+    if (rrunning) { rrunning = 0; pthread_join(rth, 0); }
+    if (!running) return;
+    running = 0;
+    pthread_join(th, 0);
+}
+
+/* the audio thread's id (0 until it runs), so the app can ask rtkit to make it real-time */
+API long djeng_tid(void) { return atid; }
+
+API void djeng_lock(void) { pthread_mutex_lock(&mu); }
+API void djeng_unlock(void) { pthread_mutex_unlock(&mu); }
+#endif

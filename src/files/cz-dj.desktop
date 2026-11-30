@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=CZ DJ
+Comment=Two-deck DJ
+Exec=/usr/bin/cz-dj
+Icon=share/images/cz-dj.png
+Terminal=false

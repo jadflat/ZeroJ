@@ -1,0 +1,437 @@
+"""Record CZ DJ's master output to a local WAV (stdlib only).
+
+Device path: the C engine's audio thread taps every mixed block into a preallocated lock-free
+ring; Recorder.pump() drains that ring with djeng_rec_take() and feeds a writer thread.
+PC-test path (no djeng_start): the Python engine calls Recorder.push(bytes) with each block.
+
+Neither push() nor pump() writes to disk; full chunks (default 64 KiB) go to a queue that a
+separate writer thread drains. There is no allocation or file I/O in the block-sized path
+beyond one reusable memoryview, and flush/fsync happens only when the file is closed.
+"""
+
+import ctypes as C
+import os
+import queue
+import struct
+import threading
+import time
+
+__all__ = ["Recorder", "free_bytes", "usb_mounted"]
+
+_STOP = object()          # queue sentinel: everything before it has already been written
+_KEEP = object()          # "no chunk this wakeup" for the writer's timeout
+MIB = 1024 * 1024
+
+
+def _wav_header(data_bytes, rate):
+    """44-byte RIFF/WAVE header for PCM s16 stereo at `rate`."""
+    return struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + int(data_bytes), b"WAVE",
+                       b"fmt ", 16, 1, 2, int(rate), int(rate) * 4, 4, 16, b"data", int(data_bytes))
+
+
+def free_bytes(path):
+    """Free bytes on the filesystem holding `path`, or None when it cannot be determined."""
+    try:
+        st = os.statvfs(path)                          # POSIX
+        return int(st.f_bavail) * int(st.f_frsize)
+    except (AttributeError, OSError, ValueError, TypeError):
+        pass
+    if os.name == "nt":                                # Windows has no statvfs
+        try:
+            free = C.c_ulonglong(0)
+            root = os.path.splitdrive(os.path.abspath(path))[0] + os.sep
+            ok = C.windll.kernel32.GetDiskFreeSpaceExW(C.c_wchar_p(root), None, None,
+                                                       C.byref(free))
+            return int(free.value) if ok else None
+        except Exception:
+            return None
+    return None
+
+
+def _removable_block(dev):
+    """True when a Linux /dev/sd* device is marked removable (USB card) or USB-connected."""
+    name = os.path.basename(dev)
+    if not name.startswith("sd") and not name.startswith("ub"):
+        return False
+    try:
+        with open("/sys/block/" + name + "/removable", "r") as f:
+            if f.read().strip() == "1":
+                return True
+    except OSError:
+        pass
+    try:
+        link = os.path.realpath("/sys/block/" + name + "/device")
+        return "usb" in link.lower()
+    except OSError:
+        return False
+
+
+def usb_mounted(path):
+    """Conservative check that `path` is not on a mounted USB/removable/read-only filesystem."""
+    p = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    low = p.replace("\\", "/").lower()
+    if low.startswith(("/media/", "/mnt/", "/run/media/", "/volumes/")):
+        return True
+    if os.name == "nt":
+        try:
+            root = os.path.splitdrive(p)[0] + os.sep
+            t = C.windll.kernel32.GetDriveTypeW(C.c_wchar_p(root))
+            if t in (1, 2, 5):                         # no root, removable, CD-ROM
+                return True
+        except Exception:
+            pass
+        return False
+    mounts = ""
+    for fn in ("/proc/mounts", "/etc/mtab"):
+        try:
+            with open(fn, "r", encoding="utf-8", errors="replace") as f:
+                mounts = f.read()
+            break
+        except OSError:
+            continue
+    best = None
+    for line in mounts.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        mp = parts[1].replace("\\040", " ")
+        if p == mp or p.startswith(mp.rstrip("/") + "/"):
+            if best is None or len(mp) > len(best[1]):
+                best = (parts[0], mp, parts[3])
+    if best is None:
+        return False
+    dev, _mp, opts = best
+    return "ro" in opts.split(",") or _removable_block(dev) or "/usb" in dev.lower()
+
+
+def _default_lib():
+    """Find a patched djeng shared library next to this module (or via CZDJ_LIB), if present."""
+    env = os.environ.get("CZDJ_LIB")
+    here = os.path.dirname(os.path.abspath(__file__))
+    names = ("libdjeng.so", "djeng.so", "djeng.dll",
+             os.path.join("bin", "libdjeng.so"), os.path.join("bin", "djeng.dll"))
+    for p in ([env] if env else []) + [os.path.join(here, n) for n in names]:
+        if p and os.path.isfile(p):
+            try:
+                return C.CDLL(p)
+            except OSError:
+                continue
+    return None
+
+
+class Recorder:
+    """Writer-side recorder. Construct with `lib=czdj.LIB` on the device to enable pump()."""
+
+    def __init__(self, rate=48000, out_dir=os.path.expanduser("~/djmix"),
+                 free_margin_mib=100, lib=None, chunk_frames=8192, take_frames=8192,
+                 max_chunks=256, space_check_s=2.0):
+        self.rate = int(rate)
+        self.out_dir = os.path.abspath(os.path.expanduser(out_dir))
+        self.free_margin_mib = float(free_margin_mib)
+        self._margin = int(self.free_margin_mib * MIB)
+        self._chunk_bytes = max(1, int(chunk_frames)) * 4
+        self._take_frames = max(1, int(take_frames))
+        self._max_chunks = max(1, int(max_chunks))
+        self._space_check_s = max(0.05, float(space_check_s))
+        self._lock = threading.Lock()
+        self._queue = queue.Queue()
+        self._stage = bytearray(self._chunk_bytes)    # reused forever, no per-block allocation
+        self._stage_n = 0
+        self._carry = bytearray(4)                    # incomplete frame across two pushes
+        self._carry_n = 0
+        self._py_dropped = 0                          # chunks dropped when the queue backed up
+        self._written = 0                             # audio data bytes handed to the file
+        self._active = False
+        self._t0 = 0.0
+        self._elapsed = 0.0
+        self._path = None
+        self._file = None
+        self._writer = None
+        self._last_message = ""
+        self._auto_stopped = False                    # writer hit the disk-space guard
+        self._cbuf = (C.c_int16 * (self._take_frames * 2))()   # reused by every pump()
+        self._cbuf_mv = memoryview(self._cbuf).cast("B")
+        self._statbuf = (C.c_int64 * 4)()
+        self.attach_lib(_default_lib() if lib is None else lib)
+
+    # -- C library (optional) -------------------------------------------------------------
+    def attach_lib(self, lib):
+        """Attach a ctypes CDLL exporting djeng_rec_{begin,end,take,stats}; None disables pump."""
+        self._lib = lib
+        self._take = getattr(lib, "djeng_rec_take", None) if lib is not None else None
+        self._begin = getattr(lib, "djeng_rec_begin", None) if lib is not None else None
+        self._end = getattr(lib, "djeng_rec_end", None) if lib is not None else None
+        self._stats = getattr(lib, "djeng_rec_stats", None) if lib is not None else None
+        try:
+            if self._take is not None:
+                self._take.argtypes = [C.POINTER(C.c_int16), C.c_int]
+                self._take.restype = C.c_int
+            if self._begin is not None:
+                self._begin.argtypes = []
+                self._begin.restype = C.c_int
+            if self._end is not None:
+                self._end.argtypes = []
+                self._end.restype = None
+            if self._stats is not None:
+                self._stats.argtypes = [C.POINTER(C.c_int64)]
+                self._stats.restype = None
+        except Exception:
+            pass                                       # plain Python fakes in tests are fine
+        return self
+
+    @property
+    def lib(self):
+        return self._lib
+
+    @lib.setter
+    def lib(self, value):
+        self.attach_lib(value)
+
+    # -- public API -----------------------------------------------------------------------
+    @property
+    def active(self):
+        return self._active
+
+    @property
+    def path(self):
+        return self._path
+
+    def start(self):
+        """Create ~/djmix lazily, open a fresh WAV and start the writer thread."""
+        with self._lock:
+            if self._active:
+                return (False, "already recording")
+            if self._writer is not None and self._writer.is_alive():
+                return (False, "writer still active")
+            if usb_mounted(self.out_dir):
+                return (False, "refusing mounted/USB path: " + self.out_dir)
+            if not self._space_ok():
+                return (False, "low disk space (need %d MiB free)" % self.free_margin_mib)
+            try:
+                os.makedirs(self.out_dir, exist_ok=True)
+                path = self._pick_path()
+                f = open(path, "wb", buffering=1 << 16)
+                f.write(_wav_header(0, self.rate))     # a valid file even if we crash mid-mix
+            except OSError as e:
+                return (False, "cannot create WAV: %s" % e)
+            self._file = f
+            self._path = path
+            self._written = 0
+            self._py_dropped = 0
+            self._stage_n = self._carry_n = 0
+            self._elapsed = 0.0
+            self._t0 = time.perf_counter()
+            self._last_message = ""
+            self._auto_stopped = False
+            self._active = True
+            if self._begin is not None:                # device path: start the C tap
+                try:
+                    self._begin()
+                except Exception:
+                    pass
+            self._writer = threading.Thread(target=self._writer_loop, daemon=True,
+                                            name="mixrec-writer")
+            self._writer.start()
+            return (True, "recording " + os.path.basename(path))
+
+    def stop(self):
+        """Stop the C tap, drain its ring, finalize the RIFF sizes and fsync; idempotent."""
+        with self._lock:
+            if not self._active and not self._auto_stopped:
+                return (False, "not recording")
+            self._active = False
+            w = self._writer
+        if self._end is not None:                     # no more pushes from the audio thread
+            try:
+                self._end()
+            except Exception:
+                pass
+        for _ in range(4096):                         # bounded tail drain (usually 1-2 calls)
+            n = self._take_raw()
+            if not n:
+                break
+            self._feed(self._cbuf_mv[:n * 4], force=True)
+        self._close_stage()
+        try:
+            self._queue.put_nowait(_STOP)
+        except Exception:
+            pass
+        if w is not None:
+            try:
+                w.join(timeout=10)
+            except Exception:
+                pass
+        if self._t0:
+            self._elapsed = time.perf_counter() - self._t0
+        with self._lock:
+            self._writer = None
+            self._file = None
+            self._auto_stopped = False
+        msg = self._last_message or "saved " + os.path.basename(self._path or "")
+        return (True, msg)
+
+    def toggle(self):
+        """Start when idle, stop when recording; always returns a (bool, str) tuple."""
+        return self.stop() if self._active else self.start()
+
+    def push(self, data):
+        """Feed one PC-test engine block (bytes or memoryview). Never raises."""
+        try:
+            if not self._active:
+                return
+            mv = memoryview(data)
+            if mv.ndim != 1 or mv.itemsize != 1 or not mv.c_contiguous:
+                mv = mv.cast("B")
+            if mv.ndim != 1:
+                mv = mv.reshape(-1)
+            self._feed(mv)
+        except BaseException:
+            return
+
+    def pump(self):
+        """Drain the C ring via djeng_rec_take() (device path). Never raises."""
+        try:
+            if not self._active:
+                return
+            n = self._take_raw()
+            if n:
+                self._feed(self._cbuf_mv[:n * 4], force=True)
+        except BaseException:
+            return
+
+    def status(self):
+        """(recording, elapsed_seconds, MiB_written, dropped_frames)."""
+        rec = bool(self._active)
+        elapsed = (time.perf_counter() - self._t0) if (rec and self._t0) else self._elapsed
+        dropped = self._py_dropped
+        if self._stats is not None:
+            try:
+                self._stats(self._statbuf)
+                dropped = max(dropped, int(self._statbuf[1]))
+            except Exception:
+                pass
+        return (rec, float(elapsed), self._written / float(MIB), int(dropped))
+
+    # -- internals ------------------------------------------------------------------------
+    def _space_ok(self):
+        if self._margin <= 0:
+            return True
+        try:
+            free = free_bytes(self._path or self.out_dir)
+        except Exception:
+            return True
+        return free is None or free >= self._margin
+
+    def _pick_path(self):
+        base = time.strftime("mix_%Y%m%d_%H%M%S")
+        p = os.path.join(self.out_dir, base + ".wav")
+        i = 1
+        while os.path.exists(p):
+            p = os.path.join(self.out_dir, "%s_%d.wav" % (base, i))
+            i += 1
+        return p
+
+    def _take_raw(self):
+        if self._take is None:
+            return 0
+        try:
+            n = int(self._take(self._cbuf, self._take_frames))
+            return n if 0 < n <= self._take_frames else 0
+        except Exception:
+            return 0
+
+    def _enqueue(self, data):
+        try:
+            if self._queue.qsize() >= self._max_chunks:
+                self._py_dropped += len(data) // 4
+                return
+            self._queue.put_nowait(data)
+        except Exception:
+            self._py_dropped += len(data) // 4
+
+    def _flush_stage(self):
+        if self._stage_n:
+            self._enqueue(bytes(self._stage[:self._stage_n]))
+            self._stage_n = 0
+
+    def _close_stage(self):
+        usable = self._stage_n & ~3                   # never write a partial frame
+        if usable:
+            self._enqueue(bytes(self._stage[:usable]))
+        self._stage_n = self._carry_n = 0
+
+    def _feed(self, mv, force=False):
+        """Copy bytes into the reusable stage; queue a chunk only when it fills."""
+        if not (force or self._active):
+            return
+        n = mv.nbytes
+        off = 0
+        if self._carry_n:                             # finish a frame split across two blocks
+            k = min(4 - self._carry_n, n)
+            self._carry[self._carry_n:self._carry_n + k] = mv[:k]
+            self._carry_n += k
+            off = k
+            if self._carry_n == 4:
+                self._stage[self._stage_n:self._stage_n + 4] = self._carry
+                self._stage_n += 4
+                self._carry_n = 0
+                if self._stage_n == self._chunk_bytes:
+                    self._flush_stage()
+        whole = ((n - off) // 4) * 4
+        pos = 0
+        while pos < whole:
+            k = min(self._chunk_bytes - self._stage_n, whole - pos)
+            self._stage[self._stage_n:self._stage_n + k] = mv[off + pos:off + pos + k]
+            self._stage_n += k
+            pos += k
+            if self._stage_n == self._chunk_bytes:
+                self._flush_stage()
+        off += whole
+        if off < n:
+            rem = n - off
+            self._carry[:rem] = mv[off:]
+            self._carry_n = rem
+
+    def _write_chunk(self, f, data):
+        try:
+            f.write(data)
+            self._written += len(data)
+            return True
+        except OSError as e:
+            self._last_message = "write failed: %s" % e
+            self._active = False
+            return False
+
+    def _writer_loop(self):
+        f = self._file
+        nxt = time.perf_counter() + self._space_check_s
+        try:
+            while True:
+                try:
+                    item = self._queue.get(timeout=0.2)
+                except queue.Empty:
+                    item = _KEEP
+                if item is _STOP:
+                    break
+                if item is not _KEEP and not self._write_chunk(f, item):
+                    break
+                now = time.perf_counter()
+                if now >= nxt:
+                    nxt = now + self._space_check_s
+                    if not self._space_ok():
+                        self._last_message = "stopped: low disk space"
+                        self._active = False
+                        self._auto_stopped = True
+                        break
+        finally:
+            try:
+                f.seek(0)
+                f.write(_wav_header(self._written, self.rate))
+                f.flush()
+                os.fsync(f.fileno())
+            except Exception as e:
+                self._last_message = "finalize failed: %s" % e
+            try:
+                f.close()
+            except Exception:
+                pass

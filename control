@@ -1,0 +1,16 @@
+Package: cz-dj
+Version: @VERSION@
+Architecture: arm64
+Maintainer: CZ DJ <cz-dj@localhost>
+Installed-Size: @SIZE@
+Section: sound
+Priority: optional
+Depends: libc6 (>= 2.36), python3 (>= 3.11), python3-numpy, python3-pil, python3-evdev, ffmpeg, pipewire, pipewire-bin, pipewire-pulse, wireplumber, libspa-0.2-bluetooth, pulseaudio-utils, bluez, rtkit, smbclient, samba-common-bin, libglib2.0-bin, udisks2, util-linux, iproute2, procps, systemd, fonts-dejavu-core, fonts-dejavu-extra
+Recommends: applaunch, network-manager, rfkill
+Description: two-deck DJ app for the M5Stack Cardputer Zero
+ Two decks with waveforms, beat grids, sync, loops, cue points, EQ and mixing,
+ headphone cue on USB audio, master output to a Bluetooth speaker, tracks from
+ the card, a USB drive (Rekordbox cues are read) or a NAS, optional HDMI view
+ and mix and video recording. All settings are made inside the app. Runs as
+ the normal user: no services, no admin rules, no install scripts. Opening a
+ USB drive may need an administrator (see the README).

@@ -1,0 +1,30 @@
+#!/bin/sh
+# CZ DJ: pause the app launcher while DJ owns the screen and keyboard, resume it afterwards.
+APP=/usr/lib/cz-dj
+export PYTHONDONTWRITEBYTECODE=1
+if [ "$1" = "--remove-settings" ]; then
+    exec /usr/bin/python3 -B "$APP/czdj_launch.py" --remove-settings
+fi
+# one CZ DJ at a time: a second start must not resume the launcher or blank screens under the first
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/cz-dj.lock
+exec 9>"$LOCK"
+flock -w 2 9 || { echo "CZ DJ is already running" >&2; exit 1; }
+L=$(pidof M5CardputerZero-APPLaunch 2>/dev/null)
+cleanup() {
+    # shellcheck disable=SC2086
+    [ -n "$L" ] && kill -CONT $L 2>/dev/null
+    /usr/bin/python3 -B "$APP/czdj_launch.py" --cleanup
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# if this script is killed outright: as soon as the lock is free, resume the launcher and give back
+# what the app changed (radios, HDMI screen)
+# shellcheck disable=SC2016
+setsid flock "$LOCK" sh -c '[ -n "$1" ] && kill -CONT $1 2>/dev/null
+    exec /usr/bin/python3 -B "$2/czdj_launch.py" --cleanup' sh "$L" "$APP" 9>&- </dev/null >/dev/null 2>&1 &
+# shellcheck disable=SC2086
+[ -n "$L" ] && kill -STOP $L 2>/dev/null
+cd "$APP" || exit 1
+/usr/bin/python3 -B "$APP/czdj_launch.py" "$@"

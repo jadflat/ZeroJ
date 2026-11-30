@@ -1,0 +1,30 @@
+{
+  "title": "CZ DJ",
+  "summary": "Two-deck DJ mixer with sync, loops, headphone cue and recording",
+  "categories": [
+    "Media"
+  ],
+  "screenshots": [
+    "screenshots/1-mix.png",
+    "screenshots/2-library.png",
+    "screenshots/3-menu.png",
+    "screenshots/4-bluetooth.png",
+    "screenshots/5-performance.png"
+  ],
+  "description": "Two decks with waveforms, beat grids, sync, loops, cue points and EQ. Headphone cue on a USB sound card, main output to a Bluetooth speaker. Music from the card, a USB drive (Rekordbox cues are read) or a network share. Optional HDMI view and mix and video recording.\n\nIf your system lets only an administrator mount USB drives, CZ DJ shows the command to type, and the README gives an optional one-time rule; the app never asks for a password.\n\nRuns as the normal user: no services, no admin rules. At the first start it writes two Bluetooth and routing settings to the user's WirePlumber folder and restarts the sound session once; remove them with cz-dj --remove-settings.",
+  "license": "MIT",
+  "icon": "cz-dj.png",
+  "permissions": {
+    "camera": false,
+    "microphone": false,
+    "imu": false,
+    "network": true,
+    "additional_hardware": true,
+    "background_service": false,
+    "external_display": true
+  },
+  "share_code": "CZDJ",
+  "author": {
+    "display_name": "CZ DJ"
+  }
+}
