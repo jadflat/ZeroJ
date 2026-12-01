@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -749,6 +749,13 @@ def seg_text(dr, x, y, text, h, col=SEG_ON):
     return x - 1
 
 
+def clock_text(dr, x, y, text, col):
+    """0.3.146: a time ending in frames, as two strips: "-m:ss:" (new once a second) and "ff" (75 in all)"""
+    head = text[:-2]
+    seg_text(dr, x, y, head, 9, col)
+    seg_text(dr, x + len(head) * 6, y, text[-2:], 9, col)
+
+
 # ------------------------------------------------------------------------------------- dot-matrix LCD
 # 0.3.62: the track titles on a 5x7 dot-matrix LCD (HD44780 style, unlit dots faintly visible).
 # Panel: 1 px dots, 6 px cells. NATIVE 1080: the same strip with round dots, one overlay per title.
@@ -971,7 +978,7 @@ DECK_BG, MIX_BG = (27, 28, 33), (14, 14, 17)
 LCD_BG, LCD_EDGE = (4, 7, 10), (62, 64, 76)
 RING_OFF = (50, 50, 58)
 FILT_NEG, FILT_POS = (170, 90, 255), (60, 220, 230)
-MVOL_C, MVOL_LIT = (60, 220, 90), (190, 255, 200)      # 0.3.94: the master level knob
+MVOL_C, MVOL_LIT = None, (225, 225, 235)                # 0.3.94: the master level knob; no value arc
 
 
 def _lanczos():
@@ -1068,7 +1075,7 @@ class Skin:
             def paint(dr, s):
                 def bright(c):
                     return tuple(int(v * 0.7 + 255 * 0.3) for v in c)
-                bcol = bright(col)                                   # the value arc / indicator, 30% toward white
+                bcol = col and bright(col)                           # the value arc / indicator, 30% toward white
                 if lit:
                     c, r1 = 6.5 * s, 6.3 * s
                     dr.ellipse((c - r1, c - r1, c + r1, c + r1), outline=ring, width=int(1.0 * s))
@@ -1078,7 +1085,7 @@ class Skin:
                 box = (c - r1, c - r1, c + r1, c + r1)
                 _arc(dr, box, 135, 405, fill=ring, width=int((1.4 if lit else 1.3) * s))
                 a, a0 = 270 + q / 20 * 135, 135 if uni else 270      # uni (0.3.66): the arc from the minimum
-                if (q > -20 if uni else q) and not kill:
+                if col and (q > -20 if uni else q) and not kill:
                     _arc(dr, box, min(a0, a), max(a0, a), fill=bcol, width=int(1.6 * s))
                 dr.ellipse((c - r2, c - r2, c + r2, c + r2), fill=(160, 22, 22) if kill else (62, 62, 70),
                            outline=(110, 110, 122), width=max(1, s // 2))
@@ -1096,7 +1103,7 @@ class Skin:
         box = (c - r1, c - r1, c + r1, c + r1)
         _arc(dr, box, 135, 405, fill=ring, width=int(1.1 * s))
         a, a0 = 270 + q / 20 * 135, 135 if uni else 270
-        if (q > -20 if uni else q) and not kill:
+        if col and (q > -20 if uni else q) and not kill:
             _arc(dr, box, min(a0, a), max(a0, a), fill=col, width=int(1.9 * s))
         dr.ellipse((c - r2, c - r2, c + r2, c + r2), fill=(150, 15, 60) if kill else (18, 16, 34),
                    outline=(255, 60, 110) if kill else (84, 70, 135), width=max(1, s // 2))
@@ -2100,6 +2107,85 @@ def ind_sink_parse(line):
     return str(name) if name else ""
 
 
+def jack_in():
+    """0.3.148: True when something is in the headphone jack (the codec then mutes the speaker).
+    CZDJ_JACK=1/0 stands in on the PC."""
+    v = os.environ.get("CZDJ_JACK")
+    if v is not None:
+        return v == "1"
+    try:
+        r = subprocess.run(["amixer", "-c", "ES8389Audio", "cget",
+                            "iface=CARD,name='Headphones Jack'"],
+                           capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "values=on" in r.stdout
+
+
+SPLIT_LABELS = ("Off", "L cue / R master", "L master / R cue", "Speaker + R cue")
+
+
+def amix(*args):
+    """amixer on the unit's own sound card: its output, "" on failure"""
+    try:
+        return subprocess.run(["amixer", "-c", "ES8389Audio", *args], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class SpeakerKeep:
+    """0.3.149: while want() is true the speaker is switched back on (a plug in the jack switches it off).
+    When want() ends it goes off again, if the plug is still in."""
+
+    def __init__(self, want, run=amix, plugged=None):
+        self.want, self.run, self.plugged = want, run, plugged
+        self.forced, self.done, self.thread = False, threading.Event(), None
+
+    def step(self):
+        if self.want():
+            if ": values=off" in self.run("cget", "name='Speaker Switch'"):
+                self.run("-q", "cset", "name='Speaker Switch'", "on")
+                self.forced = True
+        elif self.forced:
+            self.forced = False
+            if (self.plugged or jack_in)():
+                self.run("-q", "cset", "name='Speaker Switch'", "off")
+
+    def start(self):
+        def loop():
+            while not self.done.wait(1.0):
+                self.step()
+        self.thread = threading.Thread(target=loop, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.done.set()
+        if self.thread is not None:
+            self.thread.join(5)
+        self.want = lambda: False
+        self.step()
+
+
+SPK = "#spk"                                # 0.3.151: key suffix of "Internal Speaker" (same node as "Line Out")
+
+
+def own_route(master, phones, dm, dp, current=None):
+    """The Audio outputs choices on the unit's own sound card -> (split or None, speaker kept on, no phones
+    stream, note). dm / dp: the chosen devices or None; current: the node an "auto" master is on (None: unknown)."""
+    side = lambda key, d: ("spk" if key.endswith(SPK) else "line") if d and d["kind"] == "builtin" else None
+    ms, ps = side(master, dm), side(phones, dp)
+    if ps and master == "auto" and current in (None, dp["node"]):
+        ms = "line" if ps == "spk" else "spk"       # the master is on this card anyway: it takes the other one
+    keep = "spk" in (ms, ps)
+    if not (ms and ps):
+        return None, keep, False, ""
+    if ms == ps:
+        return None, keep, True, "Phones: same output as the master, no cue"
+    if ms == "spk":
+        return 3, True, True, "Speaker: master. Right ear: cue"
+    return 1, True, True, "Speaker: cue. Right ear: master"
+
+
 def audio_devices():
     """0.3.62: every PipeWire output as dicts (key, node, label, kind). The key stays the same across boots:
     the ALSA node name, or "bt:<speaker name>" for Bluetooth (never the MAC). Read-only (pw-dump).
@@ -2133,7 +2219,9 @@ def audio_devices():
         elif ".usb-" in low or bus == "usb":
             kind, key, label = "usb", node, "USB " + (desc.split(" Analog")[0].split(" Digital")[0] or "audio")
         else:
-            kind, key, label = "builtin", node, "Built-in"
+            kind, key, label = "builtin", node, "Line Out"
+            if not any(d["key"] == node + SPK for d in out):
+                out.append({"key": node + SPK, "node": node, "label": "Internal Speaker", "kind": kind})
         if any(d["key"] == key for d in out):
             continue
         d = {"key": key, "node": node, "label": label[:24], "kind": kind}
@@ -2372,7 +2460,8 @@ class Engine:
         self.cards, self.builtin = (), None
         self.master_sink = None                 # explicit pw-cat --target; None = PipeWire default
         self.phones, self.phones_name, self.phones_msg, self.phones_busy = None, None, "", False
-        self.split_want = False
+        self.split_want = 0
+        self.route, self.spk_on = None, False    # 0.3.151: set by Audio outputs
         self.phones_pref, self.phones_label = None, ""   # 0.3.62: None = auto (a USB card), "" = off, else a sink node
         wav = os.environ.get("CZDJ_WAV")
         # a test run (null sink, WAV, or CZDJ_SINK: a PipeWire null sink) never reaches the speaker or the USB
@@ -2494,8 +2583,12 @@ class Engine:
 
     @split.setter
     def split(self, v):
-        self.split_want = bool(v)
-        self.m.split = int(self.split_want and self.phones is None)     # USB headphones: the master stays stereo
+        self.split_want = int(v)                    # SPLIT_LABELS; djeng: 1 L cue / R master, 2 L master / R cue
+        self.m.split = min(self.split_eff, 2) if self.phones is None else 0     # USB headphones: master stays stereo
+
+    @property
+    def split_eff(self):
+        return self.split_want if self.route is None else self.route
     mlevel = property(lambda s: s.m.mlevel)
     busy = property(lambda s: s.m.busy)
     worst = property(lambda s: s.m.worst)
@@ -4879,7 +4972,8 @@ GROUPS = {
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Back"],
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
-    "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "BT adaptor", "Back"],
+    "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "BT adaptor", "Reset devices",
+                  "Back"],
     "Display": ["View", "Colours", "Waveform colours", "Pop ups", "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
@@ -5177,7 +5271,12 @@ class App:
             self.btbuf = int(self.cfg.get("btbuf", 0)) % len(BT_BUF_LABELS)
         except (TypeError, ValueError):
             self.btbuf = 0                   # 0.3.68: esc > BT buffer, cfg index (Off by default)
-        self.eng.split = bool(self.cfg.get("split", False))
+        sp = self.cfg.get("split", 0)
+        self.eng.split = sp if sp in (0, 1, 2, 3) else 0
+        self.spk = None
+        if not self.eng.test:
+            self.spk = SpeakerKeep(lambda: self.eng.spk_on or (self.eng.split_eff == 3 and self.eng.phones is None))
+            self.spk.start()
         self.quant = bool(self.cfg.get("quant", True))
         self.pstep_i = int(self.cfg.get("pstep", 0)) % len(PITCH_STEPS)
         self.range_i = int(self.cfg.get("trange", 0)) % len(RANGES)       # default ±8%
@@ -6956,7 +7055,7 @@ class App:
             return "BT volume" if v is None else f"BT volume {v}%"
         d = self.decks[di]
         if what == "tempo":
-            bpm = f"  {d.bpm * d.base_rate():.1f} BPM" if d.loaded and d.bpm > 0 else ""
+            bpm = f"  {d.bpm * d.base_rate():.2f} BPM" if d.loaded and d.bpm > 0 else ""
             return f"Tempo {d.name} {d.tempo:+.2f}%{bpm}"
         if what == "gain":
             return f"Deck {d.name} gain {MIX.deck_db[di]:+.1f} dB"
@@ -7958,7 +8057,10 @@ class App:
                 self.cfg["popups"] = not self.cfg.get("popups", True)
                 self.toast_msg = ""
             elif m == "Split cue":
-                self.eng.split = not self.eng.split
+                if self.eng.route is not None:
+                    self.toast("Set by Outputs > Audio outputs", 2.5)
+                else:
+                    self.eng.split = (self.eng.split + 1) % len(SPLIT_LABELS)
             elif m == "Quantize":
                 self.quant = not self.quant
             elif m == "Recording":
@@ -8474,10 +8576,26 @@ class App:
         threading.Thread(target=job, daemon=True).start()
 
     def aud_apply(self):
+        """(thread) the unit's own two outputs (split, speaker), then the phones and the master"""
+        e = self.eng
+        m, ph = self.aud["master"], self.aud["phones"]
+        dm, dp = self.aud_dev(m), self.aud_dev(ph)
+        cur = None
+        if m == "auto" and dp and dp["kind"] == "builtin" and not e.test:
+            cur = BT.current_sink()
+        e.route, e.spk_on, same, note = own_route(m, ph, dm, dp, cur)
+        e.split = e.split_want
+        self.aud_move(same)
+        if note and not self.aud_msg.startswith("Move failed"):
+            self.aud_msg = note
+
+    def aud_move(self, same):
         """(thread) the phones: tell the engine; the master: move the czdj-master stream only"""
         e = self.eng
         ph = self.aud["phones"]
-        if ph == "auto":
+        if same:                                 # the cue is inside the master stream
+            e.phones_label, e.phones_pref = "", ""
+        elif ph == "auto":
             e.phones_pref, e.phones_label = None, ""
         elif ph == "off":
             e.phones_pref = ""
@@ -9552,7 +9670,7 @@ class App:
             return BT_BUF_LABELS[self.btbuf]
         if m == "Auto mix":
             return self.cfg["automix"][self.cfg["automix_i"]]["name"]
-        return {"Split cue": "L cue / R master" if self.eng.split else "Off",
+        return {"Split cue": SPLIT_LABELS[self.eng.split_eff],
                 "Quantize": "On" if self.quant else "Off",
                 "Tempo range": f"\u00b1{RANGES[self.range_i]}%",
                 "Pitch step": f"{PITCH_STEPS[self.pstep_i]:g}%",
@@ -10536,7 +10654,7 @@ class App:
             t = d.tempo
             pt = f"{t:+.2f}%" if abs(t) > 0.005 else " 0.00%"      # 0.3.43: CDJ-100 style 7-segment numbers
             xe = seg_text(dr, x0 + 4, y + 1, pt, 11)
-            bs = f"{d.eff_bpm():5.1f}"
+            bs = f"{d.eff_bpm():6.2f}"
             seg_text(dr, max(xe + 3, x0 + 97 - seg_width(bs, 11)), y + 1, bs, 11)   # 0.3.44: same size as the pitch
 
     def pad_target(self, di):
@@ -10585,7 +10703,7 @@ class App:
         dr.rectangle((x, y, x + 22, y + 8), fill=FX_COL)
         dr.text((x + 12 - dr.textlength(name, font=F8B) / 2, y - 1), name, font=F8B, fill=(10, 10, 12))
 
-    def info(self, dr, d, y):
+    def info(self, dr, d, y, clock=True):
         di = d.idx
         dr.rounded_rectangle((0, y, 10, y + 8), 2, fill=DECK_COL[di])
         dr.text((3, y - 2), d.name, font=F10B, fill=(0, 0, 0))
@@ -10606,7 +10724,8 @@ class App:
         left = (d.n - d.heard()) / SR               # 0.3.36: the BPM moved to the tempo LCD, next to the pitch
         rt = f"-{mmssf(left)}"
         x2 = W - 2 - seg_width(rt, 9)
-        seg_text(dr, x2, y, rt, 9, SEG_RED if left < 30 else SEG_ON)
+        if clock:
+            clock_text(dr, x2, y, rt, SEG_RED if left < 30 else SEG_ON)
         # 0.3.62: the title on a 5x7 dot-matrix LCD strip, "TITLE / ARTIST"
         title = (d.title + (f" / {d.artist}" if d.artist else "")).upper()
         right = ind_r if di == 1 else x2
@@ -10799,7 +10918,13 @@ class App:
         if not d.loaded:
             return None
         left = (d.n - d.heard()) / SR
-        return mmssf(left), left < 30, d.title, d.artist, d.c.fx
+        return len(mmssf(left)), d.title, d.artist, d.c.fx     # 0.3.146: the digits are _clock_key's
+
+    def _clock_key(self, d):
+        if d.status or not d.loaded:
+            return None
+        left = (d.n - d.heard()) / SR
+        return f"-{mmssf(left)}", left < 30
 
     def _wave_key(self, d):
         if not d.loaded:
@@ -10815,7 +10940,7 @@ class App:
         a = None
         if d.loaded:
             t = d.tempo
-            a = f"{t:+.2f}%" if abs(t) > 0.005 else "0", f"{d.eff_bpm():5.1f}"
+            a = f"{t:+.2f}%" if abs(t) > 0.005 else "0", f"{d.eff_bpm():6.2f}"
         return a, (d.nudge < 0) if d.nudge else None, self.range_i
 
     def _low_key(self, d):
@@ -10922,16 +11047,30 @@ class App:
         da, db = self.decks
         ra, ro = (0, 0, W, self.WY[0]), (0, self.WY[1] + self.WH, W, self.OY[1])
         rb = (0, self.OY[1], W, self.PY + 1)
-        box("top0", ra, self._info_key(da), lambda: restore(ra),
-            lambda dr: self.info(dr, da, self.IY[0] + 1), True)
+        def clock(d, y, drawn):
+            """0.3.146: the time's own box, redrawn also when its info row just was"""
+            k = self._clock_key(d)
+            if k is None:
+                return
+            name = "clock%d" % d.idx
+            if drawn:
+                dz.pop(name, None)
+            x = W - 2 - seg_width(k[0], 9)
+            rect = (x, y, W - 2, y + 9)
+            box(name, rect, k, lambda: restore(rect),
+                lambda dr: clock_text(dr, x, y, k[0], SEG_RED if k[1] else SEG_ON), True)
+        drawn = box("top0", ra, self._info_key(da), lambda: restore(ra),
+                    lambda dr: self.info(dr, da, self.IY[0] + 1, False), True)
+        clock(da, self.IY[0] + 1, drawn)
         ok, refs = self._ov_key(da)
         box("ov0", ro, ok, lambda: (restore(ro), ovw(da)), refs=refs)
         ok, refs = self._ov_key(db)
         iy = self.IY[1]
         ro1, rb = (0, self.OY[1], W, iy), (0, iy, W, self.PY + 1)
         box("ov1", ro1, ok, lambda: (restore(ro1), ovw(db)), refs=refs)
-        box("top1", rb, (self._info_key(db), self.ind_tag, self.ind_wifi_on, self.ind_lan_on), lambda: restore(rb),
-            lambda dr: self.info(dr, db, iy + 1), True)
+        drawn = box("top1", rb, (self._info_key(db), self.ind_tag, self.ind_wifi_on, self.ind_lan_on),
+                    lambda: restore(rb), lambda dr: self.info(dr, db, iy + 1, False), True)
+        clock(db, iy + 1, drawn)
         # the waveforms (with REC; one box for both while a toast lies across them)
         wk = [self._wave_key(d) for d in self.decks]
 
@@ -11148,8 +11287,8 @@ class App:
                 seg_text(dr, x + 3, 66, pt, 9, SEG_ON)
                 left = (d.n - d.heard()) / SR
                 rt = f"-{mmssf(left)}"
-                seg_text(dr, x + 95 - seg_width(rt, 9), 66, rt, 9, SEG_RED if left < 30 else SEG_ON)
-                seg_text(dr, x + 3, 75, f"{d.eff_bpm():.1f}", 9, col)
+                clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
+                seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
             for j in range(4):
                 hx, hw = twin_pad(di, j)
                 c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
@@ -11522,9 +11661,6 @@ class App:
                 lcd(W - 3 - 15 * 6, yy, txt, TXT, 15, right=True)
             return
         else:
-            for d in self.decks:
-                t = d.status or (f"{d.eff_bpm():.1f} {d.title}" if d.loaded else "empty")
-                lcd(4 + d.idx * 162, y + 2, f"{d.name} {t}", DECK_COL[d.idx], 25)
             s1 = None
             s2 = "f/x select  z/c change  enter  esc"
             if self.menu[self.menu_i] == "Analyse all":
@@ -11534,14 +11670,21 @@ class App:
                 s2 = "enter: choose which key does what on the mixer"
             if self.menu[self.menu_i] == "Auto mix":
                 s2 = "enter: the presets that space uses"
+            if self.menu[self.menu_i] == "Split cue" and self.eng.split_eff == 3:
+                s1, c1 = "Speaker: master. Right ear: cue A, B or master", TXT
+                s2 = "left ear: master  enter: change" if self.eng.route is None else "set by Audio outputs"
             if self.menu[self.menu_i] == "BT adaptor":
+                s1, c1 = "To use BT USB while the app runs: Reset devices", TXT
                 s2 = self.radio["msg"] or ("plug in a USB Bluetooth adaptor to switch"
                                            if len(self.radio["list"] or []) < 2 else
-                                           "enter: switch (sound stops for a few seconds)")
+                                           "enter: switch (one short hitch)")
+            if self.menu[self.menu_i] == "Reset devices":
+                s1, c1 = "Needed to switch to BT USB while the app is running", TXT
+                s2 = "enter: reset (asks first)"
         if s1 is not None:
             lcd(4, y + 2, s1, c1, 52)
         c2 = TXT if btmenu and (self.bt["msg"] or self.bt["status"].get("note")) else DIM
-        lcd(4, y + 13, s2, c2, 52)
+        lcd(4, y + (7 if s1 is None else 13), s2, c2, 52)
 
     def bar(self, dr, x, y, w, h, frac, col=CUE_COL):
         """a progress bar"""
@@ -11556,7 +11699,7 @@ class App:
             x = 4 + d.idx * 162
             dr.rectangle((x, y + 2, x + 8, y + 10), fill=DECK_COL[d.idx])
             dr.text((x + 2, y + 1), d.name, font=F9B, fill=(0, 0, 0))
-            t = d.status or (f"{d.eff_bpm():.1f} {d.title}" if d.loaded else "empty")
+            t = d.status or (f"{d.eff_bpm():.2f} {d.title}" if d.loaded else "empty")
             while t and dr.textlength(t, font=F9) > 138:
                 t = t[:-1]
             dr.text((x + 12, y + 1), t, font=F9, fill=TXT if d.playing else DIM)
@@ -11801,7 +11944,7 @@ class App:
                     tb = m.eff_bpm()
                     if any(abs(bpm * k / tb - 1) < 0.06 for k in (0.5, 1, 2)):
                         bc = PLAY_COL
-                dr.text((W - 100, y), f"{bpm:5.1f}", font=F12B, fill=bc)
+                dr.text((W - 100, y), f"{bpm:6.2f}", font=F12B, fill=bc)
                 dr.text((W - 58, y + 1), mmss(meta[3]) if meta[3] else "--:--", font=F11, fill=DIM)
             elif self.net_path is not None:
                 sz = self.net_info.get(name, (0, 0))[0]
@@ -12027,6 +12170,8 @@ class App:
                 self.card_copy.thread.join(3)        # the part file is removed
             self.drops.gap_max = max(self.drops.gap_max, float(self.eng.m.gap))
             self.drops.write("quit  " + self.drops.summary())
+            if self.spk is not None:
+                self.spk.close()
             self.eng.close()
             self.keys.close()
             self.screen.close()

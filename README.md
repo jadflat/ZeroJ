@@ -1,4 +1,4 @@
-# ZeroJ 0.6.1 (store edition)
+# ZeroJ 0.6.2 (store edition)
 
 A two-deck DJ app for the M5Stack Cardputer Zero. It runs as the normal user: no root service,
 no admin rules, no install scripts.
@@ -6,7 +6,7 @@ no admin rules, no install scripts.
 ## You need
 
 - A Cardputer Zero with its standard system (Debian 13, 64-bit) and app launcher.
-- A Bluetooth speaker (the main output).
+- A speaker for the main output: Bluetooth, or the built-in speaker or jack.
 - Optional: USB headphones or a USB sound card (headphone cue), an HDMI monitor,
   a USB drive or a NAS with your music.
 
@@ -31,6 +31,12 @@ never written), or set up a NAS or PC share in menu **Network** (only read).
 **Scan**, choose the speaker, **Connect**.
 
 **Headphones.** Plug in the USB sound card. It gets the cue (keys 1, 2, 3).
+
+**Without a USB sound card.** In menu **Outputs > Audio outputs** set **Master** to
+**Internal Speaker** and **Phones** to **Line Out**: the speaker plays the master, your right ear
+gets the cue (deck A, B or master) and your left ear the master. The other way round puts the cue
+on the speaker. The headphones are mono per ear. Menu **Headphones > Split cue** also splits left
+and right on one pair of headphones.
 
 ## Mixing
 

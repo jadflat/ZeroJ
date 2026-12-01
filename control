@@ -5,7 +5,7 @@ Maintainer: ZeroJ
 Installed-Size: @SIZE@
 Section: sound
 Priority: optional
-Depends: libc6 (>= 2.36), python3 (>= 3.11), python3-numpy, python3-pil, python3-evdev, ffmpeg, pipewire, pipewire-bin, pipewire-pulse, wireplumber, libspa-0.2-bluetooth, pulseaudio-utils, bluez, rtkit, smbclient, samba-common-bin, libglib2.0-bin, udisks2, util-linux, iproute2, procps, systemd, fonts-dejavu-core, fonts-dejavu-extra
+Depends: libc6 (>= 2.36), python3 (>= 3.11), python3-numpy, python3-pil, python3-evdev, ffmpeg, pipewire, pipewire-bin, pipewire-pulse, wireplumber, libspa-0.2-bluetooth, pulseaudio-utils, bluez, rtkit, smbclient, samba-common-bin, libglib2.0-bin, udisks2, util-linux, alsa-utils, iproute2, procps, systemd, fonts-dejavu-core, fonts-dejavu-extra
 Recommends: applaunch, network-manager, rfkill
 Description: two-deck DJ app for the M5Stack Cardputer Zero
  Two decks with waveforms, beat grids, sync, loops, hot cues, EQ and auto mix,

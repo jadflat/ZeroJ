@@ -893,6 +893,7 @@ API void djeng_mix(DjMix *m, int n, int16_t *out) {
             float cg = cuew[i] > 0.97f ? 0.97f / cuew[i] : 1.0f;  /* several cues: keep the sum below full scale */
             l = cue[i] * cg * (pva + (pv1 - pva) * i / n);
             r = mono;
+            if (m->split == 2) { r = l; l = mono; }     /* 0.3.149: the speaker takes the left side */
         }
         float a = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
         if (a > mpk) mpk = a;
@@ -1099,7 +1100,14 @@ static void *audio_loop(void *arg) {
         int64_t waited = (int64_t)((now_s() - t0) * 1e6);
         if (waited > dg_wait) dg_wait = waited;
         djeng_mix(om, oblock, buf);
-        rec_push(buf, oblock);        /* read-only tap; the write to ofd below is unchanged */
+        const int16_t *rb = buf;
+        if (om->split) {              /* 0.3.149: record the master side only, never the cue */
+            static int16_t tap[MAXN * 2];
+            int ch = om->split == 2 ? 0 : 1;
+            for (int i = 0; i < oblock; i++) tap[i * 2] = tap[i * 2 + 1] = buf[i * 2 + ch];
+            rb = tap;
+        }
+        rec_push(rb, oblock);         /* read-only tap; the write to ofd below is unchanged */
         pthread_mutex_unlock(&mu);
         double dt = now_s() - t0;
         int64_t flt = thread_majflt() - f0;
