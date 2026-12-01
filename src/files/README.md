@@ -1,4 +1,4 @@
-# ZeroJ 0.6.3 (store edition)
+# ZeroJ 0.6.4 (store edition)
 
 A two-deck DJ app for the M5Stack Cardputer Zero. It runs as the normal user: no root service,
 no admin rules, no install scripts.

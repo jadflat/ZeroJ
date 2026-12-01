@@ -24,12 +24,14 @@ No shell=True anywhere.
 import glob
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 
+import djbt
 import djradio
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -255,10 +257,33 @@ def apply(mode):
         blank()
 
 
+def unpin():
+    """an adaptor chosen for an output blocks that device on the other one only while the app runs: give
+    it back here too (the app was killed, or its settings are being removed)"""
+    def plain(name):
+        return re.sub(r"^LE[_-]", "", str(name or "").strip())
+    try:
+        if os.path.getsize(cfg_path()) > (1 << 20):
+            return
+        with open(cfg_path(), encoding="utf-8") as f:
+            names = json.load(f).get("bt_pinned")
+        if not isinstance(names, list) or not names:
+            return
+        names = {plain(n) for n in names}
+        devs = [(path, i[djbt.DEVICE_IF]) for path, i in djbt.bluez()[0].items() if djbt.DEVICE_IF in i]
+        macs = {d.get("Address") for _, d in devs if plain(d.get("Alias") or d.get("Name")) in names}
+        for path, d in devs:
+            if d.get("Address") in macs and d.get("Blocked"):
+                djbt._set(path, djbt.DEVICE_IF, "Blocked", False)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+
 def cleanup():
     """undo apply(): the HDMI screen blanked, a mirror unit that was running started again, and the
-    radios the app paused given back"""
+    radios the app paused and the blocked Bluetooth pairings given back"""
     djradio.restore()
+    unpin()
     try:
         with open(state_path()) as f:
             state = json.load(f)

@@ -124,7 +124,7 @@ def _id3v2(head: bytes) -> Tags:
                 (b"TPE1" if not short else b"TP1"): "artist",
                 (b"TALB" if not short else b"TAL"): "album",
                 (b"TBPM" if not short else b"TBP"): "bpm",
-                b"TDRC": "date", b"TYER": "date", b"TDAT": "date2", b"TYE": "date",
+                b"TDRC": "date", b"TYER": "date", b"TYE": "date",
                 b"TDRL": "date"}
         hops = 0
         while pos + (6 if short else 10) <= end and hops < 256:
@@ -149,8 +149,6 @@ def _id3v2(head: bytes) -> Tags:
                 bpm = bpm or _bpm(v)
             elif k == "date":
                 date = date or _date(v)
-            elif k == "date2" and not date:     # v2.3 TDAT is DDMM; combine with TYER later
-                date = date or v
             pos += n + fsz
         return Tags(title, artist, bpm, date, album)
     except Exception:

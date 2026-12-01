@@ -217,6 +217,18 @@ class Fetch:
         threading.Thread(target=self._run, args=(host, share, path), daemon=True).start()
 
     def _run(self, host, share, path):
+        try:
+            self._copy(host, share, path)
+        except Exception as e:                       # a full or failing card: never stuck at COPYING
+            self.err = str(e)[:80] or "copy failed"
+            try:
+                os.remove(self.dest + ".part")
+            except OSError:
+                pass
+        finally:
+            self.done = True
+
+    def _copy(self, host, share, path):
         tmp = self.dest + ".part"
         if locked(host):
             self.err, self.done = LOCK_MSG, True

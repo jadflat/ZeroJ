@@ -380,7 +380,6 @@ class RbIndex:
         try:
             self.tracks.append(m)
             self.by_path[norm_rel(m.path).lower()] = m
-            self.by_path[base_of(m.path).lower()] = m
             self.by_base.setdefault(base_of(m.path).lower(), []).append(m)
         except Exception:
             pass

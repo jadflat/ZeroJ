@@ -34,7 +34,7 @@ Network: the library's top has the NAS (an SMB share, djnet.py); a track is copi
          password and share (host, share, user, password, test). Copy to card: "On" keeps the
          file for good in the library folder "From NAS"; "Off" streams it through RAM into the decoder and keeps only the decoded audio
          (the audio cache every track has). The NAS is only read (see djnet.py's fail-safes).
-USB:     USB drives show at the library's top too (djusb.py): mounted read-only, browsed like a folder
+USB:     USB drives show at the library's top too (djusb.py): only read, never written, browsed like a folder
          (a Rekordbox USB export: its tracks are in Contents/)."""
 import array, itertools, json, math, os, re, select, signal, struct, subprocess, sys, threading, time, weakref
 from shutil import which as shutil_which
@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -2206,6 +2206,23 @@ def bt_addrs(objs, name):
     return out
 
 
+BT_BACK = "Not answering: back on the other adaptor"
+
+
+def bt_rank(d):
+    """0.3.156: 0 takes music, 1 not known, 2 paired and known not to (such as an "LE_" twin)"""
+    u = [str(x).lower() for x in d.get("UUIDs") or []]
+    if any(x.startswith("0000110b") for x in u):
+        return 0
+    return 2 if u and d.get("Paired") else 1
+
+
+def bt_named(name, mac):
+    """a "name" that is only the address (djbt does that for unnamed devices) is no name"""
+    name = str(name or "")
+    return "" if name.replace("-", ":").upper() == str(mac).upper() else name
+
+
 def audio_devices():
     """0.3.62: every PipeWire output as dicts (key, node, label, kind). The key stays the same across boots:
     the ALSA node name, or "bt:<speaker name>" for Bluetooth (never the MAC). Read-only (pw-dump).
@@ -2302,7 +2319,8 @@ def bt_reconnect(names, run=subprocess.run, held=(), stop=lambda: False):
         for name in names:
             addrs = bt_addrs(objs, name)
             dev = [(path, p) for path, p in objs.items()
-                   if str(val(p, "org.bluez.Device1", "Address")).upper() in addrs]
+                   if str(val(p, "org.bluez.Device1", "Address")).upper() in addrs
+                   and bt_rank({k: v.get("data") for k, v in p["org.bluez.Device1"].items()}) < 2]
             if any(val(p, "org.bluez.Device1", "Connected") for _, p in dev):
                 continue
             macs = {str(val(p, "org.bluez.Device1", "Address")).upper() for _, p in dev}
@@ -2352,11 +2370,20 @@ def bt_look(name, want, run, usb=_usb_radio, mac=None):
     ad = next((path for path, p in sorted(objs.items()) if "org.bluez.Adapter1" in p
                and usb(path.split("/")[-1]) == (want == "adaptor")), None)
     addr = val(objs.get(ad, {}), "org.bluez.Adapter1", "Address")
-    addrs = bt_addrs(objs, name) | ({mac.upper()} if mac else set())
+    extra = [mac] if isinstance(mac, str) else mac or ()
+    addrs = bt_addrs(objs, name) | {str(m).upper() for m in extra}
     devs = {path: {k: v.get("data") for k, v in p["org.bluez.Device1"].items()} for path, p in objs.items()
             if "org.bluez.Device1" in p
             and str(val(p, "org.bluez.Device1", "Address")).upper() in addrs}
     return ad, addr, devs
+
+
+def bt_macs(name, run=subprocess.run):
+    """the addresses known under this name; empty when BlueZ cannot be asked"""
+    try:
+        return {str(d.get("Address")).upper() for d in bt_look(name, "auto", run)[2].values()}
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
+        return set()
 
 
 def bt_set(run, path, key, on, iface="org.bluez.Device1"):
@@ -2376,24 +2403,34 @@ def bt_place(name, want, run=subprocess.run, connect=True, usb=_usb_radio):
             if want == "auto":
                 return True, "Adaptor: automatic"
             return False, PLACE_LABELS[want] + " adaptor not found"
-        mine = next((path for path, p in devs.items() if p.get("Adapter") == ad and p.get("Paired")), None)
+        mine = min((path for path, p in devs.items() if p.get("Adapter") == ad and p.get("Paired")
+                    and bt_rank(p) < 2), default=None,
+                   key=lambda path: (bt_rank(devs[path]), not devs[path].get("Connected"), path))
         if mine is None:
             for path, p in devs.items():
                 if p.get("Paired") and p.get("Blocked"):
                     bt_set(run, path, "Blocked", False)
             return False, "unpaired"
-        if connect:
-            bt_set(run, ad, "Powered", True, "org.bluez.Adapter1")
+        bt_set(run, ad, "Powered", True, "org.bluez.Adapter1")      # never block the others for a dead one
+        addr = str(devs[mine].get("Address")).upper()
+        blocked = []                                    # only this device: another of the same name stays
         for path, p in devs.items():
-            if path != mine and not p.get("Blocked"):
+            if path != mine and str(p.get("Address")).upper() == addr and not p.get("Blocked"):
                 bt_set(run, path, "Blocked", True)
+                blocked.append(path)
         if devs[mine].get("Blocked"):
             bt_set(run, mine, "Blocked", False)
         if not devs[mine].get("Trusted"):
             bt_set(run, mine, "Trusted", True)
         if connect and not devs[mine].get("Connected"):
             if _bus(run, "call", "org.bluez", mine, "org.bluez.Device1", "Connect", secs=20).returncode != 0:
-                return False, "Not answering: switch it on, then enter"
+                back = False
+                for path in blocked:                    # as it was: it plays on where it played
+                    bt_set(run, path, "Blocked", False)
+                    if devs[path].get("Connected"):
+                        back = _bus(run, "call", "org.bluez", path, "org.bluez.Device1", "Connect",
+                                    secs=20).returncode == 0 or back
+                return False, BT_BACK if back else "Not answering: switch it on, then enter"
         return True, name[:24] + " on " + PLACE_LABELS[want]
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
         return False, "Bluetooth: " + str(exc)[:40]
@@ -2406,39 +2443,62 @@ def bt_pair_on(name, want, run=subprocess.run, popen=subprocess.Popen, usb=_usb_
     others = []
     try:
         ad, addr, devs = bt_look(name, want, run, usb)
-        macs = [d.get("Address") for d in devs.values() if d.get("Address")]
+        macs = {str(d.get("Address")).upper() for d in devs.values() if d.get("Address")}
         if ad is None or not addr:
             return False, PLACE_LABELS[want] + " adaptor not found"
         if not macs:
             return False, "Unknown device: pair it once in Bluetooth"
-        mac = macs[0]
+        mac = ""
         bt_set(run, ad, "Powered", True, "org.bluez.Adapter1")
         for path, d in devs.items():                    # not back onto the other radio meanwhile
-            if d.get("Adapter") != ad and not d.get("Blocked"):
+            if d.get("Adapter") != ad and not d.get("Blocked") and bt_rank(d) < 2:
                 bt_set(run, path, "Blocked", True)
-                others.append(path)
+                others.append((path, str(d.get("Address")).upper()))
             elif d.get("Adapter") == ad and d.get("Blocked"):
                 bt_set(run, path, "Blocked", False)
         p = popen(["bluetoothctl", "--agent", "NoInputNoOutput"], stdin=subprocess.PIPE,
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        said, asked = bytearray(), [0]
+        out = getattr(p, "stdout", None)
+
+        def read():                                     # kept drained; the agent's questions are in it
+            try:
+                while True:
+                    b = os.read(out.fileno(), 4096)
+                    if not b:
+                        return
+                    said.extend(b)
+            except (OSError, ValueError):
+                pass
+        if out is not None:
+            threading.Thread(target=read, daemon=True).start()
 
         def send(c):
             p.stdin.write(c + "\n")
             p.stdin.flush()
         time.sleep(1.5)
+        send("default-agent")
         send("select " + addr)
         send("scan on")
         end, sent = time.monotonic() + secs, -100.0
         while time.monotonic() < end and not ok:
-            time.sleep(min(2.0, secs / 4))
-            for d in bt_look(name, want, run, usb, mac)[2].values():
-                if d.get("Adapter") != ad:
-                    continue
-                if d.get("Paired"):
-                    ok = True
-                elif "RSSI" in d and time.monotonic() - sent > 12:     # seen just now
-                    sent = time.monotonic()
-                    send("pair " + mac)
+            until = time.monotonic() + min(2.0, secs / 4)
+            while time.monotonic() < until:
+                time.sleep(0.1)
+                n = bytes(said).count(b"(yes/no)")      # "just works" devices may still ask
+                if n > asked[0]:
+                    asked[0] = n
+                    send("yes")
+            found = bt_look(name, want, run, usb, macs)[2].values()
+            here = sorted((d for d in found if d.get("Adapter") == ad and bt_rank(d) < 2), key=bt_rank)
+            got = next((d for d in here if d.get("Paired")), None)
+            if got:
+                ok, mac = True, str(got.get("Address")).upper()
+                continue
+            d = next((d for d in here if "RSSI" in d), None)           # seen just now
+            if d and time.monotonic() - sent > 12:
+                sent = time.monotonic()
+                send("pair " + str(d.get("Address")))
         send("scan off")
         send("quit")
         time.sleep(0.5)
@@ -2452,8 +2512,8 @@ def bt_pair_on(name, want, run=subprocess.run, popen=subprocess.Popen, usb=_usb_
                 p.wait(timeout=3)
             except (OSError, subprocess.SubprocessError):
                 pass
-        if not ok:
-            for path in others:
+        for path, other in others:                      # success: only this device stays blocked
+            if not ok or other != mac:
                 try:
                     bt_set(run, path, "Blocked", False)
                 except (OSError, subprocess.SubprocessError):
@@ -3965,6 +4025,20 @@ class Jobs:
 _busy_keys = set()
 
 
+def stale_temps():
+    """at start: temporary analysis files whose analyser is gone"""
+    try:
+        for f in os.listdir(CACHE):
+            m = re.search(r"\.(?:pcm\.(\d+)\.tmp|npz\.(\d+)(?:\.early)?\.npz)$", f)
+            if m and not os.path.exists("/proc/" + (m.group(1) or m.group(2))):
+                try:
+                    os.remove(os.path.join(CACHE, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def prune_cache():
     try:
         fs = [os.path.join(CACHE, f) for f in os.listdir(CACHE) if f.endswith(".pcm")]
@@ -5427,6 +5501,8 @@ class App:
             self.btbuf = int(self.cfg.get("btbuf", 0)) % len(BT_BUF_LABELS)
         except (TypeError, ValueError):
             self.btbuf = 0                   # 0.3.68: esc > BT buffer, cfg index (Off by default)
+        if not self.eng.test:
+            self.btbuf_apply()               # 0.3.156: replaces a broken file of an earlier version
         sp = self.cfg.get("split", 0)
         self.eng.split = 2 if sp == 3 else sp if sp in (0, 1, 2) else 0    # 3: the removed speaker split
         self.spk = None
@@ -5499,6 +5575,14 @@ class App:
                     "phones": bt_key(str(a.get("phones") or "auto")),
                     "names": {bt_key(str(k)): str(v) for k, v in (a.get("names") or {}).items()}}
         self.aud_devs, self.aud_busy, self.aud_t, self.aud_msg = [], False, -99.0, ""
+        self.aud_moved = own_clash(self.aud["master"], self.aud["phones"])
+        if self.aud_moved:                   # 0.3.156: a pair saved before 0.3.153
+            self.aud["phones"] = "auto"
+        # seeded here: threads only change these keys, never add them while the settings are written
+        if not isinstance(self.cfg.get("bt_radio"), dict):
+            self.cfg["bt_radio"] = {}
+        if not isinstance(self.cfg.get("bt_pinned"), list):
+            self.cfg["bt_pinned"] = []
         self.aud_ren, self.aud_due, self.aud_on = 0, 0.0, ""   # Rename's pick; when a change applies; the master's node
         self.jobs = Jobs()
         self.jobs.rate = self.net_rate
@@ -5525,6 +5609,9 @@ class App:
         self.fx_swp, self.fx_last = set(), 0     # 0.3.139: Del / 0 sweeping; the effect changed last
         self.phys = {}                           # 0.3.139: pressed key -> the name it acts as
         self.ffw = set()                         # 0.3.139: nudge keys pressed with Shift on a playing deck
+        self.nfetch = {}                         # card path -> its running NAS copy
+        stale_temps()
+        self.name_key = None                     # Audio outputs > Rename: the output being named
         self.km_ui, self.km_i, self.km_wait = False, 0, False
         self.fx_keys = set()             # Del / 0 pressed while a control was active or its key is held
         self.tap_t = {}                  # key -> last tap time (double-tap: EQ kill, filter centre)
@@ -5914,6 +6001,9 @@ class App:
 
     def rec_check(self, now):
         """called on every UI frame: cheap reads only; arming never blocks the audio thread"""
+        if getattr(self.rec, "stopped_itself", False) and not self.vid.active and not self.vid.saving:
+            ok, msg = self.rec.stop()               # ends the C tap and closes the file
+            self.toast("REC stopped: " + str(msg)[:40], 5.0)
         a = self.rec_arm
         if a is None:
             return
@@ -6114,13 +6204,32 @@ class App:
         """power Bluetooth off and on and reconnect the speaker (all that needs no admin rights)"""
         if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
             self.toast("Bluetooth is off while DJ runs", 3.0)
-            return
+            return False
+        if self.place_busy or self.reset_busy:
+            self.toast("Busy: an adaptor change is running", 3.0)
+            return False
         mac = self.cfg.get("bt_speaker", "")
+        wants = self.place_wants()
+        run = self.bt_run or subprocess.run
+        self.reset_busy = True
         self.toast("Restarting Bluetooth...", 4.0)
 
         def job():
-            self.toast(RAD.reset_bt(mac)[1][:50], 3.0)
+            try:
+                chosen = {n: bt_macs(n, run) for n, _ in wants}
+                covered = any(mac.upper() in m for m in chosen.values())    # connected on its radio below
+                ok, msg = RAD.reset_bt("" if covered else mac)
+                for name, want in wants if ok else ():
+                    if not chosen[name] & self.bt_held:
+                        done, said = bt_place(name, want, run)
+                        if not done:
+                            msg = said
+                self.toast(msg[:50], 3.0)
+            finally:
+                self.reset_busy = False
+                self.bt["routed"], self.aud_due = "", time.monotonic() + 0.8
         threading.Thread(target=job, daemon=True).start()
+        return True
 
     def reset_check(self, now):
         """(the root edition waited for its service here)"""
@@ -6144,8 +6253,7 @@ class App:
             self.fix_last, self.fix_quiet = now, now + 90.0
             self.drops.storm, self.head_t = 0, 0.0
             self.drops.write(f"sound fault ({why}): resetting devices")
-            self.reset_devices()
-            if self.reset_t:
+            if self.reset_devices():
                 self.toast("Sound fault: resetting devices", 6.0)
         else:
             self.fix_quiet = now + 30.0
@@ -6263,7 +6371,7 @@ class App:
             rb = next(((dev, mp) for dev, _, _, mp in u
                        if mp and mp not in self.rb_off and U.rekordbox(mp)), None)
             if rb:
-                mp, err = U.mount(rb[0])         # make sure it is read-only before browsing it
+                mp, err = U.mount(rb[0])         # mount it (read-only where the system allows)
                 if not mp:
                     self.toast("USB: " + err, 2.5)
                     rb = None
@@ -6570,8 +6678,12 @@ class App:
             return
         self.unload(di)
         d.pending, d.status, d.progress = local, "COPYING", 0.0
-        self.fetch[di] = (N.Fetch(self.net["host"], self.net["share"], rp, size, mt, local,
-                                  self.net_rate()), local)   # 0.3.33: BT air time
+        self.nfetch = {p: f for p, f in self.nfetch.items() if not f.done}
+        F = self.nfetch.get(local)
+        if F is None:
+            F = self.nfetch[local] = N.Fetch(self.net["host"], self.net["share"], rp, size, mt, local,
+                                             self.net_rate())   # 0.3.33: BT air time
+        self.fetch[di] = (F, local)
         self.toast(f"Copying to deck {d.name}")
 
     def net_rate(self):
@@ -7404,13 +7516,12 @@ class App:
             return
         if press:
             self.nudge_pop(d, sign)
-        if d.playing:
-            if press:
-                d.nudge_sign, d.nudge_t0 = sign, time.monotonic()
-                d.nudge = sign * NUDGE_START     # ramp in held(); direction changes restart it
-            else:
-                d.nudge, d.nudge_sign = 0.0, 0
-        elif press:                                 # 0.3.36: paused tap = 1/32 beat (~15 ms), for placing a cue
+        if not press:
+            d.nudge, d.nudge_sign = 0.0, 0
+        elif d.playing:
+            d.nudge_sign, d.nudge_t0 = sign, time.monotonic()
+            d.nudge = sign * NUDGE_START         # ramp in held(); direction changes restart it
+        else:                                       # 0.3.36: paused tap = 1/32 beat (~15 ms), for placing a cue
             d.jump = max(0.0, min(d.n - 1.0, d.pos + sign * d.beatlen() / 32))
             d.c.blip = BLIP                         # 0.3.56: and play a moment of it (CDJ pause sound)
 
@@ -7508,7 +7619,7 @@ class App:
                 i.playing, i.end = True, False                   # between these, and a late snap is a jump
                 a["b0"] = bar * 4.0
             return
-        f = min(max(a["f0"] + (b - a["b0"]) / a["beats"], 0.0), 1.0)
+        f = min(max(a["f0"] + (b - a["b0"]) / a["beats"], a["f"], 0.0), 1.0)
         a["f"] = f
         xs = 1 - a["x1"]
         self.eng.xf = xs + (a["x1"] - xs) * max(a["c"], plan_at(f, a["plan"]))
@@ -7523,6 +7634,15 @@ class App:
     def mixing_keys(self):
         return self.mode == "mix" and self.edit is None and self.quit_ask is None and self.popup is None \
             and self.video_play is None
+
+    def release_decks(self, k):
+        """a deck key let go while a menu or the library has the keys"""
+        for d, km in zip(self.decks, DECK_KEYS):
+            if k == km["cue"]:
+                self.cue_up(d)
+            elif k in (km["nback"], km["nfwd"]):
+                self.ffw.discard(k)
+                d.nudge, d.nudge_sign = 0.0, 0
 
     def key(self, k, v):
         self.key_last = time.monotonic()
@@ -7540,6 +7660,8 @@ class App:
             t0 = self.down.pop(k, None)
             if k in ("up", "down", "f", "x"):
                 self.lib_scroll_acc = 0.0
+        if v == 0 and not self.mixing_keys():
+            self.release_decks(k)
         if self.edit is not None and self.edit[0] == "MixName":
             if v:
                 self.edit_key(k)
@@ -7948,6 +8070,8 @@ class App:
                 elif k == "space":
                     self.video_play_selected(name)
                 return
+            if isdir == "group":
+                return                                  # header row, not a track or a folder
             if isdir:
                 if k == "enter":
                     if name == "..":
@@ -7960,8 +8084,6 @@ class App:
                         self.list_dir()
                 return
             if self.browse_mode and self.flat_entries:
-                if isdir == "group":
-                    return                              # header row, not a track
                 e = self.flat_rows[self.sel] if self.sel < len(self.flat_rows) else None
                 if e is None:
                     e = self.flat_by_key.get(name)
@@ -8191,7 +8313,7 @@ class App:
             elif m == "BT buffer":
                 self.btbuf = (self.btbuf + (-1 if k in ("left", "z") else 1)) % len(BT_BUF_LABELS)
                 self.btbuf_apply()
-                self.toast("BT buffer: applies when the speaker reconnects", 2.0)
+                self.toast("BT buffer: restart the device to apply", 2.0)
             elif m == "BT adaptor":
                 if k in ("enter", "space"):
                     self.radio_switch()
@@ -8219,10 +8341,7 @@ class App:
                 self.cfg["popups"] = not self.cfg.get("popups", True)
                 self.toast_msg = ""
             elif m == "Split cue":
-                if self.eng.route is not None:
-                    self.toast("Set by Outputs > Audio outputs", 2.5)
-                else:
-                    self.eng.split = (self.eng.split + 1) % len(SPLIT_LABELS)
+                self.eng.split = (self.eng.split + 1) % len(SPLIT_LABELS)
             elif m == "Quantize":
                 self.quant = not self.quant
             elif m == "Recording":
@@ -8748,7 +8867,8 @@ class App:
         e.route, e.spk_on, same, note = own_route(m, ph, dm, dp, cur)
         e.split = e.split_want
         self.aud_move(same)
-        if note and not self.aud_msg.startswith("Move failed"):
+        fresh = time.monotonic() - self.place_msg_t < 20.0     # an adaptor result stays readable
+        if note and not fresh and not self.aud_msg.startswith("Move failed"):
             self.aud_msg = note
 
     def aud_move(self, same):
@@ -8783,7 +8903,8 @@ class App:
             return
         d = self.aud_dev(m)
         if not d:
-            if not self.place_busy and not self.aud_msg.startswith(("Not ", "Pairing", "Bluetooth", "Moving")):
+            if (not self.place_busy and time.monotonic() - self.place_msg_t >= 20.0
+                    and not self.aud_msg.startswith(("Not ", "Pairing", "Bluetooth", "Moving"))):
                 self.aud_msg = self.aud_name(m) + " not found"
             return
         if e.test:                               # a test stream never moves to a real output
@@ -8794,13 +8915,31 @@ class App:
             if not ok:
                 self.aud_msg = "Move failed: " + err
                 return
-            self.aud_msg = "Master: " + self.aud_name(m)
+            if time.monotonic() - self.place_msg_t >= 20.0:
+                self.aud_msg = "Master: " + self.aud_name(m)
         self.aud_on = e.master_sink = d["node"]   # Fn volume/mute follows it
 
     bt_next, bt_wait, bt_busy = 3.0, 15.0, False
     bt_born, bt_held = None, frozenset()
     place_busy, place_due = False, None                  # 0.3.154: (output, due time)
     bt_run = None                                        # tests put a fake runner here
+    place_off, place_msg_t = frozenset(), -99.0          # 0.3.156: not enforced after a move back
+    pin_lock = threading.Lock()
+    scan_busy, reset_busy = False, False
+
+    def bt_working(self):
+        """a menu action, scan or reset that must not overlap an adaptor change"""
+        job = self.bt["job"]
+        return bool(job and not job["done"]) or self.scan_busy or self.reset_busy
+
+    def bt_unpin(self, run=subprocess.run):
+        """quit: a radio choice blocks the other adaptor only while ZeroJ runs"""
+        for _ in range(30):                              # let a change under way finish first
+            if not (self.place_busy or self.bt_busy):
+                break
+            time.sleep(0.1)
+        for name in list(self.cfg.get("bt_pinned", [])):
+            bt_place(name, "auto", run, connect=False)
 
     def place_of(self, f):
         v = self.cfg.get("bt_radio", {}).get(f, "auto")
@@ -8826,15 +8965,17 @@ class App:
         if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
             self.aud_msg = "Bluetooth is off while DJ runs"
             return
-        if self.place_busy or self.radio["busy"]:
+        if self.place_busy or self.radio["busy"] or self.bt_working():
             self.place_due = dict(self.place_due or {}, **{f: (time.monotonic() + 1.0, pair)})
             return
         if self.eng.test and self.bt_run is None:        # a test never touches a real radio
             return
         run = self.bt_run or subprocess.run
         if want != "auto":                              # remembered, so it can be released later
-            self.cfg["bt_pinned"] = sorted(set(self.cfg.get("bt_pinned", [])) | {key[3:]})
+            with self.pin_lock:
+                self.cfg["bt_pinned"] = sorted(set(self.cfg.get("bt_pinned", [])) | {key[3:]})
             self.cfg_dirty = time.monotonic()
+        self.place_off = self.place_off - {key[3:]}
         self.place_busy = True
         self.aud_msg = "Moving to " + PLACE_LABELS[want] + "…"
 
@@ -8845,9 +8986,10 @@ class App:
                         break
                     time.sleep(0.1)
                 name = key[3:]
+                mine = bt_macs(name, run)
                 if pair:
-                    self.bt_held = frozenset()
-                ok, msg = bt_place(name, want, run)
+                    self.bt_held = self.bt_held - mine           # only this one is wanted again
+                ok, msg = bt_place(name, want, run, connect=pair or not any(m in self.bt_held for m in mine))
                 if msg == "unpaired" and pair:
                     self.aud_msg = "Pairing: put it in pairing mode now (45 s)"
                     ok, msg = bt_pair_on(name, want, run)
@@ -8855,7 +8997,9 @@ class App:
                         ok, msg = bt_place(name, want, run)
                 if msg == "unpaired":
                     msg = "Not paired there: pairing mode, then enter"
-                self.aud_msg = msg
+                if msg == BT_BACK:
+                    self.place_off = self.place_off | {name}
+                self.aud_msg, self.place_msg_t = msg, time.monotonic()
             finally:
                 self.bt["routed"] = ""
                 self.aud_due = time.monotonic() + 2.0   # move the output back to it
@@ -8879,7 +9023,7 @@ class App:
             self.bt_born = now
         job = self.bt["job"]
         if (not (names or self.cfg.get("bt_pinned")) or self.eng.test or self.bt_busy or self.place_busy
-                or now - self.bt_born < self.bt_next
+                or self.bt_working() or now - self.bt_born < self.bt_next
                 or self.radio["busy"] or (job and not job["done"])):
             return
         self.bt_busy = True
@@ -8891,11 +9035,15 @@ class App:
         def work():
             try:
                 for name, want in wants:               # 0.3.154: stay on the chosen radio
-                    bt_place(name, want, connect=False)
-                left = [n for n in old if not bt_place(n, "auto", connect=False)[0]]
-                if sorted(pins + left) != self.cfg.get("bt_pinned", []):
-                    self.cfg["bt_pinned"] = sorted(pins + left)
-                    self.cfg_dirty = time.monotonic()
+                    if name not in self.place_off:
+                        bt_place(name, want, connect=False)
+                freed = {n for n in old if bt_place(n, "auto", connect=False)[0]}
+                with self.pin_lock:                    # merged: the menu may have added one meanwhile
+                    cur = set(self.cfg.get("bt_pinned", []))
+                    new = sorted((cur - (freed - {n for n, _ in self.place_wants()})) | set(pins))
+                    if new != self.cfg.get("bt_pinned", []):
+                        self.cfg["bt_pinned"] = new
+                        self.cfg_dirty = time.monotonic()
                 if bt_reconnect(sorted(names), held=_Held(self),
                                 stop=lambda: self.radio["busy"] or bool(self.bt["job"] and not self.bt["job"]["done"])):
                     self.bt_wait = 15.0
@@ -8954,7 +9102,7 @@ class App:
             if cur not in keys:
                 keys.append(cur)
             self.aud[f] = keys[(keys.index(cur) + step) % len(keys)]
-            self.aud_due, self.aud_msg = time.monotonic() + 0.8, ""
+            self.aud_due, self.aud_msg, self.place_msg_t = time.monotonic() + 0.8, "", -99.0
         elif m in ("Master adaptor", "Phones adaptor"):
             f = m.split()[0].lower()
             if k in ("enter", "space"):
@@ -8975,6 +9123,7 @@ class App:
             elif k in ("enter", "space"):
                 d = self.aud_devs[self.aud_ren % len(self.aud_devs)]
                 self.edit = ["Name", self.aud["names"].get(d["key"], "")]
+                self.name_key = d["key"]
             else:
                 self.aud_ren = (self.aud_ren + step) % len(self.aud_devs)
         elif m == "Refresh" and k in ("enter", "space"):
@@ -9186,7 +9335,7 @@ class App:
             ds, err = BT.devices()
             old = {d["mac"]: d["name"] for d in b["devs"]}
             for d in ds:
-                d["name"] = d["name"] or old.get(d["mac"], "")
+                d["name"] = bt_named(d["name"], d["mac"]) or old.get(d["mac"], "")
             macs = [d["mac"] for d in ds]
             b["devs"] = ds
             if b["sel"] not in macs:
@@ -9199,14 +9348,25 @@ class App:
 
     def bt_scan_start(self):
         """bounded 8 s bluetoothctl scan on, in a daemon thread"""
+        if self.place_busy or self.reset_busy or self.scan_busy:
+            self.bt["msg"] = "Bluetooth busy\u2026"
+            return
+        self.scan_busy = True
         sc = {"found": [], "done": False, "err": "", "t0": time.monotonic(), "i": 0}
         self.bt["scan"], self.bt["ui"], self.bt["msg"] = sc, "scan", "Scanning for speakers\u2026"
+
+        def run_job():
+            try:
+                job()
+            finally:
+                self.scan_busy = False
 
         def job():
             found, err = BT.scan(BT_SCAN_SEC)
             ds, derr = BT.devices()
             by_mac = {d["mac"]: d for d in ds}        # this adaptor's devices only
             for mac, name in found:
+                name = bt_named(name, mac)
                 d = by_mac.setdefault(mac, dict(mac=mac, name=name, paired=False, connected=False,
                                                 trusted=False, new=True))
                 d["name"] = d["name"] or name
@@ -9219,7 +9379,7 @@ class App:
             sc["err"] = err or derr
             self.bt["msg"] = (f"{len(found)} devices found" if found else
                               sc["err"] or "nothing found: is the speaker in pairing mode?")
-        threading.Thread(target=job, daemon=True).start()
+        threading.Thread(target=run_job, daemon=True).start()
 
     def bt_scan_rows(self):
         return [("dev", d) for d in self.bt["devs"]] + [("again", None), ("back", None)]
@@ -9308,7 +9468,7 @@ class App:
 
     def bt_job(self, what):
         b = self.bt
-        if b["job"] and not b["job"]["done"]:
+        if (b["job"] and not b["job"]["done"]) or self.place_busy or self.reset_busy:
             b["msg"] = "Bluetooth busy\u2026"
             return
         mac = b["sel"]
@@ -9473,10 +9633,15 @@ class App:
                             return (999,) * 4
 
                     h.sort(key=lambda x: (nas(x), ipkey(x)))
-                    cur = sc["hosts"][sc["i"]] if sc["i"] < len(sc["hosts"]) else None
+                    rows = [("host", x) for x in sc["hosts"]] + [("again", None), ("back", None)]
+                    cur = rows[min(sc["i"], len(rows) - 1)]
                     sc["hosts"] = h
+                    rows = [("host", x) for x in h] + [("again", None), ("back", None)]
                     saved = next((j for j, x in enumerate(h) if x[0] == self.net.get("host")), None)
-                    sc["i"] = saved if saved is not None else (h.index(cur) if cur in h else 0)
+                    if sc.get("moved") and cur in rows:
+                        sc["i"] = rows.index(cur)
+                    else:
+                        sc["i"] = saved if saved is not None else 0
                 elif t == "E":
                     sc["err"] = v
             sc["proc"].wait()
@@ -9491,9 +9656,9 @@ class App:
         rows = self.scan_rows()
         sc["i"] = min(sc["i"], len(rows) - 1)
         if k in ("up", "f"):
-            sc["i"] = (sc["i"] - 1) % len(rows)
+            sc["i"], sc["moved"] = (sc["i"] - 1) % len(rows), True
         elif k in ("down", "x"):
-            sc["i"] = (sc["i"] + 1) % len(rows)
+            sc["i"], sc["moved"] = (sc["i"] + 1) % len(rows), True
         elif k in ("esc", "tab", "backspace", "left", "z"):
             self.scan_close()
         elif k == "r":
@@ -9683,15 +9848,19 @@ class App:
                 self.rename_from = None
                 return
             if f == "Name":                      # esc > Audio outputs > Rename; empty = the default name
-                if self.aud_devs:
-                    d = self.aud_devs[self.aud_ren % len(self.aud_devs)]
+                key, self.name_key = self.name_key, None
+                if key is None and self.aud_devs:
+                    key = self.aud_devs[self.aud_ren % len(self.aud_devs)]["key"]
+                if key is not None:
                     t = t.strip()[:20]
                     if t:
-                        self.aud["names"][d["key"]] = t
+                        self.aud["names"][key] = t
                     else:
-                        self.aud["names"].pop(d["key"], None)
-                    self.aud_msg = "Name: " + self.aud_name(d["key"])
+                        self.aud["names"].pop(key, None)
+                    self.aud_msg = "Name: " + self.aud_name(key)
                     self.save_cfg()
+                return
+            if f == "Password" and not t:
                 return
             if f == "Host":
                 t = t.strip().removeprefix("smb://").strip("/\\")
@@ -11456,6 +11625,7 @@ class App:
         px = tdx(di, self.TPX)
         r = RANGES[self.range_i]
         fy = int(round(self.TPY1 - (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
+        fy = min(max(fy, self.TPY0), self.TPY1)     # the range was narrowed under a larger tempo
         if lw == "tempo":
             fr[self.TPY0:self.TPY1 + 1, px] = hot
         cap(None, px - 5, fy - 3, 11, 7)
@@ -12140,7 +12310,7 @@ class App:
             where = "~" + MUSIC[len(home):] if MUSIC.startswith(home + os.sep) else MUSIC
             for j, t in enumerate(("Copy mp3 / flac / wav / m4a files to",
                                    where, "or plug in a USB drive, or set up a NAS.",
-                                   "Speaker: esc, esc > Bluetooth audio")):
+                                   "Speaker: esc > Bluetooth > Bluetooth audio")):
                 if y + 20 + j * 13 < H - 36:
                     dr.text((10, y + 19 + j * 13), fit(t, F11, W - 20), font=F11,
                             fill=TXT if t == where else DIM)
@@ -12327,6 +12497,8 @@ class App:
                self.rec_arm is not None
 
     def main(self):
+        if self.aud_moved:
+            self.toast("Speaker+Line Out can't both play: Split cue", 6.0)
         last = time.monotonic()
         due = start = last                           # 0.3.75: when this frame was to start
         cpu0 = time.process_time()
@@ -12445,6 +12617,8 @@ class App:
                 self.card_copy.thread.join(3)        # the part file is removed
             self.drops.gap_max = max(self.drops.gap_max, float(self.eng.m.gap))
             self.drops.write("quit  " + self.drops.summary())
+            if not self.eng.test:
+                self.bt_unpin()
             if self.spk is not None:
                 self.spk.close()
             self.eng.close()

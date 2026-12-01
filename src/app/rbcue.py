@@ -308,6 +308,7 @@ class CueMap(dict):
         self.details_map = {}
         self._index = {}
         self._hashed = {}
+        self._names = {}                             # file name -> how many audio files have it
         self.scanned = False
 
     def _rel(self, path):
@@ -350,8 +351,12 @@ class CueMap(dict):
             pool = self._for_mode(recs, mode)
             if not pool:
                 continue
-            if i == len(keys) - 1 and len({round(r["cue"], 3) for r in pool}) > 1:
-                return None                          # ambiguous basename
+            if i == len(keys) - 1:                   # the bare file name
+                exact = [r for r in pool if _norm(r["path"]) == key]
+                if exact:
+                    pool = exact
+                elif len({_norm(r["path"]) for r in recs}) > 1 or self._names.get(key, 0) > 1:
+                    return None                      # ambiguous basename
             return min(pool, key=lambda r: r["cue"])
         return None
 
@@ -438,6 +443,10 @@ class CueMap(dict):
                     break
         except Exception:
             pass
+        self._names = {}
+        for rel in audio:
+            k = _norm(rel).split("/")[-1]
+            self._names[k] = self._names.get(k, 0) + 1
         for fp in anlz:
             try:
                 data = _read(fp)

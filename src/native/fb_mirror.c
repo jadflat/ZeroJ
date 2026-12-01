@@ -18,7 +18,7 @@ static volatile sig_atomic_t stop_flag;
 static void on_signal(int s) { (void)s; stop_flag = 1; }
 
 static void nap(long ns) {
-    struct timespec t = {0, ns};
+    struct timespec t = {ns / 1000000000L, ns % 1000000000L};
     while (nanosleep(&t, &t) < 0 && errno == EINTR) { }
 }
 
@@ -70,6 +70,7 @@ int main(void) {
     if (dh / sh < scale) scale = dh / sh;
     if (scale < 1) scale = 1;
     int ow = sw * scale, oh = sh * scale;
+    if (ow > dw || oh > dh) { fprintf(stderr, "the HDMI screen is smaller than the panel\n"); return 1; }
     int ox = (dw - ow) / 2, oy = (dh - oh) / 2;
 
     uint16_t *src = mmap(NULL, sf_.line_length * sh, PROT_READ, MAP_SHARED, sf, 0);

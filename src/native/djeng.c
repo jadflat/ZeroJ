@@ -198,10 +198,10 @@ static float limit(Lim *s, float *x, int n, float c) {
         int w = s->w;
         float v = a > c ? c / a : 1.0f;
         int t = s->t++;
+        if (s->qn && t - s->qi[s->qh] >= LA) { s->qh = s->qh + 1 == LA ? 0 : s->qh + 1; s->qn--; }
         while (s->qn && s->qv[(s->qh + s->qn - 1) % LA] >= v) s->qn--;
         int b = (s->qh + s->qn) % LA;
         s->qv[b] = v; s->qi[b] = t; s->qn++;
-        if (t - s->qi[s->qh] >= LA) { s->qh = s->qh + 1 == LA ? 0 : s->qh + 1; s->qn--; }
         float h = s->qv[s->qh];
         if (s->t > 1 << 30) { s->t -= 1 << 29; for (int j = 0; j < LA; j++) s->qi[j] -= 1 << 29; }
         float e = s->env;
@@ -602,7 +602,7 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
         int ready = 1;
 #ifndef _WIN32
         /* only from the ring: the track's mmap may fault to the SD card and stall the other deck */
-        ready = S.rb && s->bpos - 2 * TAPS >= S.lo && s->bpos + (n + 1) * r + 2 * TAPS < S.hi;
+        ready = S.rb && (s->bpos > 2 * TAPS ? s->bpos - 2 * TAPS : 0) >= S.lo && s->bpos + (n + 1) * r + 2 * TAPS < S.hi;
 #endif
         if (s->bleft > 0 && ready) {            /* 0.3.56: the pause sound: ~0.1 s from pos, 2 ms in, 10 ms out
                                                    (it waits, silent, for the reader to fill the ring there) */
@@ -1241,9 +1241,11 @@ static void pin(DjMix *m) {
     if (dladdr((void *)djeng_mix, &di)) dl_iterate_phdr(lock_obj, di.dli_fbase);
     if (mlock(m, sizeof *m) == 0) locked++;
     for (int k = 0; k < 2; k++) {
-        if (!rg[k].buf && posix_memalign((void **)&rg[k].buf, 4096, (size_t)RING * 4)) rg[k].buf = 0;
+        if (!rg[k].buf) {
+            if (posix_memalign((void **)&rg[k].buf, 4096, (size_t)RING * 4)) rg[k].buf = 0;
+            else memset(rg[k].buf, 0, (size_t)RING * 4);
+        }
         if (rg[k].buf) {
-            memset(rg[k].buf, 0, (size_t)RING * 4);
             if (mlock(rg[k].buf, (size_t)RING * 4) == 0) locked++;
         }
     }
@@ -1298,15 +1300,20 @@ API void djeng_ptarget(int extra) { ptarget = PTARGET0 + (extra < 0 ? 0 : extra 
 
 API void djeng_phones(int fd) { pfill = -1; pnew = 1; pfd = fd; phon = fd >= 0; }
 
+static int made;                    /* th was created and not yet joined */
+
 API int djeng_start(DjMix *m, int fd, int block) {
     if (!inited) init();
     if (running) return 0;
+    if (made) { pthread_join(th, 0); made = 0; }
+    if (rrunning) { rrunning = 0; pthread_join(rth, 0); }
     om = m; ofd = fd; oblock = block > MAXN ? MAXN : block;
     pin(m);
     rrunning = 1;
     if (pthread_create(&rth, 0, reader_loop, 0)) rrunning = 0;
     running = 1;
     if (pthread_create(&th, 0, audio_loop, 0)) { running = 0; return -1; }
+    made = 1;
     struct sched_param sp = { .sched_priority = 20 };
     if (pthread_setschedparam(th, SCHED_FIFO, &sp) == 0) return 1;   /* real-time if allowed */
     return 0;
@@ -1314,9 +1321,8 @@ API int djeng_start(DjMix *m, int fd, int block) {
 
 API void djeng_stop(void) {
     if (rrunning) { rrunning = 0; pthread_join(rth, 0); }
-    if (!running) return;
     running = 0;
-    pthread_join(th, 0);
+    if (made) { pthread_join(th, 0); made = 0; }
 }
 
 /* the audio thread's id (0 until it runs), so the app can ask rtkit to make it real-time */

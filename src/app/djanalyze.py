@@ -358,13 +358,13 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
             except OSError:
                 pass
         raise SystemExit("E " + stream.why())
-    if total == 0:
+    if total == 0 or p.returncode:
         if not inplace:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
-        raise SystemExit("no audio")
+        raise SystemExit("no audio" if total == 0 else "E the file could not be decoded to its end")
     if not inplace:
         os.replace(tmp, pcm)
     fe = feat.result()

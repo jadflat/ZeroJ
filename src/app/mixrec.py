@@ -196,6 +196,11 @@ class Recorder:
     def path(self):
         return self._path
 
+    @property
+    def stopped_itself(self):
+        """the writer gave up (write error, card full): stop() still has to be called"""
+        return self._auto_stopped and self._writer is not None and not self._active
+
     def start(self):
         """Create ~/djmix lazily, open a fresh WAV and start the writer thread."""
         with self._lock:
@@ -216,6 +221,7 @@ class Recorder:
                 return (False, "cannot create WAV: %s" % e)
             self._file = f
             self._path = path
+            self._queue = queue.Queue()       # nothing left over from a writer that stopped itself
             self._written = 0
             self._py_dropped = 0
             self._stage_n = self._carry_n = 0
@@ -268,7 +274,7 @@ class Recorder:
             self._file = None
             self._auto_stopped = False
         msg = self._last_message or "saved " + os.path.basename(self._path or "")
-        return (True, msg)
+        return (not msg.startswith(("write failed", "finalize failed")), msg)
 
     def toggle(self):
         """Start when idle, stop when recording; always returns a (bool, str) tuple."""
@@ -399,6 +405,7 @@ class Recorder:
             return True
         except OSError as e:
             self._last_message = "write failed: %s" % e
+            self._auto_stopped = True
             self._active = False
             return False
 
@@ -420,8 +427,8 @@ class Recorder:
                     nxt = now + self._space_check_s
                     if not self._space_ok():
                         self._last_message = "stopped: low disk space"
-                        self._active = False
                         self._auto_stopped = True
+                        self._active = False
                         break
         finally:
             try:
