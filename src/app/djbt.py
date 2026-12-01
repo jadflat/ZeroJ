@@ -207,7 +207,7 @@ def current(objs=None, ads=None):
                 a = next((a for a in ads if a["path"] == d["adapter"]), None)
                 if a:
                     return a
-    return ads[0]
+    return next((a for a in ads if a["bus"] == "usb"), ads[0])   # 0.6.10: an external adapter beats the internal one
 
 
 def _here(mac):
