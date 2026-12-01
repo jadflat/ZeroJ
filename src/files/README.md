@@ -2,8 +2,7 @@
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
-> **Status: pre-release (store edition).** This package has been tested on a PC only. It has not yet
-> been run on a Cardputer Zero.
+> **Status: pre-release (store edition).** This package has been tested on a PC and on a Cardputer Zero.
 
 ## Features
 

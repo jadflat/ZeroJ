@@ -4,8 +4,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 
 <p align="center"><img src="docs/mix.png" alt="ZeroJ mix screen: two decks, waveforms and the mixer"><br><sub>Controller view during an auto mix</sub></p>
 
-> **Status: pre-release (store edition).** This package has been tested on a PC only. It has not yet
-> been run on a Cardputer Zero.
+> **Status: pre-release (store edition).** This package has been tested on a PC and on a Cardputer Zero.
 
 ## Features
 
