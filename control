@@ -1,7 +1,7 @@
 Package: cz-dj
 Version: @VERSION@
 Architecture: arm64
-Maintainer: ZeroJ
+Maintainer: ZeroJ <3272531+jadflat@users.noreply.github.com>
 Installed-Size: @SIZE@
 Section: sound
 Priority: optional

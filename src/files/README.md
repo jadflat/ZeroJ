@@ -1,4 +1,4 @@
-# ZeroJ 0.6.2 (store edition)
+# ZeroJ 0.6.3 (store edition)
 
 A two-deck DJ app for the M5Stack Cardputer Zero. It runs as the normal user: no root service,
 no admin rules, no install scripts.
@@ -32,11 +32,15 @@ never written), or set up a NAS or PC share in menu **Network** (only read).
 
 **Headphones.** Plug in the USB sound card. It gets the cue (keys 1, 2, 3).
 
-**Without a USB sound card.** In menu **Outputs > Audio outputs** set **Master** to
-**Internal Speaker** and **Phones** to **Line Out**: the speaker plays the master, your right ear
-gets the cue (deck A, B or master) and your left ear the master. The other way round puts the cue
-on the speaker. The headphones are mono per ear. Menu **Headphones > Split cue** also splits left
-and right on one pair of headphones.
+**Without a USB sound card.** Plug headphones into the jack and choose menu
+**Headphones > Split cue** (**L cue / R master** or **L master / R cue**): one ear gets the cue, the
+other the master, each in mono. Or, with the main output on a Bluetooth speaker, set **Phones** to
+**Line Out** in menu **Outputs > Audio outputs**; Bluetooth is heard later than the jack. The
+internal speaker and the jack cannot play at the same time (a plug in the jack cuts the speaker off).
+
+**Bluetooth with two radios.** With a USB Bluetooth adaptor plugged in, **Audio outputs** has
+**Master adaptor** and **Phones adaptor** (Auto, USB, Internal). **Enter** pairs on the chosen one
+when needed. Two Bluetooth outputs at once can drop out; one on Bluetooth and one wired is safer.
 
 ## Mixing
 
@@ -102,7 +106,8 @@ Menu **Performance**:
 - If the app was ended by pulling the power, Wi-Fi may stay off: open ZeroJ and quit it, or turn
   it on in the system settings.
 - Do not copy files to or from the device while mixing.
-- Leave menu **Bluetooth > BT buffer** at **Off**: the other values do not work in this version.
+- Menu **Bluetooth > BT buffer**: a bigger value may ride out Bluetooth gaps. A change takes effect
+  after Bluetooth audio restarts (restart the device).
 
 ## Removing
 

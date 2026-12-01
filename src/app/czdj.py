@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -2122,7 +2122,7 @@ def jack_in():
     return "values=on" in r.stdout
 
 
-SPLIT_LABELS = ("Off", "L cue / R master", "L master / R cue", "Speaker + R cue")
+SPLIT_LABELS = ("Off", "L cue / R master", "L master / R cue")
 
 
 def amix(*args):
@@ -2169,21 +2169,41 @@ class SpeakerKeep:
 SPK = "#spk"                                # 0.3.151: key suffix of "Internal Speaker" (same node as "Line Out")
 
 
+def own_clash(a, b):
+    """0.3.153: one is Internal Speaker, the other Line Out (a plug in the jack cuts the speaker off)"""
+    own = lambda k: k.startswith("alsa_output.") and "hdmi" not in k and ".usb-" not in k
+    return own(a) and own(b) and a.endswith(SPK) != b.endswith(SPK)
+
+
 def own_route(master, phones, dm, dp, current=None):
     """The Audio outputs choices on the unit's own sound card -> (split or None, speaker kept on, no phones
     stream, note). dm / dp: the chosen devices or None; current: the node an "auto" master is on (None: unknown)."""
-    side = lambda key, d: ("spk" if key.endswith(SPK) else "line") if d and d["kind"] == "builtin" else None
-    ms, ps = side(master, dm), side(phones, dp)
-    if ps and master == "auto" and current in (None, dp["node"]):
-        ms = "line" if ps == "spk" else "spk"       # the master is on this card anyway: it takes the other one
-    keep = "spk" in (ms, ps)
-    if not (ms and ps):
-        return None, keep, False, ""
-    if ms == ps:
-        return None, keep, True, "Phones: same output as the master, no cue"
-    if ms == "spk":
-        return 3, True, True, "Speaker: master. Right ear: cue"
-    return 1, True, True, "Speaker: cue. Right ear: master"
+    own = lambda d: bool(d) and d["kind"] == "builtin"
+    spk = lambda k, d: own(d) and k.endswith(SPK)
+    if own(dp) and (own(dm) or (master == "auto" and current in (None, dp["node"]))):
+        if own(dm) and spk(master, dm) != spk(phones, dp):
+            return None, False, True, "Speaker and Line Out can't play together"
+        return None, spk(phones, dp), True, "Phones: same output as the master, no cue"
+    return None, spk(master, dm) or spk(phones, dp), False, ""
+
+
+def bt_norm(name):
+    """0.3.155: the same device can be called "X" on one radio and "LE_X" on the other"""
+    return re.sub(r"^LE[_-]", "", str(name or "").strip())
+
+
+def bt_key(key):
+    return "bt:" + bt_norm(key[3:]) if key.startswith("bt:") else key
+
+
+def bt_addrs(objs, name):
+    """0.3.155: addresses of every device that carries this name (alias or own name) on any radio"""
+    want, out = bt_norm(name), set()
+    for p in objs.values():
+        d = p.get("org.bluez.Device1")
+        if d and want and want in (bt_norm(d.get(k, {}).get("data")) for k in ("Alias", "Name")):
+            out.add(str(d.get("Address", {}).get("data")).upper())
+    return out
 
 
 def audio_devices():
@@ -2213,7 +2233,7 @@ def audio_devices():
         if not node or "czdj" in low:
             continue
         if bus == "bluetooth" or "bluez" in low:
-            kind, key, label = "bt", "bt:" + (desc or node), desc or "Bluetooth"
+            kind, key, label = "bt", "bt:" + (bt_norm(desc) or node), bt_norm(desc) or "Bluetooth"
         elif "hdmi" in low:
             kind, key, label = "hdmi", node, "HDMI screen"
         elif ".usb-" in low or bus == "usb":
@@ -2280,7 +2300,9 @@ def bt_reconnect(names, run=subprocess.run, held=(), stop=lambda: False):
         objs = json.loads(r.stdout)["data"][0]
         val = lambda p, i, k: p.get(i, {}).get(k, {}).get("data")
         for name in names:
-            dev = [(path, p) for path, p in objs.items() if val(p, "org.bluez.Device1", "Alias") == name]
+            addrs = bt_addrs(objs, name)
+            dev = [(path, p) for path, p in objs.items()
+                   if str(val(p, "org.bluez.Device1", "Address")).upper() in addrs]
             if any(val(p, "org.bluez.Device1", "Connected") for _, p in dev):
                 continue
             macs = {str(val(p, "org.bluez.Device1", "Address")).upper() for _, p in dev}
@@ -2305,6 +2327,137 @@ def bt_reconnect(names, run=subprocess.run, held=(), stop=lambda: False):
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
         pass
     return done
+
+
+PAIR_SECS = 45
+BTSPK_MAC = ""
+
+
+def _bus(run, *a, secs=8):
+    return run(["busctl", "--system", "--timeout=%d" % secs, *a], capture_output=True, text=True,
+               timeout=secs + 5)
+
+
+def _usb_radio(hci):
+    """the built-in radio hangs off a UART, the dongle off USB"""
+    return os.path.realpath("/sys/class/bluetooth/" + hci).find("/usb") >= 0
+
+
+def bt_look(name, want, run, usb=_usb_radio, mac=None):
+    """(wanted adapter path or None, its address, {device path: properties} of this name on any adapter)"""
+    r = _bus(run, "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+             "GetManagedObjects")
+    objs = json.loads(r.stdout)["data"][0]
+    val = lambda p, i, k: p.get(i, {}).get(k, {}).get("data")
+    ad = next((path for path, p in sorted(objs.items()) if "org.bluez.Adapter1" in p
+               and usb(path.split("/")[-1]) == (want == "adaptor")), None)
+    addr = val(objs.get(ad, {}), "org.bluez.Adapter1", "Address")
+    addrs = bt_addrs(objs, name) | ({mac.upper()} if mac else set())
+    devs = {path: {k: v.get("data") for k, v in p["org.bluez.Device1"].items()} for path, p in objs.items()
+            if "org.bluez.Device1" in p
+            and str(val(p, "org.bluez.Device1", "Address")).upper() in addrs}
+    return ad, addr, devs
+
+
+def bt_set(run, path, key, on, iface="org.bluez.Device1"):
+    return _bus(run, "set-property", "org.bluez", path, iface, key, "b", "true" if on else "false").returncode == 0
+
+
+def bt_place(name, want, run=subprocess.run, connect=True, usb=_usb_radio):
+    """0.3.154: keep the Bluetooth device called name on the wanted radio: Blocked on the others (its pairing
+    there stays), unblocked on this one, and connected if asked. -> (ok, message); message "unpaired": it
+    still needs pairing on that radio (nothing was changed). "auto" or a missing radio: unblocked everywhere"""
+    try:
+        ad, _, devs = bt_look(name, want, run, usb)
+        if want == "auto" or ad is None:
+            for path, p in devs.items():
+                if p.get("Paired") and p.get("Blocked"):
+                    bt_set(run, path, "Blocked", False)
+            if want == "auto":
+                return True, "Adaptor: automatic"
+            return False, PLACE_LABELS[want] + " adaptor not found"
+        mine = next((path for path, p in devs.items() if p.get("Adapter") == ad and p.get("Paired")), None)
+        if mine is None:
+            for path, p in devs.items():
+                if p.get("Paired") and p.get("Blocked"):
+                    bt_set(run, path, "Blocked", False)
+            return False, "unpaired"
+        if connect:
+            bt_set(run, ad, "Powered", True, "org.bluez.Adapter1")
+        for path, p in devs.items():
+            if path != mine and not p.get("Blocked"):
+                bt_set(run, path, "Blocked", True)
+        if devs[mine].get("Blocked"):
+            bt_set(run, mine, "Blocked", False)
+        if not devs[mine].get("Trusted"):
+            bt_set(run, mine, "Trusted", True)
+        if connect and not devs[mine].get("Connected"):
+            if _bus(run, "call", "org.bluez", mine, "org.bluez.Device1", "Connect", secs=20).returncode != 0:
+                return False, "Not answering: switch it on, then enter"
+        return True, name[:24] + " on " + PLACE_LABELS[want]
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+        return False, "Bluetooth: " + str(exc)[:40]
+
+
+def bt_pair_on(name, want, run=subprocess.run, popen=subprocess.Popen, usb=_usb_radio, secs=PAIR_SECS):
+    """pair the device on the wanted radio with one bluetoothctl session (it must be in pairing mode)
+    -> (ok, message)"""
+    p, ok = None, False
+    others = []
+    try:
+        ad, addr, devs = bt_look(name, want, run, usb)
+        macs = [d.get("Address") for d in devs.values() if d.get("Address")]
+        if ad is None or not addr:
+            return False, PLACE_LABELS[want] + " adaptor not found"
+        if not macs:
+            return False, "Unknown device: pair it once in Bluetooth"
+        mac = macs[0]
+        bt_set(run, ad, "Powered", True, "org.bluez.Adapter1")
+        for path, d in devs.items():                    # not back onto the other radio meanwhile
+            if d.get("Adapter") != ad and not d.get("Blocked"):
+                bt_set(run, path, "Blocked", True)
+                others.append(path)
+            elif d.get("Adapter") == ad and d.get("Blocked"):
+                bt_set(run, path, "Blocked", False)
+        p = popen(["bluetoothctl", "--agent", "NoInputNoOutput"], stdin=subprocess.PIPE,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+
+        def send(c):
+            p.stdin.write(c + "\n")
+            p.stdin.flush()
+        time.sleep(1.5)
+        send("select " + addr)
+        send("scan on")
+        end, sent = time.monotonic() + secs, -100.0
+        while time.monotonic() < end and not ok:
+            time.sleep(min(2.0, secs / 4))
+            for d in bt_look(name, want, run, usb, mac)[2].values():
+                if d.get("Adapter") != ad:
+                    continue
+                if d.get("Paired"):
+                    ok = True
+                elif "RSSI" in d and time.monotonic() - sent > 12:     # seen just now
+                    sent = time.monotonic()
+                    send("pair " + mac)
+        send("scan off")
+        send("quit")
+        time.sleep(0.5)
+        return (True, "Paired") if ok else (False, "Not paired: pairing mode, then enter again")
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+        return False, "Pairing: " + str(exc)[:40]
+    finally:
+        if p is not None:
+            try:
+                p.kill()
+                p.wait(timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not ok:
+            for path in others:
+                try:
+                    bt_set(run, path, "Blocked", False)
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
 
 def headset_mode(sinks):
@@ -4987,7 +5140,10 @@ def menu_group(menu):
     """the name of the group this menu is, else None"""
     return next((n for n, g in GROUPS.items() if g is menu), None)
 # 0.3.62 esc > Audio outputs: the master and the phones on any PipeWire output, each output with a nickname
-AUDMENU = ["Master", "Phones", "Rename", "Refresh", "Back"]
+AUDMENU = ["Master", "Master adaptor", "Phones", "Phones adaptor", "Rename", "Refresh", "Back"]
+# 0.3.154: which radio a Bluetooth output uses; "auto": whichever it connects on
+PLACES = ("auto", "adaptor", "builtin")
+PLACE_LABELS = {"auto": "Auto", "adaptor": "USB", "builtin": "Internal"}
 HDMI_DEFAULT = "NATIVE 1080"
 ADJ_IDLE = 4.0             # 0.3.124 (was 2): adjust mode ends after this long without Del / P
 HP_ADJ = (60, 235, 110)    # 0.3.118: headphone symbols in phones volume mode
@@ -5056,7 +5212,7 @@ NAS_KEEP = "From NAS"                  # 0.3.36: the library folder that keeps N
 # esc > Bluetooth: NETMENU-style submenu. No A2DP sink exists until WirePlumber registers
 # endpoints again and the speaker connects, so the status line says so instead of promising audio.
 BTMENU = ["On/Off", "Scan", "Devices", "Trust/Pair", "Connect", "Disconnect", "Forget", "Back"]
-BT_SCAN_SEC = 8
+BT_SCAN_SEC = 15
 MASTER_PROP = 'application.name = "czdj-master" state.restore-props = false'   # 0.3.34: never a remembered 40%
 PHONES_PROP = 'application.name = "czdj-phones" state.restore-props = false'
 # 0.3.74: pw-cat mixes on its main thread at normal priority, so library browsing and track analysis made it
@@ -5272,10 +5428,10 @@ class App:
         except (TypeError, ValueError):
             self.btbuf = 0                   # 0.3.68: esc > BT buffer, cfg index (Off by default)
         sp = self.cfg.get("split", 0)
-        self.eng.split = sp if sp in (0, 1, 2, 3) else 0
+        self.eng.split = 2 if sp == 3 else sp if sp in (0, 1, 2) else 0    # 3: the removed speaker split
         self.spk = None
         if not self.eng.test:
-            self.spk = SpeakerKeep(lambda: self.eng.spk_on or (self.eng.split_eff == 3 and self.eng.phones is None))
+            self.spk = SpeakerKeep(lambda: self.eng.spk_on)
             self.spk.start()
         self.quant = bool(self.cfg.get("quant", True))
         self.pstep_i = int(self.cfg.get("pstep", 0)) % len(PITCH_STEPS)
@@ -5339,8 +5495,9 @@ class App:
         hm = self.cfg.get("hdmi_mode", HDMI_DEFAULT)
         self.hdmi_mode = hm if hm in HDMI_MODES else HDMI_DEFAULT   # esc > HDMI output; next launch
         a = self.cfg.get("audio") if isinstance(self.cfg.get("audio"), dict) else {}
-        self.aud = {"master": str(a.get("master") or "auto"), "phones": str(a.get("phones") or "auto"),
-                    "names": {str(k): str(v) for k, v in (a.get("names") or {}).items()}}
+        self.aud = {"master": bt_key(str(a.get("master") or "auto")),
+                    "phones": bt_key(str(a.get("phones") or "auto")),
+                    "names": {bt_key(str(k)): str(v) for k, v in (a.get("names") or {}).items()}}
         self.aud_devs, self.aud_busy, self.aud_t, self.aud_msg = [], False, -99.0, ""
         self.aud_ren, self.aud_due, self.aud_on = 0, 0.0, ""   # Rename's pick; when a change applies; the master's node
         self.jobs = Jobs()
@@ -5626,6 +5783,9 @@ class App:
         r = self.radio
         if r["busy"]:
             return
+        if self.place_busy:
+            r["msg"] = "Busy: an adaptor change is running"
+            return
         if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
             r["msg"] = "Bluetooth is off while DJ runs"
             return
@@ -5651,6 +5811,8 @@ class App:
                 ok, msg, key = BT.switch(to["key"], BT.SPEAKER, lambda m: r.update(msg=m))
                 r["cur"], r["msg"] = key, msg
                 self.cfg["bt_adapter"] = key
+                if ok:
+                    self.cfg["bt_radio"] = {}
                 self.cfg_dirty = self.cfg_dirty or time.monotonic()
                 self.bt["devs"] = []
                 self.bt["routed"] = ""            # same sink name on a new adaptor: route the master again
@@ -8621,7 +8783,8 @@ class App:
             return
         d = self.aud_dev(m)
         if not d:
-            self.aud_msg = self.aud_name(m) + " not found"
+            if not self.place_busy and not self.aud_msg.startswith(("Not ", "Pairing", "Bluetooth", "Moving")):
+                self.aud_msg = self.aud_name(m) + " not found"
             return
         if e.test:                               # a test stream never moves to a real output
             self.aud_on = d["node"]
@@ -8636,6 +8799,77 @@ class App:
 
     bt_next, bt_wait, bt_busy = 3.0, 15.0, False
     bt_born, bt_held = None, frozenset()
+    place_busy, place_due = False, None                  # 0.3.154: (output, due time)
+    bt_run = None                                        # tests put a fake runner here
+
+    def place_of(self, f):
+        v = self.cfg.get("bt_radio", {}).get(f, "auto")
+        return v if v in PLACES else "auto"
+
+    def place_wants(self):
+        """[(device name, radio)] to enforce; one speaker chosen twice follows Master"""
+        out = {}
+        for f in ("master", "phones"):
+            key = self.aud[f]
+            if key.startswith("bt:") and key[3:] not in out:
+                out[key[3:]] = self.place_of(f)
+        return [(n, w) for n, w in out.items() if w != "auto"]
+
+    def place_start(self, f, pair):
+        key, want = self.aud[f], self.place_of(f)
+        if not key.startswith("bt:"):
+            self.aud_msg = "Choose a Bluetooth output first"
+            return
+        if f == "phones" and key == self.aud["master"]:
+            self.aud_msg = "Same speaker as Master: set it there"
+            return
+        if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
+            self.aud_msg = "Bluetooth is off while DJ runs"
+            return
+        if self.place_busy or self.radio["busy"]:
+            self.place_due = dict(self.place_due or {}, **{f: (time.monotonic() + 1.0, pair)})
+            return
+        if self.eng.test and self.bt_run is None:        # a test never touches a real radio
+            return
+        run = self.bt_run or subprocess.run
+        if want != "auto":                              # remembered, so it can be released later
+            self.cfg["bt_pinned"] = sorted(set(self.cfg.get("bt_pinned", [])) | {key[3:]})
+            self.cfg_dirty = time.monotonic()
+        self.place_busy = True
+        self.aud_msg = "Moving to " + PLACE_LABELS[want] + "…"
+
+        def job():
+            try:
+                for _ in range(300):                    # let an auto-reconnect under way finish first
+                    if not self.bt_busy:
+                        break
+                    time.sleep(0.1)
+                name = key[3:]
+                if pair:
+                    self.bt_held = frozenset()
+                ok, msg = bt_place(name, want, run)
+                if msg == "unpaired" and pair:
+                    self.aud_msg = "Pairing: put it in pairing mode now (45 s)"
+                    ok, msg = bt_pair_on(name, want, run)
+                    if ok:
+                        ok, msg = bt_place(name, want, run)
+                if msg == "unpaired":
+                    msg = "Not paired there: pairing mode, then enter"
+                self.aud_msg = msg
+            finally:
+                self.bt["routed"] = ""
+                self.aud_due = time.monotonic() + 2.0   # move the output back to it
+                self.place_busy = False
+        threading.Thread(target=job, daemon=True).start()
+
+    def place_release(self, mac):
+        """a device connected from the Bluetooth menu: its adaptor choice goes back to Auto"""
+        name = bt_norm(next((d["name"] for d in self.bt["devs"] if d["mac"] == mac), ""))
+        hit = [f for f in ("master", "phones") if self.aud[f] == "bt:" + name and self.place_of(f) != "auto"]
+        if hit:
+            self.cfg["bt_radio"] = dict(self.cfg.get("bt_radio", {}), **{f: "auto" for f in hit})
+            self.cfg_dirty = time.monotonic()
+        return bool(hit)
 
     def bt_keep(self, now):
         """0.3.82: once a second. A chosen Bluetooth speaker that is not connected gets a connect try
@@ -8644,13 +8878,24 @@ class App:
         if self.bt_born is None:
             self.bt_born = now
         job = self.bt["job"]
-        if (not names or self.eng.test or self.bt_busy or now - self.bt_born < self.bt_next
+        if (not (names or self.cfg.get("bt_pinned")) or self.eng.test or self.bt_busy or self.place_busy
+                or now - self.bt_born < self.bt_next
                 or self.radio["busy"] or (job and not job["done"])):
             return
         self.bt_busy = True
 
+        wants = [] if self.cfg.get(*RADIOS["Bluetooth while DJ"]) else self.place_wants()
+        pins = [n for n, _ in wants]
+        old = [n for n in self.cfg.get("bt_pinned", []) if n not in pins]
+
         def work():
             try:
+                for name, want in wants:               # 0.3.154: stay on the chosen radio
+                    bt_place(name, want, connect=False)
+                left = [n for n in old if not bt_place(n, "auto", connect=False)[0]]
+                if sorted(pins + left) != self.cfg.get("bt_pinned", []):
+                    self.cfg["bt_pinned"] = sorted(pins + left)
+                    self.cfg_dirty = time.monotonic()
                 if bt_reconnect(sorted(names), held=_Held(self),
                                 stop=lambda: self.radio["busy"] or bool(self.bt["job"] and not self.bt["job"]["done"])):
                     self.bt_wait = 15.0
@@ -8682,6 +8927,10 @@ class App:
     def aud_tick(self, now):
         """once a second: a change waits ~1 s (so stepping through the list doesn't hop the sound around);
         a chosen output is re-checked every 10 s (a speaker that comes back gets the master again)"""
+        for f, (due, pair) in list((self.place_due or {}).items()):
+            if now >= due and not self.place_busy:
+                self.place_due = {k: v for k, v in self.place_due.items() if k != f} or None
+                self.place_start(f, pair)
         if self.aud_due and now >= self.aud_due and not self.aud_busy:
             self.aud_due = 0.0
             self.save_cfg()
@@ -8700,10 +8949,26 @@ class App:
             f = m.lower()
             keys = (["auto"] if f == "master" else ["auto", "off"]) + [d["key"] for d in self.aud_devs]
             cur = self.aud[f]
+            other = self.aud["phones" if f == "master" else "master"]
+            keys = [x for x in keys if x == cur or not own_clash(x, other)]
             if cur not in keys:
                 keys.append(cur)
             self.aud[f] = keys[(keys.index(cur) + step) % len(keys)]
             self.aud_due, self.aud_msg = time.monotonic() + 0.8, ""
+        elif m in ("Master adaptor", "Phones adaptor"):
+            f = m.split()[0].lower()
+            if k in ("enter", "space"):
+                self.place_due = {k: v for k, v in (self.place_due or {}).items() if k != f} or None
+                self.place_start(f, True)
+            else:
+                want = PLACES[(PLACES.index(self.place_of(f)) + step) % len(PLACES)]
+                self.cfg["bt_radio"] = dict(self.cfg.get("bt_radio", {}), **{f: want})
+                self.save_cfg()
+                self.aud_msg = ""
+                if self.aud[f].startswith("bt:"):
+                    self.place_due = dict(self.place_due or {}, **{f: (time.monotonic() + 1.0, False)})
+                else:
+                    self.aud_msg = "Used when " + f.title() + " is a Bluetooth output"
         elif m == "Rename":
             if not self.aud_devs:
                 self.aud_msg = "No outputs found yet"
@@ -8919,6 +9184,9 @@ class App:
 
         def job():
             ds, err = BT.devices()
+            old = {d["mac"]: d["name"] for d in b["devs"]}
+            for d in ds:
+                d["name"] = d["name"] or old.get(d["mac"], "")
             macs = [d["mac"] for d in ds]
             b["devs"] = ds
             if b["sel"] not in macs:
@@ -8939,9 +9207,10 @@ class App:
             ds, derr = BT.devices()
             by_mac = {d["mac"]: d for d in ds}        # this adaptor's devices only
             for mac, name in found:
-                by_mac.setdefault(mac, dict(mac=mac, name=name, paired=False, connected=False,
-                                            trusted=False, new=True))
-            ds = sorted(by_mac.values(), key=lambda d: (not d["connected"], not d["paired"],
+                d = by_mac.setdefault(mac, dict(mac=mac, name=name, paired=False, connected=False,
+                                                trusted=False, new=True))
+                d["name"] = d["name"] or name
+            ds = sorted(by_mac.values(), key=lambda d: (not d["connected"], not d["paired"], not d["name"],
                                                         d["name"].lower(), d["mac"]))
             self.bt["devs"] = ds
             if not any(d["mac"] == self.bt["sel"] for d in ds):
@@ -9079,8 +9348,11 @@ class App:
                         self.bt_on = True
             elif ok and what == "forget" and mac == BT.SPEAKER and not BT.info(mac)["paired"]:
                 self.use_speaker("", "")
+            freed = ok and what in ("connect", "pair") and self.place_release(mac)
             job["ok"], job["err"], job["done"] = ok, err, True
             b["msg"] = (f"{what.title()} OK" if ok else (err or f"{what} failed"))
+            if freed:
+                b["msg"] += ": adaptor set to Auto"
             self.bt_devices_refresh(keep_msg=True)
             self.bt_status_start(True)              # a new connection may bring up an A2DP sink
 
@@ -9519,7 +9791,7 @@ class App:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 conf = (f'monitor.bluez.rules = [ {{ matches = [ {{ node.name = "~bluez_output.*" }} ], '
                         f'actions = {{ update-props = {{ node.latency = "{BT_BUF_SAMPLES[idx]}/48000" '
-                        'session.suspend-timeout-seconds = 0 } } } } ]\n')
+                        'session.suspend-timeout-seconds = 0 } } } ]\n')
                 with open(path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(conf)
             except OSError:
@@ -9591,6 +9863,10 @@ class App:
                 if key not in ("auto", "off") and self.aud_devs and not self.aud_dev(key):
                     v += " (gone)"
                 return v
+            if m in ("Master adaptor", "Phones adaptor"):
+                f = m.split()[0].lower()
+                return PLACE_LABELS[self.place_of(f)] if self.aud[f].startswith("bt:") or \
+                    self.place_of(f) != "auto" else "-"
             if m == "Rename":
                 return self.aud_name(self.aud_devs[self.aud_ren % len(self.aud_devs)]["key"], full) \
                     if self.aud_devs else "-"
@@ -11628,6 +11904,8 @@ class App:
                                       if self.aud_devs else "Reading the outputs\u2026")
                 c1 = TXT if self.aud_msg else DIM
             s2 = "z/c: choose  enter on Rename: type a name"
+            if self.menu[self.menu_i].endswith("adaptor"):
+                s2 = "z/c: radio  enter: connect, pairing if needed"
         elif sound:
             i = self.menu[self.menu_i]
             if i == "Safe buffer":
@@ -11670,9 +11948,6 @@ class App:
                 s2 = "enter: choose which key does what on the mixer"
             if self.menu[self.menu_i] == "Auto mix":
                 s2 = "enter: the presets that space uses"
-            if self.menu[self.menu_i] == "Split cue" and self.eng.split_eff == 3:
-                s1, c1 = "Speaker: master. Right ear: cue A, B or master", TXT
-                s2 = "left ear: master  enter: change" if self.eng.route is None else "set by Audio outputs"
             if self.menu[self.menu_i] == "BT adaptor":
                 s1, c1 = "To use BT USB while the app runs: Reset devices", TXT
                 s2 = self.radio["msg"] or ("plug in a USB Bluetooth adaptor to switch"
