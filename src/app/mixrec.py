@@ -1,4 +1,4 @@
-"""Record CZ DJ's master output to a local WAV (stdlib only).
+"""Record ZeroJ's master output to a local WAV (stdlib only).
 
 Device path: the C engine's audio thread taps every mixed block into a preallocated lock-free
 ring; Recorder.pump() drains that ring with djeng_rec_take() and feeds a writer thread.

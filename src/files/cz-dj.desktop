@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=CZ DJ
+Name=ZeroJ
 Comment=Two-deck DJ
 Exec=/usr/bin/cz-dj
 Icon=share/images/cz-dj.png

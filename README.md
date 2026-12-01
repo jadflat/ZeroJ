@@ -1,4 +1,4 @@
-# CZ DJ 0.5.2 (store edition)
+# ZeroJ 0.6.1 (store edition)
 
 A two-deck DJ app for the M5Stack Cardputer Zero. It runs as the normal user: no root service,
 no admin rules, no install scripts.
@@ -10,12 +10,12 @@ no admin rules, no install scripts.
 - Optional: USB headphones or a USB sound card (headphone cue), an HDMI monitor,
   a USB drive or a NAS with your music.
 
-Open **CZ DJ** from the launcher.
+Open **ZeroJ** from the launcher.
 
 On the first start the app writes `~/.config/wireplumber/wireplumber.conf.d/60-cz-dj.conf` and
 restarts your sound session once. It lets Bluetooth audio work outside a login session and stops
 the sound system moving streams between outputs by itself. These two settings apply to all your
-sound, not only CZ DJ.
+sound, not only ZeroJ.
 
 ## First steps
 
@@ -32,20 +32,42 @@ never written), or set up a NAS or PC share in menu **Network** (only read).
 
 **Headphones.** Plug in the USB sound card. It gets the cue (keys 1, 2, 3).
 
+## Mixing
+
+- **w** / **o** play or pause deck A / B, **q** / **p** cue, **e** / **i** sync on or off.
+- Tempo down / up: **a** / **s** (deck A), **l** / **OK** (deck B). The step per tap is in menu
+  **Mixing > Pitch step** (0.02, 0.05 or 0.1 %).
+- **5** / **6** loop on or off; **del** / **0** double or halve a running loop.
+- Hot cues A-D: **shift+1-4** (deck A), **shift+7-0** (deck B). Set an empty one, tap to jump,
+  hold 2 s to clear.
+- **v** / **b** move the crossfader, **c** centres it. **space** starts or stops auto mix; its
+  presets are in menu **Mixing > Auto mix**.
+- Menu **Sound > Equaliser**: 20 bands with presets.
+- Menu **Remap keys** changes the mixer keys. A USB or Bluetooth keyboard can be used too.
+
+The time left on a track is shown as minutes:seconds:frames (75 frames a second). Settings such as
+gains, levels, equaliser, pitch step and screen view are saved.
+
+## Recording
+
+Menu **Record mix** saves the mix as a WAV file; **Record video** saves screen and mix as MP4.
+Choose it again to stop. Menu **Recording > Record start** sets when it starts: now, on play, or
+after a delay. Saved files are in `~/djmix`, shown as **Recordings** in the library.
+
 ## If a USB drive is refused
 
-Many systems let only an administrator mount a drive for an app started from the launcher. CZ DJ
+Many systems let only an administrator mount a drive for an app started from the launcher. ZeroJ
 never asks for your password; it shows the command to run. Each time, in a terminal:
 
 ```
 sudo mount -o ro /dev/sda1 /mnt
 ```
 
-(use the device name CZ DJ shows), then open the drive in the library. `sudo umount /mnt` clears it
+(use the device name ZeroJ shows), then open the drive in the library. `sudo umount /mnt` clears it
 after unplugging.
 
 Or allow it permanently, once. This lets members of the `plugdev` group mount drives without a
-password, from any app, not only CZ DJ. Paste into a terminal:
+password, from any app, not only ZeroJ. Paste into a terminal:
 
 ```
 sudo tee /etc/polkit-1/rules.d/49-usb-mount.rules >/dev/null <<'EOF'
@@ -66,14 +88,15 @@ To undo: `sudo rm /etc/polkit-1/rules.d/49-usb-mount.rules`
 Menu **Performance**:
 
 - **Real-time** shows whether the sound thread has real-time priority. If it says "no", the app
-  picks the biggest buffer by itself.
+  picks the biggest buffer, unless you have chosen one.
 - **Safe buffer**: bigger rides out longer stalls; the keys are heard a little later.
 - **LAN / Wi-Fi / Bluetooth while DJ**: switch a radio off while the app runs. It comes back when
   the app ends. "n/a" means your system does not let a normal user switch it. Switching off the
   network you use to reach the device cuts that connection.
-- If the app was ended by pulling the power, Wi-Fi may stay off: open CZ DJ and quit it, or turn
+- If the app was ended by pulling the power, Wi-Fi may stay off: open ZeroJ and quit it, or turn
   it on in the system settings.
 - Do not copy files to or from the device while mixing.
+- Leave menu **Bluetooth > BT buffer** at **Off**: the other values do not work in this version.
 
 ## Removing
 

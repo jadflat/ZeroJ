@@ -1,14 +1,14 @@
 #!/bin/sh
-# CZ DJ: pause the app launcher while DJ owns the screen and keyboard, resume it afterwards.
+# ZeroJ: pause the app launcher while DJ owns the screen and keyboard, resume it afterwards.
 APP=/usr/lib/cz-dj
 export PYTHONDONTWRITEBYTECODE=1
 if [ "$1" = "--remove-settings" ]; then
     exec /usr/bin/python3 -B "$APP/czdj_launch.py" --remove-settings
 fi
-# one CZ DJ at a time: a second start must not resume the launcher or blank screens under the first
+# one ZeroJ at a time: a second start must not resume the launcher or blank screens under the first
 LOCK=${XDG_RUNTIME_DIR:-/tmp}/cz-dj.lock
 exec 9>"$LOCK"
-flock -w 2 9 || { echo "CZ DJ is already running" >&2; exit 1; }
+flock -w 2 9 || { echo "ZeroJ is already running" >&2; exit 1; }
 L=$(pidof M5CardputerZero-APPLaunch 2>/dev/null)
 cleanup() {
     # shellcheck disable=SC2086

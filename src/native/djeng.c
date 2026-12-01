@@ -1,4 +1,4 @@
-/* CZ DJ audio engine: two decks (windowed-sinc resampling, loops, jumps), 3-band isolator EQ, resonant
+/* ZeroJ audio engine: two decks (windowed-sinc resampling, loops, jumps), 3-band isolator EQ, resonant
    filter, faders, crossfader, headphone cue, beat sync and a lookahead peak limiter. Tracks are 44.1 kHz;
    the output is 48 kHz (PipeWire's clock), so the one resampling step is ours and PipeWire passes it through.
    On Linux djeng_start() runs the audio in its own thread (mix + write to pw-cat's pipe, no Python
@@ -61,6 +61,9 @@ typedef struct {
                                                    (silent until then), -1 = start now and keep this phase */
     int32_t blip;                               /* 0.3.56, set by the UI: paused, play this many output frames from
                                                    pos (the CDJ's pause sound); pos itself stays put */
+    int32_t fx, fx_dir;                         /* 0.3.135, set by the UI: effect 0 off, 1 JET, 2 ZIP, 3 WAH;
+                                                   sweep key held: -1 / 0 / +1 */
+    float fx_pos;                               /* written by the engine: the effect's control, -1..1 */
 } DjDeck;
 
 typedef struct {
@@ -81,10 +84,30 @@ typedef struct {
     float comp_gr;                              /* written by the engine: the compressor's reduction, dB */
     float spk_hp, spk_lo, spk_hi;              /* 0.3.86: low cut at 90 Hz (0 / 1), 120 Hz and 5 kHz shelves, dB */
     float deck_db[2];                           /* 0.3.86: each deck's manual gain, dB (-12..12) */
+    float geq[20];                              /* 0.3.122: the master's graphic EQ, dB per band (-12..12) */
 } DjMix;
 
 typedef struct { float b0, b1, b2, a1, a2; } Coef;
 typedef struct { float z1, z2; } St;
+
+/* 0.3.135: one deck's effect (CDJ-100S JET / ZIP / WAH) */
+#define FX_JET 1
+#define FX_ZIP 2
+#define FX_WAH 3
+#define FX_XF 1200.0f                           /* on / off crossfade, output frames (25 ms) */
+#define JBUF 512                                /* flanger delay line (3 ms = 144 frames) */
+#define ZMAX 44100.0                            /* ZIP: the read head strays at most 1 s from pos */
+#define ZXF 2048                                /* ZIP: crossfade back to pos, frames */
+#define ZWOB 250.0f                             /* ZIP: untouched, the head wanders this far (frames) */
+typedef struct {
+    int32_t type, age, jw, zx;
+    float m, m0;                                /* wet mix at the end and the start of this block */
+    float pos, aut, idle, ph;                   /* swept control, self-movement depth, s untouched, LFO phase */
+    float jd, jbuf[JBUF][2];
+    float wc, ww[2], wz[2][2][2];               /* WAH: smoothed control, weights, [lp/hp][channel] states */
+    double zo;                                  /* ZIP: read offset from pos, track frames */
+    float sp, wob;                              /* ZIP: smoothed speed ratio, last wander offset */
+} Fx;
 
 typedef struct {
     St lp[2][2], hp[2][2], mlp[2][2], mhp[2][2], ap[2], ft[2][2];  /* [stage][channel] */
@@ -95,6 +118,7 @@ typedef struct {
     int g_ok;
     double bpos;                                /* 0.3.56: the pause sound's own read head, frames left, length */
     int32_t bleft, btot;
+    Fx x;
 } Dsp;
 
 static Coef LP220, HP220, LP2600, HP2600, AP2600;
@@ -128,6 +152,8 @@ static volatile double pfill = -1;
 static double prate_i, prate = 1;
 static int64_t padj;
 static volatile int phon;
+
+static float glide(float v, float to, float step);
 
 static Coef biquad(int hp, double fc, double q) {
     double w = 2 * M_PI * fc / OSR, c = cos(w), s = sin(w), al = s / (2 * q), a0 = 1 + al;
@@ -374,6 +400,170 @@ static void filter_coefs(Dsp *s, float filt) {
     s->ft_c[1] = biquad(hp, fc, 1.307 + 2.2 * x);       /* resonance grows with the sweep */
 }
 
+/* 0.3.135: per-deck effects. Everything is fixed size; off and faded out means not run at all */
+static float zoff[MAXN], zback[MAXN], zgain[MAXN], zmix[MAXN], bufZ[MAXN * 2];
+
+static void fx_reset(Fx *f, int type) {
+    memset(f, 0, sizeof *f);
+    f->type = type; f->idle = 0.8f; f->sp = 1;
+}
+
+/* the controls, once per block of a sounding deck: switching, sweep, return, self-movement */
+static void fx_ctl(DjDeck *d, Fx *f, int n) {
+    int want = d->fx >= FX_JET && d->fx <= FX_WAH ? d->fx : 0;
+    if (want != f->type && f->m <= 0) fx_reset(f, want);
+    float to = f->type && want == f->type ? 1.0f : 0.0f;
+    if (f->type == FX_JET && f->age < JBUF / 2) to = 0;     /* fill the delay line first */
+    if (f->age < JBUF) f->age += n;
+    f->m0 = f->m;
+    f->m = glide(f->m, to, n / FX_XF);
+    float dt = n / (float)OSR;
+    int dir = want != f->type ? 0 : d->fx_dir > 0 ? 1 : d->fx_dir < 0 ? -1 : 0;
+    if (dir) {
+        f->pos = glide(f->pos, (float)dir, dt * 1.4f);      /* full sweep in 0.7 s */
+        f->aut = glide(f->aut, 0, dt * 8);
+        f->idle = 0;
+    } else {
+        f->pos *= expf(-dt / 0.35f);                        /* let go: eases back, as on the CDJ-100S */
+        f->idle += dt;
+        if (f->idle > 1) f->aut = glide(f->aut, 1, dt / 1.5f);
+    }
+    float hz = f->type == FX_ZIP ? 0.5f : d->bpm > 0 ? (float)(d->bpm * (1 + d->tempo / 100) / 480) : 0.25f;
+    f->ph += dt * hz;                                       /* JET / WAH: one cycle in 2 bars */
+    f->ph -= floorf(f->ph);
+    d->fx_pos = f->pos;
+}
+
+/* ZIP: this block's read offsets and levels. The deck's pos runs on as always; only the head that is heard
+   moves away from it (speed 1 + pos: 0 = a stopped record, 2 = an octave up) and comes back */
+static void zip_plan(Fx *f, int dir, double r, int n) {
+    float to = 1 + f->pos;
+    if (!f->zx && !dir && fabsf(f->pos) < 0.05f && fabsf(f->sp - 1) < 0.08f && fabs(f->zo) > 600) f->zx = 1;
+    float w0 = f->wob, w1 = ZWOB * f->aut * sinf(f->ph * (float)(2 * M_PI));
+    f->wob = w1;
+    for (int i = 0; i < n; i++) {
+        f->sp += (to - f->sp) * 0.002f;
+        float w = w0 + (w1 - w0) * i / n;
+        zmix[i] = 0; zback[i] = w;
+        if (f->zx) {                                        /* a long way off: crossfade back, no chirp */
+            zmix[i] = (float)f->zx / ZXF;
+            if (++f->zx > ZXF) { f->zx = 0; f->zo = 0; zmix[i] = 0; }
+        } else {
+            double dz = (f->sp - 1) * r;
+            if ((dz < 0 && f->zo < 0) || (dz > 0 && f->zo > 0)) {
+                double k = (ZMAX - fabs(f->zo)) / (0.2 * ZMAX);
+                dz *= k > 1 ? 1 : k < 0 ? 0 : k;
+            }
+            f->zo += dz;
+            if (!dir && fabsf(f->pos) < 0.05f) {            /* the last few ms: bled off inaudibly */
+                double b = 0.006 * r;
+                f->zo = f->zo > b ? f->zo - b : f->zo < -b ? f->zo + b : 0;
+            }
+        }
+        zoff[i] = (float)f->zo + w;
+        float g = f->sp / 0.15f;
+        zgain[i] = g > 1 ? 1 : g < 0 ? 0 : g;               /* a nearly stopped record is silent */
+    }
+}
+
+static double zvoice(const DjDeck *d, const Src *S, double p, double r, int n, float *out, const float *off) {
+    int inloop = d->loop_on && p >= d->loop_s - 1 && p < d->loop_e;
+    double L = d->loop_e - d->loop_s;
+    for (int i = 0; i < n; i++) {
+        if (inloop && p >= d->loop_e) p -= L;
+        double q = p + off[i];
+        if (inloop && L > 1 && (q >= d->loop_e || q < d->loop_s - 1)) {
+            q = fmod(q - d->loop_s, L);
+            q += d->loop_s + (q < 0 ? L : 0);
+        }
+        voice(d, S, q, r, 1, out + i * 2);
+        out[i * 2] *= zgain[i]; out[i * 2 + 1] *= zgain[i];
+        p += r;
+    }
+    if (inloop && p >= d->loop_e) p -= L;
+    return p;
+}
+
+/* voice(), or ZIP's moved read head */
+static double deck_voice(const DjDeck *d, const Src *S, const Fx *f, double p, double r, int n, float *out) {
+    if (f->type != FX_ZIP) return voice(d, S, p, r, n, out);
+    double p1 = zvoice(d, S, p, r, n, out, zoff);
+    int back = 0;
+    for (int i = 0; i < n; i++) back |= zmix[i] > 0;
+    if (back) {
+        zvoice(d, S, p, r, n, bufZ, zback);
+        for (int i = 0; i < n * 2; i++) out[i] += (bufZ[i] - out[i]) * zmix[i / 2];
+    }
+    if (f->m0 < 1 || f->m < 1) {                            /* switching on or off */
+        voice(d, S, p, r, n, bufZ);
+        for (int i = 0; i < n * 2; i++) {
+            float m = f->m0 + (f->m - f->m0) * (i / 2) / n;
+            out[i] = bufZ[i] + (out[i] - bufZ[i]) * m;
+        }
+    }
+    return p1;
+}
+
+/* JET: a 0.1..3 ms delay mixed back in, with some feedback (forward: longer) */
+static void jet(DjDeck *d, Fx *f, float *x, int n) {
+    float c = f->pos + 0.5f * f->aut * sinf(f->ph * (float)(2 * M_PI));
+    c = c > 1 ? 1 : c < -1 ? -1 : c;
+    d->fx_pos = c;
+    float d1 = (c >= 0 ? 1.0f + 2.0f * c : 1.0f + 0.9f * c) * (float)(OSR / 1000);
+    float d0 = f->jd > 0 ? f->jd : d1;
+    f->jd = d1;
+    int w = f->jw;
+    for (int i = 0; i < n; i++) {
+        float at = w + JBUF - (d0 + (d1 - d0) * i / n), m = f->m0 + (f->m - f->m0) * i / n;
+        int k = (int)at;
+        float t = at - k;
+        for (int ch = 0; ch < 2; ch++) {
+            float a = f->jbuf[k & (JBUF - 1)][ch], b = f->jbuf[(k + 1) & (JBUF - 1)][ch];
+            float dd = a + (b - a) * t, v = x[i * 2 + ch];
+            f->jbuf[w][ch] = v + 0.55f * dd + 1e-20f;
+            x[i * 2 + ch] = v + (0.5f * v + 0.375f * dd - v) * m;
+        }
+        w = (w + 1) & (JBUF - 1);
+    }
+    f->jw = w;
+}
+
+/* WAH: resonant (Q 2.5) state-variable filters: back = low-pass down to 150 Hz, forward = high-pass up to 4 kHz */
+static void wah(DjDeck *d, Fx *f, float *x, int n) {
+    float c = f->pos + 0.45f * f->aut * sinf(f->ph * (float)(2 * M_PI));
+    c = c > 1 ? 1 : c < -1 ? -1 : c;
+    d->fx_pos = c;
+    const float damp = 0.4f;
+    for (int i = 0; i < n; i += 32) {
+        int len = n - i < 32 ? n - i : 32;
+        f->wc += (c - f->wc) * (1 - expf(-len / (0.006f * (float)OSR)));
+        float a1[2], a2[2], a3[2], w0[2], dw[2];
+        for (int s = 0; s < 2; s++) {
+            float u = s ? f->wc : -f->wc;
+            if (u < 0) u = 0;
+            float fc = s ? 20.0f * powf(200.0f, u) : 18000.0f * powf(150.0f / 18000, u);
+            float g = tanf((float)(M_PI / OSR) * fc);
+            a1[s] = 1 / (1 + g * (g + damp)); a2[s] = g * a1[s]; a3[s] = g * a2[s];
+            float to = u / 0.15f > 1 ? 1 : u / 0.15f;
+            w0[s] = f->ww[s]; dw[s] = (to - w0[s]) / len; f->ww[s] = to;
+        }
+        for (int j = 0; j < len; j++) {
+            float m = f->m0 + (f->m - f->m0) * (i + j) / n;
+            for (int ch = 0; ch < 2; ch++) {
+                float v = x[(i + j) * 2 + ch], y = v;
+                for (int s = 0; s < 2; s++) {
+                    float *z = f->wz[s][ch], in = y + 1e-20f;
+                    float v3 = in - z[1], v1 = a1[s] * z[0] + a2[s] * v3, v2 = z[1] + a2[s] * z[0] + a3[s] * v3;
+                    z[0] = 2 * v1 - z[0]; z[1] = 2 * v2 - z[1];
+                    float o = s ? in - damp * v1 - v2 : v2;
+                    y += (0.75f * o - y) * (w0[s] + dw[s] * j);
+                }
+                x[(i + j) * 2 + ch] = v + (y - v) * m;
+            }
+        }
+    }
+}
+
 /* one deck: voice + EQ + filter, scaled by its auto gain; returns 0 if silent */
 static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
     if (!d->pcm) { d->amp = 0; return 0; }
@@ -391,7 +581,22 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
     if (d->jump_req) { jp = d->jump < 0 ? 0 : d->jump; d->jump_req = 0; }
     float a0 = d->amp;
     if (target > 0 || a0 > 0) { s->bleft = 0; d->blip = 0; }
+    int fx = 0;
     if (a0 == 0 && target == 0) {
+        if (d->fx || s->x.type) {                   /* silent: a new choice takes effect at once */
+            int want = d->fx >= FX_JET && d->fx <= FX_WAH ? d->fx : 0;
+            if (want != s->x.type) {
+                fx_reset(&s->x, want);
+                if (want) { s->x.m = 1; s->x.age = JBUF; }
+                d->fx_pos = 0;
+            } else if (want == FX_ZIP) {
+                fx_reset(&s->x, want);              /* the head is back on pos for the next start */
+                s->x.m = 1; s->x.age = JBUF;
+                d->fx_pos = 0;
+            }
+            s->x.m0 = s->x.m;
+            if (s->x.type != FX_ZIP) fx = s->x.type;    /* JET / WAH run on: their tail ends without a step */
+        }
         if (jp >= 0) d->pos = jp;
         if (d->blip > 0) { s->bpos = d->pos; s->bleft = s->btot = d->blip; d->blip = 0; }
         int ready = 1;
@@ -415,10 +620,15 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
         } else memset(out, 0, sizeof(float) * 2 * n);
     } else {
         if (a0 == 0 && jp >= 0) { d->pos = jp; jp = -1; }
-        double p1 = voice(d, &S, d->pos, r, n, out);
+        if (d->fx || s->x.type) {
+            fx_ctl(d, &s->x, n);
+            fx = s->x.type;
+            if (fx == FX_ZIP) zip_plan(&s->x, d->fx == fx ? d->fx_dir : 0, r, n);
+        }
+        double p1 = deck_voice(d, &S, &s->x, d->pos, r, n, out);
         if (jp >= 0) {
             if (target > 0) {
-                p1 = voice(d, &S, jp, r, n, bufB);
+                p1 = deck_voice(d, &S, &s->x, jp, r, n, bufB);
                 for (int i = 0; i < n; i++) {
                     float fi = (float)i / n;
                     out[i * 2] = out[i * 2] * (1 - fi) + bufB[i * 2] * fi;
@@ -470,6 +680,8 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
             if (a > pk) pk = a;
         }
     }
+    if (fx == FX_JET) jet(d, &s->x, out, n);       /* after the EQ, before gain and fader */
+    else if (fx == FX_WAH) wah(d, &s->x, out, n);
     return pk > 1e-6f || a0 > 0;
 }
 
@@ -551,6 +763,54 @@ static void speaker(DjMix *m, float *x, int n) {
     }
 }
 
+/* 0.3.122: 20-band graphic EQ (peaking filters) after the speaker preset, before the limiter. A flat band
+   is not run; gains glide at 50 dB/s and coefficients are only worked out when one moves */
+#define NEQ 20
+static const float EQF[NEQ] = {31.5f, 44, 63, 88, 125, 175, 250, 350, 500, 700,
+                               1000, 1400, 2000, 2800, 4000, 5600, 8000, 10000, 12500, 16000};
+static float eq_db[NEQ], eq_pre = 1;
+static Coef eq_c[NEQ];
+static St eq_st[NEQ][2];
+
+static Coef peak(double fc, double q, double db) {
+    double A = pow(10, db / 40), w = 2 * M_PI * fc / OSR, c = cos(w), al = sin(w) / (2 * q), a0 = 1 + al / A;
+    Coef f;
+    f.b0 = (float)((1 + al * A) / a0); f.b1 = (float)(-2 * c / a0); f.b2 = (float)((1 - al * A) / a0);
+    f.a1 = f.b1; f.a2 = (float)((1 - al / A) / a0);
+    return f;
+}
+
+static void graphic(DjMix *m, float *x, int n) {
+    float step = 50 * n / (float)OSR, top = 0;
+    int act[NEQ], na = 0;
+    for (int b = 0; b < NEQ; b++) {
+        float to = clamp12(m->geq[b]), v = glide(eq_db[b], to, step);
+        if (v != eq_db[b]) {
+            eq_db[b] = v;
+            if (v != 0) eq_c[b] = peak(EQF[b], 2.2, v);
+        }
+        if (v != 0) { act[na++] = b; if (v > top) top = v; }
+        else memset(eq_st[b], 0, sizeof eq_st[b]);
+    }
+    /* half the biggest boost comes off the level, as the speaker presets do */
+    float p0 = eq_pre, p1 = powf(10, -top / 40);
+    eq_pre = p1;
+    if (!na && p0 == 1) return;
+    for (int k = 0; k < na; k++) {
+        int b = act[k];
+        for (int c = 0; c < 2; c++) {
+            St st = eq_st[b][c];                    /* a local copy: kept in registers */
+            Coef f = eq_c[b];
+            for (int i = 0; i < n; i++) x[i * 2 + c] = run(&f, &st, x[i * 2 + c]);
+            eq_st[b][c] = st;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        float p = p0 + (p1 - p0) * i / n;
+        x[i * 2] *= p; x[i * 2 + 1] *= p;
+    }
+}
+
 API int djeng_sizeof(void) { return (int)sizeof(DjMix); }
 
 API void djeng_reset(DjMix *m, int i) {
@@ -613,6 +873,7 @@ API void djeng_mix(DjMix *m, int n, int16_t *out) {
     }
     compress(m, mst, n);
     speaker(m, mst, n);
+    graphic(m, mst, n);
     m->lim = limit(&lim_m, mst, n, 0.97f);
     float mpk = 0, mpl = 0, mpr = 0;
     for (int i = 0; i < n; i++) {

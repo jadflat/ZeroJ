@@ -1,38 +1,38 @@
 #!/usr/bin/env python3
-"""CZ DJ: a two-deck DJ mixer for the Cardputer Zero, in the style of rekordbox.
+"""ZeroJ: a two-deck DJ mixer for the Cardputer Zero, in the style of rekordbox.
 
 Music: ~/djmusic (folders allowed; mp3 flac wav m4a aac ogg opus aiff). Each track is analysed once
 (ffmpeg decode, 3-band waveform, BPM, beat grid, auto gain) into ~/.cache/czdj.
 
 Keys (left half = deck A, right half = deck B, mirrored):
            deck A          deck B
-  loop     5               6              tap: on/off, hold + up/down arrows: halve / double
-  CUE      q               p              (shift+CUE still works: headphone cue)
+  loop     5               6              tap: on/off; hold + Del / 0 (or just Del / 0 while it runs): double / halve
+  CUE      q               p
   1 2 3    phones cue A / B / master (toggle)
   PLAY     w               o
-  SYNC     e               i              shift+SYNC: tempo back to 0
-  FILTER   r               u              tap: up/down arrows sweep it, double-tap resets it
-  VOLUME   t               y              tap: up/down arrows move the channel fader
-  -/+      a s             l enter        tempo 0.05% (shift 0.01%)
-  EQ L M H d f g           h j k          tap: up/down arrows set the level, double-tap: kill, shift+tap: reset
-  0.3.65: a tapped EQ / filter / volume key lights up and stays active until it is tapped again;
-          while one is active, Del = up and P = down adjust it (the arrows too)
-  MASTER   0 (tap, then Del / P): the master level knob (0.3.66); esc > BT volume: the speaker's own volume;
+  SYNC     e               i              
+  FILTER   r               u              tap: Del / 0 sweep it, double-tap resets it
+  VOLUME   t               y              tap: Del / 0 move the channel fader
+  -/+      a s             l enter        pitch step (always tempo)
+  EQ L M H d f g           h j k          tap: Del / 0 set the level, double-tap: kill
+  0.3.65 / 0.3.125: a tapped EQ / filter / volume key lights up and stays active until it is tapped
+          again; Del = up and 0 = down adjust it, or hold its key + Del / 0
+  MASTER   7 (tap, then Del / 0): the master level knob (0.3.66); esc > BT volume: the speaker's own volume;
            esc > BT buffer: latency applied when the speaker reconnects (0.3.68)
   0.3.69: framebuffers are found by geometry (fb0/fb1 can swap after a monitor replug)
-  nudge    z x             n m            playing: pitch bend; paused: tap = fine step, hold = search; shift: move the grid
-  search   ctrl+z x        ctrl+n m       rewind / fast forward: tap 1 bar, hold to search
-  crossfader: v left, b right, c centre; space: auto mix to the other deck (AUTO_PLAN, 96 bars)
+  nudge    z x             n m            playing: pitch bend; paused: tap = fine step, hold = search
+  shift    1 2 3 4         7 8 9 0        hot cues A-D
+  crossfader: v left, b right, c centre; space: auto mix to the other deck (the active Auto mix preset)
   USB headphones (a USB sound card): the cued (PFL) decks, or the master, go to them
   Bluetooth audio (esc > Bluetooth): the MASTER only goes to the chosen speaker; phones cue stays on USB
   alt zoom, tab library, esc menu (phones, tempo, network, Bluetooth, help, quit)
-Library: up/down (fn or f/x, hold to keep scrolling), left/right page by 8 rows,
+Library: f / x select (hold to keep scrolling), r / v page by 8 rows,
          z / c load deck A / B, enter open, a analyse the folder, b cycles CDJ views
          (shift+b sorts by BPM), backspace up a folder, tab back. esc > Record mix saves a WAV to ~/djmix.
 Network: the library's top has the NAS (an SMB share, djnet.py); a track is copied to the card, then loaded.
          Set it up in esc > Network: Find NAS scans the local network for file servers (pick one), then user,
-         password and share (host, share, user, password, test). NAS tracks: "Copy to card" keeps the
-         file for good in the library folder "From NAS"; "RAM only" streams it through RAM into the decoder and keeps only the decoded audio
+         password and share (host, share, user, password, test). Copy to card: "On" keeps the
+         file for good in the library folder "From NAS"; "Off" streams it through RAM into the decoder and keeps only the decoded audio
          (the audio cache every track has). The NAS is only read (see djnet.py's fail-safes).
 USB:     USB drives show at the library's top too (djusb.py): mounted read-only, browsed like a folder
          (a Rekordbox USB export: its tracks are in Contents/)."""
@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.5.2"
+VERSION = "0.6.1"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -109,24 +109,80 @@ AUTO_PLAN = ((8, .25), (8, .25), (16, .5), (32, .5), (16, .75), (8, .75), (8, 1.
 AUTO_BARS = sum(b for b, _ in AUTO_PLAN)    # 96
 
 
-def plan_at(f):
+def plan_at(f, plan=AUTO_PLAN):
     """how far across the auto mix crossfader is at fraction f of the plan"""
-    t, x = f * AUTO_BARS, 0.0
-    for bars, y in AUTO_PLAN:
+    t, x = f * sum(b for b, _ in plan), 0.0
+    for bars, y in plan:
         if t <= bars:
             return x + (y - x) * t / bars
         t, x = t - bars, y
     return 1.0
 
 
-def plan_find(c):
+def plan_find(c, plan=AUTO_PLAN):
     """the earliest fraction of the plan at which the crossfader is c across (to start from where it is)"""
     t, x = 0.0, 0.0
-    for bars, y in AUTO_PLAN:
+    for bars, y in plan:
         if y >= c > x or (c <= x and y == x):
-            return (t + (bars * (c - x) / (y - x) if y > x else 0)) / AUTO_BARS
+            return (t + (bars * (c - x) / (y - x) if y > x else 0)) / sum(b for b, _ in plan)
         t, x = t + bars, y
     return 1.0
+
+
+# 0.3.134: the presets, saved as cfg automix = [{"name", "steps": [[bars, percent across], ...]}], automix_i
+AM_PRESETS, AM_STEPS, AM_BARS, AM_NAME = 16, 16, 128, 40
+AM_BUILTIN = (("Classic 96", tuple((b, int(round(y * 100))) for b, y in AUTO_PLAN)),
+              ("Quick 32", ((4, 25), (4, 25), (8, 50), (8, 50), (4, 75), (4, 100))),
+              ("Long 128", ((16, 25), (16, 25), (16, 50), (32, 50), (16, 75), (16, 75), (16, 100))),
+              ("Cut 8", ((7, 0), (1, 100))))
+
+
+def am_steps(v):
+    """the steps v made valid (bars 1-128, 0-100 %, never backwards, ending at 100), or None"""
+    out, x = [], 0
+    for st in v if isinstance(v, (list, tuple)) else ():
+        if not (isinstance(st, (list, tuple)) and len(st) == 2 and
+                all(type(n) in (int, float) and -1e9 < n < 1e9 for n in st)):
+            continue
+        x = max(x, min(100, int(round(st[1]))))
+        out.append([min(AM_BARS, max(1, int(round(st[0])))), x])
+        if len(out) == AM_STEPS:
+            break
+    if not out:
+        return None
+    out[-1][1] = 100
+    return out
+
+
+def am_unique(name, taken):
+    """name, with a number added when another preset has it"""
+    t, n = name[:AM_NAME], 2
+    while t in taken:
+        tail = f" {n}"
+        t, n = name[:AM_NAME - len(tail)] + tail, n + 1
+    return t
+
+
+def am_migrate(cfg):
+    """validate and repair cfg's presets and the active one (an old config gets the built-in ones)"""
+    out = []
+    v = cfg.get("automix")
+    for p in v if isinstance(v, list) else ():
+        st = am_steps(p.get("steps")) if isinstance(p, dict) else None
+        if st is None:
+            continue
+        name = p.get("name")
+        name = name.strip() if isinstance(name, str) else ""
+        out.append({"name": am_unique(name or f"Preset {len(out) + 1}", [q["name"] for q in out]),
+                    "steps": st})
+        if len(out) == AM_PRESETS:
+            break
+    if not out:
+        out = [{"name": n, "steps": [list(x) for x in st]} for n, st in AM_BUILTIN]
+    i = cfg.get("automix_i")
+    cfg["automix"] = out
+    cfg["automix_i"] = i if type(i) is int and 0 <= i < len(out) else 0
+
 
 FONTS = {False: ["/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf", "C:/Windows/Fonts/arialn.ttf",
                  "C:/Windows/Fonts/arial.ttf"],
@@ -169,8 +225,8 @@ def hifont(f):
 
 BG, PANEL, LINE = (8, 8, 12), (22, 22, 30), (50, 50, 64)
 TXT, DIM, FAINT = (232, 232, 240), (135, 135, 155), (70, 70, 86)
-DECK_COL = [(40, 170, 255), (255, 80, 130)]
-CUE_COL, PLAY_COL, SYNC_COL, LOOP_COL = (255, 140, 0), (40, 220, 90), (60, 150, 255), (255, 180, 0)
+DECK_COL = [(40, 170, 255), (40, 170, 255)]
+CUE_COL, PLAY_COL, SYNC_COL, LOOP_COL = (255, 140, 0), (40, 220, 90), (60, 150, 255), (255, 190, 0)
 CUE_LIGHT = (30, 125, 255)              # 0.3.40: the CUE button and cue markers are blue
 # 0.3.39: waveform palettes (low, mid, high), picked in esc > Waveform colours; LOW_C/MID_C/HIGH_C follow it
 WAVE_PALS = [("Classic", ((25, 95, 255), (255, 150, 30), (245, 245, 255))),
@@ -193,10 +249,52 @@ LOW_C, MID_C, HIGH_C = (np.array(c, np.uint8) for c in WAVE_PALS[0][1])
 WAVE_BG = np.array((10, 10, 16), np.uint8)
 KILL_COL = (230, 40, 40)
 # 0.3.42: looks, esc > Look. Cyber: neon outlines with a glow, angled corners, beat pulse; Pioneer: the CDJ skin
-LOOKS = ("Cyber", "Pioneer")
-# 0.3.67: esc > View -> Classic (the stacked mix screen) or Twin CDJ (two side-by-side decks)
-VIEWS = ("Classic", "Twin CDJ")
+LOOKS = ("Pioneer",)    # 0.3.116: the neon Cyber look was removed
+# 0.3.67: esc > View -> Controller (the stacked mix screen) or Twin CDJ (two side-by-side decks)
+VIEWS = ("Controller", "Twin CDJ")
 CYBER = True
+# 0.3.115: esc > Display > Colours; each view keeps its own choice. "Default" is the look as it was.
+SCHEMES = (
+    (("Default", None, None, None),
+     ("Amber", (255, 175, 35), (255, 95, 45), (1.35, 1.1, 0.75)),
+     ("Emerald", (40, 220, 120), (190, 230, 40), (0.8, 1.3, 0.95)),
+     ("Crimson", (255, 75, 75), (255, 165, 90), (1.45, 0.8, 0.8)),
+     ("Violet", (165, 115, 255), (255, 100, 215), (1.15, 0.85, 1.45)),
+     ("Ice", (110, 220, 255), (225, 235, 255), (0.85, 1.1, 1.3)),
+     ("Gold", (255, 205, 60), (230, 230, 210), (1.3, 1.12, 0.65)),
+     ("Mint", (80, 235, 200), (255, 135, 130), (0.8, 1.2, 1.15)),
+     ("Graphite", (210, 210, 220), (135, 150, 175), (0.75, 0.75, 0.78)),
+     ("Midnight", (85, 140, 255), (40, 220, 230), (0.7, 0.8, 1.5)),
+     ("Rose", (255, 130, 175), (255, 200, 120), (1.3, 0.9, 1.05))),
+    (("Default", None, None, None),
+     ("Sunset", (255, 140, 40), (230, 70, 170), (1.35, 0.9, 0.95)),
+     ("Lime", (170, 240, 40), (255, 150, 30), (1.0, 1.25, 0.75)),
+     ("Cobalt", (70, 120, 255), (120, 200, 255), (0.75, 0.9, 1.5)),
+     ("Magma", (255, 90, 30), (255, 200, 40), (1.5, 0.85, 0.7)),
+     ("Aqua", (30, 225, 215), (120, 160, 255), (0.75, 1.2, 1.25)),
+     ("Grape", (195, 100, 255), (110, 230, 140), (1.2, 0.85, 1.35)),
+     ("Copper", (240, 150, 90), (90, 210, 190), (1.35, 1.0, 0.75)),
+     ("Arctic", (235, 245, 255), (80, 185, 255), (0.95, 1.1, 1.25)),
+     ("Forest", (110, 200, 80), (235, 200, 110), (0.85, 1.15, 0.75)),
+     ("Candy", (255, 105, 190), (90, 225, 255), (1.2, 0.95, 1.3))))
+TINT = None                 # the chosen scheme's panel tint (r, g, b), or None
+# 0.3.140: the loop section's colour per scheme, chosen to stand out against it (others: LOOP_AMBER)
+LOOP_AMBER = (255, 190, 0)
+LOOP_COLS = {"Amber": (0, 200, 255), "Emerald": (255, 60, 200), "Crimson": (0, 230, 255),
+             "Violet": (190, 255, 0), "Ice": (255, 120, 0), "Gold": (190, 90, 255), "Mint": (255, 80, 170),
+             "Midnight": (255, 150, 0), "Rose": (0, 235, 190), "Sunset": (0, 220, 255), "Lime": (200, 70, 255),
+             "Magma": (0, 210, 255), "Aqua": (255, 100, 60), "Grape": (255, 230, 0), "Copper": (0, 225, 255),
+             "Arctic": (255, 140, 0), "Forest": (255, 80, 200), "Candy": (200, 255, 0)}
+
+
+def push_loop_col():
+    """hand LOOP_COL to the two C renderers"""
+    for stem, fn in (("czmix", "cmix_loop_col"), ("czhdmi", "hd_loop_col")):
+        name = stem + ".dll" if sys.platform == "win32" else "lib" + stem + ".so"
+        try:
+            getattr(C.CDLL(os.path.join(HERE, "bin", name)), fn)(*LOOP_COL)
+        except (OSError, AttributeError) as exc:
+            print("loop colour:", exc, file=sys.stderr, flush=True)
 NEON_MIX, NEON_Y = (118, 84, 196), (226, 204, 74)        # 0.3.43: toned down
 
 
@@ -236,7 +334,9 @@ class FastDraw(ImageDraw.ImageDraw):
     dirty = None              # 0.3.71: or, from draw_mix_dirty, the latest DirtyFrame
     log = None                # 0.3.71: draw_lib records its calls here, to see that nothing changed
     himasks, hibytes = {}, 0  # (text, id(font)) -> full-resolution alpha mask, L, T, its address
-    dm_keys = []              # the LCD strips in ovc, oldest first
+    dm_keys = []              # the LCD strips in ovc, oldest first: (key, bytes)
+    dm_bytes = 0
+    lcd = False               # 0.3.114: text() draws LCD strips (dark, ghost dots) instead of bare dots
     ovc = {}                  # (what, where) -> its overlay, () when off the frame: most repeat every frame
     bakes = 0
 
@@ -249,6 +349,8 @@ class FastDraw(ImageDraw.ImageDraw):
             FastDraw.cur = self
 
     def textlength(self, s, font=None, **kw):
+        if dm_able(s):
+            return max(0, len(s) * 6 - 1)
         k = (s, id(font))
         v = self.lens.get(k)
         if v is None:
@@ -258,6 +360,12 @@ class FastDraw(ImageDraw.ImageDraw):
         return v
 
     def text(self, xy, s, fill=None, font=None, **kw):
+        if dm_able(s) and isinstance(fill, (tuple, list)):     # 0.3.114: the dot-matrix font
+            if s.strip():
+                dm_text(self, int(round(xy[0])), int(round(xy[1])) + dm_dy(font), s, len(s),
+                        tuple(int(v) for v in fill[:3]),
+                        clear=not self.lcd or max(fill[:3]) < 64)    # dark text sits on a coloured box
+            return
         if self.log is not None:
             self.log.append((xy, s, id(font), fill, kw))
         k = (s, id(font))
@@ -348,11 +456,14 @@ class FastDraw(ImageDraw.ImageDraw):
         e = self.ovc.get(ck)
         if e is None:
             dk = self.dm_keys                    # 0.3.87: scrolling titles must not pile up in ovc
-            while len(dk) >= DM_KEEP:
-                old = self.ovc.pop(dk.pop(0), None)
+            while dk and (len(dk) >= DM_KEEP or FastDraw.dm_bytes + hi.nbytes > DM_KEEP_BYTES):
+                k_old, nb = dk.pop(0)
+                FastDraw.dm_bytes -= nb
+                old = self.ovc.pop(k_old, None)
                 if old:
                     _LOW.pop(id(old), None)          # 0.3.112: else _box_rows keeps its full-res pixels
-            dk.append(ck)
+            dk.append((ck, hi.nbytes))
+            FastDraw.dm_bytes += hi.nbytes
             self._keep(ck, self._entry(("d",) + key, pos[0] * SCALE, pos[1] * SCALE, hi, hi.ctypes.data, 4,
                                        (0, 0, 0), (pos, lo, lo), lo.size))
         elif e:
@@ -500,8 +611,17 @@ def _fd_shape(name):
     return f
 
 
-for _n in ("rectangle", "line", "rounded_rectangle", "ellipse", "polygon", "arc"):
+for _n in ("rectangle", "line", "rounded_rectangle", "ellipse", "polygon", "arc", "point"):
     setattr(FastDraw, _n, _fd_shape(_n))
+
+
+PITCH_STEPS = (0.02, 0.05, 0.1)   # 0.3.143: % of tempo per tap
+
+
+def mmssf(s):
+    """0.3.142: m:ss:ff, ff = CD frames, 75 a second"""
+    f = max(0, int(s * 75))
+    return f"{f // 4500}:{f // 75 % 60:02d}:{f % 75:02d}"
 
 
 def mmss(s):
@@ -669,9 +789,10 @@ DM_FONT = {k: v.split() for k, v in dict(
        ";": "00000 01100 01100 00000 01100 00100 01000", "\u2026": "00000 00000 00000 00000 00000 00000 10101",
        "\u00b1": "00100 00100 11111 00100 00100 00000 11111"}).items()}
 DM_FOLD = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "|": "/",
-           "{": "(", "}": ")", "\\": "/", "^": "'", "`": "'", "·": "-", "▸": ">", "•": "*"}
+           "{": "(", "}": ")", "\\": "/", "^": "'", "`": "'", "·": "-", "▸": ">", "•": "*", "\u2212": "-"}
 DM_CACHE = {}
-DM_KEEP = 96                                    # strips kept (about 190 KB each at SCALE 6)
+DM_KEEP = 256                                   # strips kept, and no more than DM_KEEP_BYTES of
+DM_KEEP_BYTES = 20 << 20                        # full-res pixels (a 36 cell strip: 280 KB at SCALE 6)
 MARQ_HOLD, MARQ_RATE, MARQ_GAP = 2.0, 4.0, "    "   # 0.3.87: s still at the start, characters / s
 
 
@@ -686,10 +807,23 @@ def marquee(text, cols, t):
 
 
 
+DM_FONT.update({k: tuple(v.split()) for k, v in {
+    "\u25cf": "00000 01110 11111 11111 11111 01110 00000", "\u25cb": "00000 01110 10001 10001 10001 01110 00000",
+    "\u25c0": "00010 00110 01110 11110 01110 00110 00010", "\u25b6": "01000 01100 01110 01111 01110 01100 01000",
+    "\u2713": "00000 00001 00010 10100 01000 00000 00000", "\u2605": "00100 00100 11111 01110 01110 11011 10001",
+}.items()})
 DM_FONT.update({"↑": ("00100", "01110", "10101", "00100", "00100", "00100", "00100"),
                 "↓": ("00100", "00100", "00100", "00100", "10101", "01110", "00100"),
                 "←": ("00000", "00100", "01000", "11111", "01000", "00100", "00000"),
                 "→": ("00000", "00100", "00010", "11111", "00010", "00100", "00000")})
+
+
+DM_NAME = ("ZeroJ", "ZJ")   # 0.3.133: the one word shown in mixed case
+DM_FONT.update({k: tuple(v.split()) for k, v in {
+    "": "00000 00000 01110 10001 11111 10000 01110",     # e
+    "": "00000 00000 10110 11001 10000 10000 10000",     # r
+    "": "00000 00000 01110 10001 10001 10001 01110",     # o
+}.items()})
 
 
 def dm_fold(ch):
@@ -729,7 +863,7 @@ def _dm_tile(g, col):
         t = np.empty((9 * S, 6 * S, 4), np.uint8)
         t[:] = DM_BG + (255,)
         t[S:8 * S, :5 * S, :3] = bg + (ink * np.tile(_dm_dot(), (7, 5))[..., None] + 127) // 255
-        if len(DM_TILES) > 600:
+        if len(DM_TILES) > 1200:
             DM_TILES.clear()
         DM_TILES[k] = t
     return t
@@ -750,13 +884,36 @@ def _dm_cell(g, col):
     return t
 
 
-def dm_strip(text, cols, col=SEG_ON):
+def dm_able(s):
+    """can every character of s be shown in the dot-matrix font? (else the TrueType font is used)"""
+    v = DM_ABLE.get(s)
+    if v is None:
+        if len(DM_ABLE) > 4000:
+            DM_ABLE.clear()
+        v = DM_ABLE[s] = all(c.isspace() or dm_fold(c) != " " for c in s)
+    return v
+
+
+DM_ABLE, DM_DY = {}, {}
+
+
+def dm_dy(font):
+    """the strip's y for a text drawn at y in font: the dots centred where the capitals were"""
+    v = DM_DY.get(id(font))
+    if v is None:
+        t, b = font.getbbox("H")[1::2] if font is not None else (2, 9)
+        v = DM_DY[id(font)] = int((t + b) / 2 - 4)
+    return v
+
+
+def dm_strip(text, cols, col=SEG_ON, clear=False):
     """an LCD strip of cols cells (6 x 9 px each, the dots on rows 1..7): (PIL RGBA, hi-res RGBA array)"""
-    k = (text, cols, col)
+    k = (text, cols, col, clear)
     v = DM_CACHE.get(k)
     if v is not None:
         return v
-    txt = [dm_fold(c) for c in text[:cols]] + [" "] * max(0, cols - len(text))
+    named = text.replace(*DM_NAME)
+    txt = [dm_fold(c) for c in named[:cols]] + [" "] * max(0, cols - len(text))
     w, h = cols * 6 - 1, 9
     lo = np.empty((h, w, 4), np.uint8)
     lo[:] = DM_BG + (255,)
@@ -772,6 +929,20 @@ def dm_strip(text, cols, col=SEG_ON):
     hi = None
     if HIRES:
         hi = _dm_hi(txt, col)
+    if clear:                                       # bare dots: nothing but the lit ones is painted
+        lit = np.array([[b == "1" for b in r] for g in txt for r in DM_FONT[g]]).reshape(len(txt), 7, 5)
+        lo[..., 3] = 0
+        for i in range(len(txt)):
+            lo[1:8, i * 6:i * 6 + 5, 3] = lit[i] * 255
+        if hi is not None:
+            S = SCALE
+            dot = np.tile(_dm_dot(), (7, 5))
+            hi = hi.copy()
+            hi[..., :3] = col
+            hi[..., 3] = 0
+            for i in range(len(txt)):
+                a = (lit[i].repeat(S, 0).repeat(S, 1) * dot).astype(np.uint8)
+                hi[S:8 * S, i * 6 * S:(i * 6 + 5) * S, 3] = a
     v = (Image.fromarray(lo, "RGBA"), hi)
     while len(DM_CACHE) >= DM_KEEP:
         del DM_CACHE[next(iter(DM_CACHE))]
@@ -779,16 +950,18 @@ def dm_strip(text, cols, col=SEG_ON):
     return v
 
 
-def dm_text(dr, x, y, text, cols, col=SEG_ON):
+def dm_text(dr, x, y, text, cols, col=SEG_ON, clear=False):
     """an LCD strip at (x, y) (top-left, low res): the panel pastes it, NATIVE 1080 overlays its twin"""
-    lo, hi = dm_strip(text, cols, col)
+    if cols <= 0:
+        return
+    lo, hi = dm_strip(text, cols, col, clear)
     pos = (int(x), int(y))
     if getattr(dr, "log", None) is not None:
-        dr.log.append(("dm", pos, text, cols, col))
+        dr.log.append(("dm", pos, text, cols, col, clear))
     if getattr(dr, "ov", None) is not None and hi is not None:
-        dr.dm_patch((text, cols, col), lo, hi, pos)
+        dr.dm_patch((text, cols, col, clear), lo, hi, pos)
     else:
-        dr.img.paste(lo, pos)
+        dr.img.paste(lo, pos, lo if clear else None)
 
 
 # ------------------------------------------------------------------------------------- Pioneer skin
@@ -818,6 +991,33 @@ def _arc(dr, box, a0, a1, **kw):
 def _chamf(dr, x0, y0, x1, y1, c, fill):
     """a box with its top-left and bottom-right corners cut at 45 degrees"""
     dr.polygon([(x0 + c, y0), (x1, y0), (x1, y1 - c), (x1 - c, y1), (x0, y1), (x0, y0 + c)], fill=fill)
+
+
+MINI_FONT = {k: v.split() for k, v in {
+    "C": "111 100 100 100 111", "U": "101 101 101 101 111", "E": "111 100 111 100 111",
+    "L": "100 100 100 100 111", "O": "111 101 101 101 111", "P": "111 101 111 100 100",
+    "0": "111 101 101 101 111", "1": "010 110 010 010 111", "2": "111 001 111 100 111",
+    "3": "111 001 111 001 111", "4": "101 101 111 001 001", "5": "111 100 111 001 111",
+    "6": "111 100 111 101 111", "7": "111 001 001 001 001", "8": "111 101 111 101 111",
+    "9": "111 101 111 001 111", "/": "001 001 010 100 100", ".": "000 000 000 000 010"}.items()}
+
+
+def dot_label(dr, cx, cy, text, pitch, col, big=False):
+    """text in square-ish dots centred on (cx, cy); pitch: one low-res pixel in the painter's units.
+    big: the 5x7 font, else 3x5. The origin snaps to the low-res grid so the panel stays sharp."""
+    glyphs = [(DM_FONT if big else MINI_FONT).get(c) for c in text]
+    if not text or any(g is None for g in glyphs):
+        return
+    gw, gh = (5, 7) if big else (3, 5)
+    x0 = round((cx - (len(text) * (gw + 1) - 1) * pitch / 2) / pitch) * pitch
+    y0 = round((cy - gh * pitch / 2) / pitch) * pitch
+    d = pitch * (0.9 if pitch >= 8 else 1.0)
+    for i, g in enumerate(glyphs):
+        for r, row in enumerate(g):
+            for c, b in enumerate(row):
+                if b == "1":
+                    x, y = x0 + (i * (gw + 1) + c) * pitch, y0 + r * pitch
+                    dr.rectangle((x, y, x + d - 1, y + d - 1), fill=col)
 
 
 class Skin:
@@ -915,7 +1115,7 @@ class Skin:
             def paint(dr, s0):
                 s = s0 * size / 28
                 if CYBER:
-                    return cls._disc_cyber(dr, s, kind, lit, col)
+                    return cls._disc_cyber(dr, s, kind, lit, col, s0, size >= 24)
                 c = 14 * s
                 def circ(r, **kw):
                     dr.ellipse((c - r, c - r, c + r, c + r), **kw)
@@ -928,10 +1128,7 @@ class Skin:
                 dr.ellipse((c - 7.5 * s, c - 8.6 * s, c + 5.5 * s, c + 2 * s), fill=(56, 56, 63))
                 tc = (245, 245, 250) if lit else (150, 150, 162)
                 if kind == "cue":
-                    f = font(round(8 * s), True)
-                    tw = dr.textlength("CUE", font=f)
-                    l, t, r, b = f.getbbox("CUE")
-                    dr.text((c - tw / 2, c - (b + t) / 2), "CUE", font=f, fill=tc)
+                    dot_label(dr, c, c, "CUE", s0, tc, big=size >= 24)
                 else:
                     u = s
                     dr.polygon([(c - 6.5 * u, c - 4 * u), (c - 6.5 * u, c + 4 * u), (c - 0.5 * u, c)], fill=tc)
@@ -941,7 +1138,7 @@ class Skin:
         return p
 
     @staticmethod
-    def _disc_cyber(dr, s, kind, lit, col):
+    def _disc_cyber(dr, s, kind, lit, col, s0, big):
         """neon ring with a halo when lit, a dark glass centre"""
         c = 14 * s
 
@@ -957,10 +1154,7 @@ class Skin:
                fill=tuple(int(v * 0.5) for v in col) if lit else (44, 40, 70), width=int(max(1, s // 2)))
         tc = tuple(min(255, v // 3 + 175) for v in col) if lit else tuple(int(v * 0.55) for v in col)
         if kind == "cue":
-            f = font(round(8 * s), True)
-            tw = dr.textlength("CUE", font=f)
-            l, t, r, b = f.getbbox("CUE")
-            dr.text((c - tw / 2, c - (b + t) / 2), "CUE", font=f, fill=tc)
+            dot_label(dr, c, c, "CUE", s0, tc, big)
         else:
             u = s
             dr.polygon([(c - 6.5 * u, c - 4 * u), (c - 6.5 * u, c + 4 * u), (c - 0.5 * u, c)], fill=tc)
@@ -1144,13 +1338,10 @@ class Skin:
                 c = 12 * s
                 dr.ellipse((0, 0, 24 * s - 1, 24 * s - 1), fill=(4, 4, 6))
                 dr.ellipse((0.8 * s, 0.8 * s, 23.2 * s, 23.2 * s), fill=(12, 16, 26))
-                lc = LOOP_COL if loop_on else (150, 120, 62)   # 0.3.63: brighter when off (was 96, 76, 40)
-                for txt, f, y in (("LOOP", font(round(5 * s), True), c - 7.6 * s),
-                                  (loop_lab, font(round(7 * s), True), c - 2.3 * s)) if loop_lab else ():
-                    tw = dr.textlength(txt, font=f)
-                    l, t, r, b = f.getbbox(txt)
-                    dr.text((c - tw / 2, y - (b + t) / 2), txt, font=f, fill=lc)
-                ic = (255, 215, 50) if pfl else (78, 70, 40)
+                lc = LOOP_COL if loop_on else tuple(int(v * 0.6) for v in LOOP_COL)   # 0.3.63: dimmer when off
+                for txt, y in (("LOOP", c - 7.6 * s), (str(loop_lab), c - 2.0 * s)) if loop_lab else ():
+                    dot_label(dr, c, y, txt, s * 24 / w, lc)
+                ic = HP_ADJ if pfl == 2 else (255, 215, 50) if pfl else (78, 70, 40)
                 cy = (5.6 if loop_lab else -1.0) * s        # 0.3.86: 13.6 x 9; centred without the loop
                 dr.arc((c - 6.2 * s, c + cy - 4.2 * s, c + 6.2 * s, c + cy + 6.2 * s), 180, 360, fill=ic,
                        width=int(1.5 * s))
@@ -1166,7 +1357,7 @@ class Skin:
         p = cls.cache.get(k)
         if p is None:
             def paint(dr, s):
-                ic = (255, 215, 50) if lit else (78, 70, 40)
+                ic = HP_ADJ if lit == 2 else (255, 215, 50) if lit else (78, 70, 40)
                 dr.arc((0.6 * s, 0.4 * s, 10.4 * s, 10 * s), 180, 360, fill=ic, width=int(1.3 * s))
                 for x in (0.2 * s, 8.0 * s):
                     dr.rounded_rectangle((x, 4.2 * s, x + 2.8 * s, 8.8 * s), 1 * s, fill=ic)
@@ -1198,10 +1389,7 @@ class Skin:
                 dr.arc((cx - 13.5 * s, 1.4 * s, cx + 13.5 * s, 20 * s), 200, 340, fill=ic, width=int(1.2 * s))
                 for x in (cx - 15 * s, cx + 12.6 * s):                    # ear cups
                     dr.rounded_rectangle((x, 5 * s, x + 2.4 * s, 10.6 * s), 1 * s, fill=ic)
-                f = font(7 * s, True)
-                tw = dr.textlength("CUE", font=f)
-                l, t, r, b = f.getbbox("CUE")
-                dr.text((cx - tw / 2, 7.2 * s - (b + t) / 2), "CUE", font=f, fill=ic)
+                dot_label(dr, cx, 7.2 * s, "CUE", s, ic)
             p = cls.cache[k] = cls._make(35, 12, DECK_BG, paint)
         return p
 
@@ -1283,10 +1471,21 @@ def tx(di, x, w):
     return x if di == 0 else W - x - w
 
 
+def tdx(di, x):
+    """0.3.115: a place among a deck's own controls: the same layout on both sides"""
+    return x + di * 216
+
+
+HOT_KEYS = {k: (i // 4, i % 4) for i, k in enumerate("12347890")}
+HOT_HOLD = 2.0
+HOT_TAP = 0.5            # a set pad let go within this jumps
+HOT_COLS = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))      # pads A-D
+
+
 def twin_pad(di, j):
     """0.3.75 Twin CDJ: (x, width) of hot-cue pad j; A..D stay left to right on both decks"""
     x, w = ((3, 23), (28, 23), (53, 23), (78, 23))[j]
-    return tx(di, 3, 98) + x - 3, w
+    return tdx(di, x), w
 
 
 class JogHi:
@@ -1499,7 +1698,7 @@ class JogHi:
         return g[4]
 
 
-def set_look(i):
+def set_look(i, sc=("Default", None, None, None)):
     """0.3.42: switch the panel colours (Skin patches are redrawn; the caller rebuilds the background)"""
     global CYBER, DECK_BG, MIX_BG, LCD_BG, LCD_EDGE, RING_OFF, WAVE_BG
     CYBER = LOOKS[i] == "Cyber"
@@ -1508,13 +1707,19 @@ def set_look(i):
         LCD_BG, LCD_EDGE = (3, 4, 10), (40, 150, 180)
         RING_OFF = (46, 38, 78)
         WAVE_BG = np.array((5, 4, 13), np.uint8)
-        DECK_COL[:] = [(46, 196, 222), (220, 72, 164)]
+        DECK_COL[:] = [(46, 196, 222), (46, 196, 222)]
     else:
         DECK_BG, MIX_BG = (27, 28, 33), (14, 14, 17)
         LCD_BG, LCD_EDGE = (4, 7, 10), (62, 64, 76)
         RING_OFF = (50, 50, 58)
         WAVE_BG = np.array((10, 10, 16), np.uint8)
-        DECK_COL[:] = [(40, 170, 255), (255, 80, 130)]
+        DECK_COL[:] = [(40, 170, 255), (40, 170, 255)]
+    global TINT, LOOP_COL
+    TINT = sc[3]
+    LOOP_COL = LOOP_COLS.get(sc[0], LOOP_AMBER)
+    push_loop_col()
+    if sc[1]:
+        DECK_COL[:] = [sc[1], sc[1]]
     Skin.cache.clear()
     Skin.paints.clear()
     Skin.hic.clear()
@@ -1545,7 +1750,8 @@ class DjDeck(C.Structure):
         [(k, C.c_int32) for k in ("playing", "preview", "sync", "snap", "loop_on", "jump_req", "pfl", "ended")] + \
         [("eq", C.c_float * 3), ("filt", C.c_float), ("vol", C.c_float), ("kill", C.c_int32 * 3)] + \
         [(k, C.c_double) for k in ("pos", "rate_now", "trim", "ofs")] + \
-        [(k, C.c_float) for k in ("level", "amp", "g")] + [("snap_n", C.c_int32), ("blip", C.c_int32)]
+        [(k, C.c_float) for k in ("level", "amp", "g")] + [("snap_n", C.c_int32), ("blip", C.c_int32)] + \
+        [("fx", C.c_int32), ("fx_dir", C.c_int32), ("fx_pos", C.c_float)]
 
 
 class DjMix(C.Structure):
@@ -1553,7 +1759,8 @@ class DjMix(C.Structure):
         [(k, C.c_float) for k in ("xf", "lim", "mlevel", "busy", "worst", "gap")] +         [("late", C.c_int32), ("cue_mst", C.c_int32), ("pvol", C.c_float), ("grace_ms", C.c_int32), ("mvol", C.c_float),
          ("mlevel_l", C.c_float), ("mlevel_r", C.c_float)] + \
         [(k, C.c_float) for k in ("comp_thr", "comp_ratio", "comp_att", "comp_rel", "comp_mk", "comp_gr")] + \
-        [(k, C.c_float) for k in ("spk_hp", "spk_lo", "spk_hi")] + [("deck_db", C.c_float * 2)]
+        [(k, C.c_float) for k in ("spk_hp", "spk_lo", "spk_hi")] + [("deck_db", C.c_float * 2),
+        ("geq", C.c_float * 20)]
 
 
 def _lib():
@@ -1654,6 +1861,7 @@ class Deck:
         self.sync_mult, self.vol = 1.0, 1.0
         self.nudge_sign, self.nudge_t0 = 0, 0.0
         self.cue = 0.0
+        self.hot = [None] * 4                           # 0.3.116: hot cues A-D, in samples
         self.loop_beats = 4
         for i in range(3):
             self.eq[i] = 0.5
@@ -1825,6 +2033,73 @@ def default_sink():
     return r.stdout.strip() or None
 
 
+def ind_classify(name):
+    n = (name or "").lower()
+    if "bluez" in n:
+        return "BT"
+    if "hdmi" in n:
+        return "HDMI"
+    if ".usb-" in n or "usb" in n:
+        return "USB"
+    return "LINE"
+
+
+def ind_wifi():
+    fake = os.environ.get("CZDJ_WIFI_FAKE")
+    if fake is not None:
+        return fake == "1"
+    try:
+        for ifn in os.listdir("/sys/class/net"):
+            p = "/sys/class/net/" + ifn
+            if not os.path.exists(p + "/wireless"):
+                continue
+            try:
+                with open(p + "/operstate") as f:
+                    if f.read().strip() == "up":
+                        return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
+
+
+def ind_lan():
+    """a wired network port (not the radio, not a virtual interface) that is up"""
+    fake = os.environ.get("CZDJ_LAN_FAKE")
+    if fake is not None:
+        return fake == "1"
+    try:
+        for ifn in os.listdir("/sys/class/net"):
+            p = "/sys/class/net/" + ifn
+            if not ifn.startswith(("eth", "en")) or os.path.exists(p + "/wireless"):
+                continue
+            try:
+                with open(p + "/operstate") as f:
+                    if f.read().strip() == "up":
+                        return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
+
+
+def ind_sink_parse(line):
+    """One pw-metadata -m 0 line: sink name, '' on removal, None if unrelated."""
+    if "key:'default.audio.sink'" not in line:
+        return None
+    m = re.search(r"value:'(.*)'\s+type:'", line)
+    if not m:
+        return ""
+    try:
+        v = json.loads(m.group(1))
+    except (ValueError, TypeError):
+        return ""
+    name = v.get("name", "") if isinstance(v, dict) else ""
+    return str(name) if name else ""
+
+
 def audio_devices():
     """0.3.62: every PipeWire output as dicts (key, node, label, kind). The key stays the same across boots:
     the ALSA node name, or "bt:<speaker name>" for Bluetooth (never the MAC). Read-only (pw-dump).
@@ -1861,7 +2136,10 @@ def audio_devices():
             kind, key, label = "builtin", node, "Built-in"
         if any(d["key"] == key for d in out):
             continue
-        out.append({"key": key, "node": node, "label": label[:24], "kind": kind})
+        d = {"key": key, "node": node, "label": label[:24], "kind": kind}
+        if len(label) > 24:
+            d["full"] = label                       # 0.3.133: for the scrolling selected row
+        out.append(d)
     return out
 
 
@@ -2473,7 +2751,8 @@ def valid_mix_name(t):
         c in t for c in ("/", "\\", "\x00", "\n", "\r")) and all(ord(c) >= 32 for c in t)
 
 
-VID_ENCODERS = (("h264_v4l2m2m", ["-b:v", "2M"]), ("mpeg4", ["-q:v", "5"]))   # hardware first
+VID_ENCODERS = (("h264_v4l2m2m", ["-b:v", "2M", "-num_output_buffers", "2"]),
+                ("mpeg4", ["-q:v", "5"]))                                       # hardware first
 # run on its own after the recording (it outlives a quit): screen + WAV into one MP4; the WAV is always kept
 VID_MUX = r"""
 import json, os, subprocess, sys, threading, time
@@ -2692,7 +2971,7 @@ class VidRec:
         w, h = self.size
         enc, opts = VID_ENCODERS[self.enc]
         if enc == "h264_v4l2m2m" and 640 < w <= 1920 and h <= 1088:
-            pix, opts = ["-pix_fmt", "rgb565le"], ["-b:v", "3M"]        # 0.3.98 the screen as it is
+            pix, opts = ["-pix_fmt", "rgb565le"], ["-b:v", "3M", "-num_output_buffers", "2"]   # 0.3.98
         else:
             w, h = (w // 2, h // 2) if w > 640 else (w * 2, h * 2)
             pix = ["-vf", f"scale={w}:{h}:flags=fast_bilinear,format=yuv420p"]
@@ -2956,6 +3235,257 @@ class VideoPlay:
         p, self.p = self.p, None
         self.paused = False
         self._kill(p)
+
+
+USB_KEEP = "From USB"                  # 0.3.114: the library folder for tagged USB copies
+COPY_RESERVE = 500 << 20               # room left free on the card
+COPY_PLAY_RATE = 1 << 20               # USB bytes/s while a deck plays (NAS: the NAS pace setting)
+COPY_MAX = 5000                        # files in one run
+
+
+class _CopyFetch(N.Fetch):
+    """a NAS copy that can be stopped"""
+    proc = None
+
+    def _pace(self, p, tmp, out):
+        self.proc = p
+        super()._pace(p, tmp, out)
+
+
+class CardCopy:
+    """0.3.114: copy tagged USB / NAS files and folders to the card, one file at a time in one thread.
+    items: [{key, kind "usb"/"nas", src, root, dest, isdir, size, mtime, host, share}]. The sources are
+    only read. Each file is written beside its place and renamed when complete; a file already there with
+    the same size is skipped. held(): why the copy must wait now ('' = go); rate(kind): bytes/s, 0 = full;
+    busy(dest): a deck is fetching that file itself."""
+
+    def __init__(self, items, held, rate, busy, root):
+        self.items, self.held, self.rate, self.busy, self.root = list(items), held, rate, busy, root
+        self.stop, self.done, self.err, self.waiting = threading.Event(), False, "", ""
+        self.scanning, self.files, self.n = True, 0, 0
+        self.bytes, self.total = 0, 0
+        self.copied = self.skipped = self.failed = 0
+        self.ok_keys, self.fetch, self.lasterr = set(), None, ""
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def cancel(self):
+        self.stop.set()
+        f = self.fetch
+        if f is not None and f.proc is not None:
+            try:
+                f.proc.kill()
+            except OSError:
+                pass
+
+    def _inside(self, p):
+        root = os.path.abspath(self.root)
+        return os.path.abspath(p).startswith(root + os.sep)
+
+    def _scan(self):
+        """every file to copy: (item key, kind, src, dest, size, mtime, item)"""
+        out, seen = [], set()
+
+        def add(it, src, dest, size, mtime):
+            if dest in seen or not self._inside(dest):
+                return
+            seen.add(dest)
+            if len(out) >= COPY_MAX:
+                raise OSError(f"more than {COPY_MAX} files: tag less")
+            out.append((it["key"], it["kind"], src, dest, size, mtime, it))
+
+        for it in self.items:
+            if self.stop.is_set():
+                break
+            if it["kind"] == "usb":
+                src = it["src"]
+                if not os.path.exists(src):
+                    self.failed += 1
+                    self.lasterr = "source gone"
+                    continue
+                if not it["isdir"]:
+                    st = os.stat(src)
+                    add(it, src, it["dest"], st.st_size, st.st_mtime)
+                    continue
+
+                def bad(e):
+                    raise e
+                for base, dirs, names in os.walk(src, onerror=bad):
+                    dirs[:] = sorted(d for d in dirs if not d.startswith(".")
+                                     and not os.path.islink(os.path.join(base, d)))
+                    for n in sorted(names, key=str.lower):
+                        p = os.path.join(base, n)
+                        if n.startswith(".") or not n.lower().endswith(A.EXTS) or os.path.islink(p):
+                            continue
+                        st = os.stat(p)
+                        add(it, p, os.path.join(it["dest"], os.path.relpath(p, src)), st.st_size, st.st_mtime)
+                    if self.stop.is_set():
+                        break
+                continue
+            if not it["isdir"]:
+                add(it, it["src"], it["dest"], it["size"], it["mtime"])
+                continue
+            stack = [(it["src"], it["dest"], 0)]
+            while stack and not self.stop.is_set():
+                rp, dest, depth = stack.pop()
+                lst, err = N.listdir(it["host"], it["share"], rp, A.EXTS)
+                if lst is None:
+                    raise OSError("NAS: " + err)
+                for name, isdir, size, mt in lst:
+                    sub_rp = (rp + "/" + name).strip("/")
+                    if not N.safe(sub_rp) or "/" in name or name in (".", ".."):
+                        continue
+                    if isdir:
+                        if depth < 8:
+                            stack.append((sub_rp, os.path.join(dest, name), depth + 1))
+                    else:
+                        add(it, sub_rp, os.path.join(dest, name), size, mt)
+        return out
+
+    def _run(self):
+        try:
+            self._copy_all()
+        except Exception as e:                       # the app stays up whatever the drive or share does
+            self.err = (getattr(e, "strerror", None) or str(e) or "copy failed")[:48]
+        self.fetch, self.waiting, self.done = None, "", True
+
+    def _copy_all(self):
+        files = self._scan()
+        todo = []
+        for f in files:
+            try:
+                if os.path.getsize(f[3]) == f[4]:
+                    self.skipped += 1
+                    continue
+            except OSError:
+                pass
+            todo.append(f)
+        self.files = len(todo)
+        self.total = sum(f[4] for f in todo)
+        self.scanning = False
+        if self.total and disk_free(self.root) - self.total < COPY_RESERVE:
+            self.err = f"card too full: needs {self.total / 1e6:.0f} MB"
+            return
+        bad_keys, nas_fails, before = set(), 0, 0
+        for key, kind, src, dest, size, mtime, it in todo:
+            while not self.stop.is_set():
+                self.waiting = self.held() or ("deck loading it" if self.busy(dest) else "")
+                if not self.waiting:
+                    break
+                time.sleep(0.3)
+            if self.stop.is_set():
+                break
+            self.n += 1
+            self.bytes = before
+            if disk_free(self.root) - size < COPY_RESERVE:
+                self.err = "card full"
+                break
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if kind == "usb":
+                    self._usb_file(src, dest, size, mtime, before)
+                else:
+                    self._nas_file(it, src, dest, size, mtime, before)
+                    nas_fails = 0
+                if self.stop.is_set():
+                    break
+                self.copied += 1
+            except OSError as e:
+                if self.stop.is_set():
+                    break
+                self.failed += 1
+                bad_keys.add(key)
+                self.lasterr = (e.strerror or str(e))[:48]
+                if kind == "usb" and not os.path.exists(it["src"]):
+                    self.err = "USB drive removed"
+                    break
+                if kind == "nas":
+                    nas_fails += 1
+                    if nas_fails >= 2 or N.locked(it["host"]):     # never hammer a NAS that refuses us
+                        self.err = "NAS: " + self.lasterr
+                        break
+            before += size
+        if not self.stop.is_set() and not self.err:
+            self.ok_keys = {it["key"] for it in self.items if os.path.exists(it["dest"])} - bad_keys
+
+    def _usb_file(self, src, dest, size, mtime, before):
+        tmp = dest + ".copy"
+        adv = getattr(os, "posix_fadvise", None)
+        sync = getattr(os, "fdatasync", os.fsync)
+        ok = False
+        try:
+            with open(src, "rb") as fi, open(tmp, "wb") as fo:
+                due, n, flushed = time.monotonic(), 0, 0
+                while not self.stop.is_set():
+                    w = self.held()
+                    if w:                                # a recording starts: stop writing until it ends
+                        self.waiting = w
+                        time.sleep(0.3)
+                        continue
+                    self.waiting = ""
+                    b = fi.read(65536)
+                    if not b:
+                        break
+                    fo.write(b)
+                    n += len(b)
+                    self.bytes = before + n
+                    if n - flushed >= 1 << 20:           # small writebacks, and no page cache build-up
+                        fo.flush()
+                        sync(fo.fileno())
+                        if adv:
+                            adv(fo.fileno(), 0, n, os.POSIX_FADV_DONTNEED)
+                            adv(fi.fileno(), 0, n, os.POSIX_FADV_DONTNEED)
+                        flushed = n
+                    r = self.rate("usb")
+                    now = time.monotonic()
+                    if r > 0:
+                        due = max(due, now - 0.1) + len(b) / r
+                        if due > now:
+                            self.stop.wait(due - now)
+                    else:
+                        due = now
+                if self.stop.is_set():
+                    return
+                if n != size:
+                    raise OSError("short copy")
+                fo.flush()
+                os.fsync(fo.fileno())
+                if adv:
+                    adv(fo.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    adv(fi.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            if mtime:
+                os.utime(tmp, (time.time(), mtime))
+            os.replace(tmp, dest)
+            ok = True
+        finally:
+            if not ok:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def _nas_file(self, it, src, dest, size, mtime, before):
+        tmp = dest + ".copy"
+        F = self.fetch = _CopyFetch(it["host"], it["share"], src, size, mtime, tmp, rate=self.rate("nas"))
+        while not F.done:
+            w = self.held()
+            self.waiting = w
+            F.rate = 32768 if w else self.rate("nas")       # a crawl while recording (a stall would end it)
+            self.bytes = before + int(F.prog * size)
+            if self.stop.is_set():
+                self.cancel()
+            time.sleep(0.2)
+        self.fetch = None
+        if F.err or self.stop.is_set():
+            for p in (tmp, tmp + ".part"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            if F.err and not self.stop.is_set():
+                raise OSError(F.err)
+            return
+        os.replace(tmp, dest)
 
 
 class Jobs:
@@ -3369,6 +3899,19 @@ def rect_cut(rects, holes):
     return out
 
 
+def changed_rects(a, b):
+    """0.3.133: one box for each run of rows in which frame b differs from frame a"""
+    diff = (a != b).any(axis=2)
+    rows = np.flatnonzero(diff.any(axis=1))
+    out = []
+    if len(rows):
+        for run in np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1):
+            y0, y1 = int(run[0]), int(run[-1]) + 1
+            cols = np.flatnonzero(diff[y0:y1].any(axis=0))
+            out.append((int(cols[0]), y0, int(cols[-1]) + 1, y1))
+    return out
+
+
 class FbScreen:
     def __init__(self):
         from cz import Screen
@@ -3379,6 +3922,8 @@ class FbScreen:
 
     last = None
     motion = None                      # 0.3.110: without HDMI, the C thread for the jogs and titles
+    still = False                      # 0.3.133: a still page (library, settings, help) is showing
+    shadow = None                      # its last frame
 
     def start_motion(self):
         if self.L is None:
@@ -3407,6 +3952,11 @@ class FbScreen:
             if self.view is None:
                 self.view = np.frombuffer(s.mm, dtype=np.uint16)
                 rects = None
+            if not self.still:
+                self.shadow = None
+            else:
+                rects = None if self.shadow is None else changed_rects(self.shadow, fr)
+                self.shadow = fr.copy()
             if rects is None or now - self.full_t > 1.0:
                 rects, self.full_t = [(0, 0, W, H)], now
             if self.owned:
@@ -3794,7 +4344,7 @@ class Scroller:
 
 
 class HdmiScreen:
-    """Native full-resolution CZ DJ output on the large RGB565 framebuffer (HDMI), centred with
+    """Native full-resolution ZeroJ output on the large RGB565 framebuffer (HDMI), centred with
     black bars (NativeOut). The 320x170 panel keeps showing the normal low-res frame. 0.3.69:
     both framebuffers are found by geometry, because fb0/fb1 can swap after a monitor replug."""
 
@@ -3925,6 +4475,10 @@ class ShotScreen:
 class EvKeys:
     """the keyboard with press (1), repeat (2) and release (0) events"""
 
+    MAP = {"kpenter": "enter", "delete": "backspace",
+           "kp0": "0", "kp1": "1", "kp2": "2", "kp3": "3", "kp4": "4",
+           "kp5": "5", "kp6": "6", "kp7": "7", "kp8": "8", "kp9": "9"}
+
     def __init__(self):
         import cz, evdev
         self.cz, self.ev = cz, evdev
@@ -3932,59 +4486,136 @@ class EvKeys:
         self.k = cz.Keys(volume=True, sink=lambda: self.app.eng.vol_sink()
                          if getattr(self, "app", None) else None)
         self.kids = []                   # volume-key shells: reaped, or each press leaves a zombie
-        self.extra = {}                  # path -> Bluetooth keyboard read beside the built-in one
+        self.extra = {}                  # path -> USB/Bluetooth keyboard read beside the built-in one
+        self.rejected = set()            # non-keyboard paths: skipped until they disappear
+        self.down = {}                   # path -> keys that device is holding
+        self.held = {}                   # key -> paths still holding it
+        self.scanned = False
         self.next_scan = 0.0
 
+    def _path(self, dev):
+        p = getattr(dev, "path", None)
+        return p if p is not None else id(dev)
+
+    def _usb_ok(self, dev, name):
+        """A USB keyboard often has no keyboard word in its name ("Logitech USB Receiver"): judge by its keys."""
+        if self.cz._keyboard_hint_score(dev, name) is None:     # named as something else
+            return False
+        try:
+            codes = frozenset(dev.capabilities().get(1, ()))
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False
+        letters = sum(1 for c in range(16, 51) if c in codes and (c <= 25 or 30 <= c <= 38 or c >= 44))
+        if letters < 20 or 28 not in codes or 57 not in codes:   # Enter and Space
+            return False
+        return letters == 26 or not codes & set(range(272, 280))  # mouse buttons need a full set
+
+    def _note(self, dev, on):
+        app = getattr(self, "app", None)
+        if app is None or not hasattr(app, "toast"):
+            return
+        bus = getattr(getattr(dev, "info", None), "bustype", 0)
+        kind = "USB" if bus == 0x03 else "BT"
+        app.toast(f"{kind} keyboard {'on' if on else 'off'}", 1.2)
+
     def _scan(self):
-        """Hotplug: pick up Bluetooth keyboards that connect after start (every 2 s, cheap)."""
+        """Hotplug: pick up USB/Bluetooth keyboards that connect after start (every 2 s, cheap)."""
         now = time.monotonic()
         if now < self.next_scan:
             return
         self.next_scan = now + 2.0
         try:
-            paths = self.ev.list_devices()
-        except OSError:
+            paths = [str(p) for p in self.ev.list_devices()]
+        except (OSError, ValueError):
             return
+        first = not self.scanned
+        self.scanned = True
+        present = set(paths)
+        for p in list(self.rejected):
+            if p not in present:
+                self.rejected.discard(p)
+        main = getattr(self.k.dev, "path", None)
         for p in paths:
-            if p == self.k.dev.path or p in self.extra:
+            if p == main or p in self.extra or p in self.rejected:
                 continue
             try:
                 d = self.ev.InputDevice(p)
             except (OSError, ValueError):
+                self.rejected.add(p)
                 continue
             name = str(getattr(d, "name", ""))
-            if getattr(d.info, "bustype", 0) == 0x05 and self.cz._is_keyboard_caps(d, name):
+            bus = getattr(getattr(d, "info", None), "bustype", 0)
+            ok = bus in (0x03, 0x05) and "cz-kbd-merge" not in name.lower()
+            if ok:
                 try:
-                    d.grab()
-                except OSError:
-                    pass
-                self.extra[p] = d
-            else:
-                d.close()
-
-    def _drop(self, dev):
-        for p, d in list(self.extra.items()):
-            if d is dev:
-                self.extra.pop(p, None)
+                    ok = self._usb_ok(d, name) if bus == 0x03 else self.cz._is_keyboard_caps(d, name)
+                except (AttributeError, OSError, TypeError, ValueError):
+                    ok = False
+            if not ok:
+                self.rejected.add(p)
                 try:
                     d.close()
-                except OSError:
+                except (AttributeError, OSError, ValueError):
                     pass
+                continue
+            try:
+                d.grab()
+            except OSError:
+                pass
+            self.extra[p] = d
+            if not first:
+                self._note(d, True)
+
+    def _drop(self, dev, note=True):
+        """Forget one device; return releases for keys no other keyboard still holds."""
+        for p, d in list(self.extra.items()):
+            if d is not dev:
+                continue
+            self.extra.pop(p, None)
+            out = []
+            for n in self.down.pop(p, ()):
+                owners = self.held.get(n)
+                if owners is None:
+                    continue
+                owners.discard(p)
+                if not owners:
+                    self.held.pop(n, None)
+                    out.append((n, 0))
+            if note:
+                self._note(d, False)
+            try:
+                d.close()
+            except (AttributeError, OSError, ValueError):
+                pass
+            return out
+        return []
 
     def poll(self, timeout):
         self._scan()
         devs = [self.k.dev] + list(self.extra.values())
+        by_fd = {}
+        for d in devs:
+            try:
+                fd = d.fd
+            except (AttributeError, OSError, ValueError):
+                fd = -1
+            if fd is not None and fd >= 0:
+                by_fd.setdefault(fd, d)
+            else:
+                yield from self._drop(d)
         try:
-            ready = select.select([d.fd for d in devs], [], [], max(0.0, timeout))[0]
-        except (OSError, ValueError):     # a Bluetooth keyboard's fd went stale
-            for d in devs[1:]:
-                self._drop(d)
+            ready = select.select(list(by_fd), [], [], max(0.0, timeout))[0]
+        except (OSError, ValueError):
+            for d in list(self.extra.values()):
+                yield from self._drop(d)
             return
-        for dev in devs:
-            if dev.fd in ready:
+        for fd in ready:
+            dev = by_fd.get(fd)
+            if dev is not None:
                 yield from self._read(dev)
 
     def _read(self, dev):
+        path = self._path(dev)
         try:
             for e in dev.read():
                 if e.type != self.ev.ecodes.EV_KEY:
@@ -4000,19 +4631,35 @@ class EvKeys:
                         if p is not None:
                             self.kids.append(p)
                     continue
+                if dev is not self.k.dev:
+                    n = self.MAP.get(n, n)
+                if not n:
+                    continue
+                if e.value == 1:
+                    self.down.setdefault(path, set()).add(n)
+                    self.held.setdefault(n, set()).add(path)
+                elif e.value == 0:
+                    owners = self.held.get(n)
+                    if owners is not None:
+                        owners.discard(path)
+                        if not owners:
+                            self.held.pop(n, None)
+                    self.down.get(path, set()).discard(n)
+                    if owners:            # another keyboard still holds it: no double release
+                        continue
                 yield n, e.value
         except BlockingIOError:
             return
-        except OSError:                  # a Bluetooth keyboard went away
-            self._drop(dev)
+        except (OSError, ValueError):     # an extra keyboard went away
+            yield from self._drop(dev)
 
     def close(self):
         for d in list(self.extra.values()):
             try:
                 d.ungrab()
-            except OSError:
+            except (AttributeError, OSError, ValueError):
                 pass
-            self._drop(d)
+            self._drop(d, note=False)
         self.k.close()
 
 
@@ -4055,7 +4702,44 @@ class ScriptKeys:
         pass
 
 
-# ---------------------------------------------------------------------------------------------- app
+# 0.3.139 esc > Remap keys: the mixer's keys by their standard name. cfg "keymap" is a swap table
+# {pressed key: the standard key it acts as}; menus, the browser and typing always use the keys as printed.
+KM_ACTIONS = [(k, f"{d} {n}") for d, keys in (("A", ("w", "q", "e", "5", "z", "x", "a", "s", "d", "f", "g", "r", "t")),
+                                             ("B", ("o", "p", "i", "6", "n", "m", "l", "enter", "h", "j", "k", "u", "y")))
+              for k, n in zip(keys, ("play / pause", "cue", "sync", "loop", "nudge back", "nudge forward",
+                                     "tempo down", "tempo up", "EQ low", "EQ mid", "EQ high", "filter", "volume"))]
+KM_ACTIONS += [("backspace", "Adjust up"), ("0", "Adjust down"), ("v", "Crossfader to A"), ("b", "Crossfader to B"),
+               ("c", "Crossfader centre"), ("space", "Auto mix"), ("1", "Phones cue A"), ("2", "Phones cue B"),
+               ("3", "Phones cue master"), ("4", "Phones volume knob"), ("minus", "Phones volume down"),
+               ("equal", "Phones volume up"), ("7", "Master level"), ("8", "Gain A"), ("9", "Gain B"),
+               ("leftctrl", "BT volume"), ("leftalt", "Waveform zoom"), ("tab", "Track browser"), ("esc", "Menu")]
+KM_FIXED = ("leftshift", "rightshift")
+KM_NAMES = {"backspace": "DEL", "enter": "OK", "space": "SPACE", "minus": "-", "equal": "=", "leftctrl": "CTRL",
+            "rightctrl": "R CTRL", "leftalt": "ALT", "rightalt": "R ALT"}
+
+
+def km_load(d):
+    """the saved swap table, or none of it unless it is a true swap table"""
+    if not isinstance(d, dict) or not all(isinstance(x, str) for kv in d.items() for x in kv):
+        return {}
+    if sorted(d) != sorted(d.values()) or any(k in KM_FIXED for k in d):
+        return {}
+    return {k: v for k, v in d.items() if k != v}
+
+
+def km_key_of(table, action):
+    """the key to press for a standard key's action"""
+    return next((p for p, a in table.items() if a == action), action)
+
+
+def km_assign(table, action, key):
+    """action moves to key; whatever key did moves to the action's old key"""
+    old, other = km_key_of(table, action), table.get(key, key)
+    t = dict(table)
+    t[key], t[old] = action, other
+    return {k: v for k, v in t.items() if k != v}
+
+
 DECK_KEYS = [
     dict(loop="5", cue="q", play="w", sync="e", filt="r", vol="t",
          minus="a", plus="s", bands=("d", "f", "g"), nback="z", nfwd="x"),
@@ -4069,7 +4753,7 @@ RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
 MENU = ["Resume", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Sound", "Performance", "Outputs", "Bluetooth",
-        "Display", "Network", "Keys help", "Quit"]
+        "Display", "Network", "Remap keys", "Keys help", "Quit"]
 RADIOS = {"LAN while DJ": ("lan_off", False), "Wi-Fi while DJ": ("wifi_off", False),
           "Bluetooth while DJ": ("bt_off", False)}
 CFG_VER = 4
@@ -4082,7 +4766,7 @@ MENU_VIS = 16
 # 0.3.68 esc > BT buffer: WirePlumber's bluez node latency (samples at 48 kHz); 0 = no override.
 BT_BUF_LABELS = ("Off", "85 ms", "170 ms", "340 ms")
 BT_BUF_SAMPLES = (0, 4096, 8192, 16384)
-NETMENU = ["Find NAS", "Host", "Share", "User", "Password", "NAS tracks", "Copy speed", "Test connection", "Back"]
+NETMENU = ["Find NAS", "Host", "Share", "User", "Password", "Copy to card", "Copy speed", "Test connection", "Back"]
 # esc > HDMI output: launcher-side output mode. The choice is saved in cfg.json and applied
 # at the NEXT launch by czdj_launch.py (called by /usr/bin/cz-dj). NATIVE 1080 is the default (0.3.59).
 HDMI_MENU = (["MIRROR"] if HAS_MIRROR else []) + ["NATIVE 1080", "OFF", "Back"]
@@ -4097,12 +4781,64 @@ COMP_UNITS = ("{} dB", "{}:1", "{} ms", "{} ms", "+{} dB")
 BUFFERS = {"Low": 8192, "Safe": 16384, "Max": 32768}      # the master pipe, bytes (43 / 85 / 170 ms)
 # 0.3.86 esc > Sound > Speaker: low cut on / off, bass dB, treble dB
 SPEAKERS = {"Off": (0, 0, 0), "Bass boost": (0, 5, 0), "Treble boost": (0, 0, 4), "Loudness": (0, 4, 3),
-            "Small speaker": (1, 4, 1)}
+            "Small speaker": (1, 4, 1), "Bass cut": (0, -5, 0)}
 SPEAKER_HINTS = {"Off": "the master as it is", "Bass boost": "+5 dB below 120 Hz",
                  "Treble boost": "+4 dB above 5 kHz", "Loudness": "+4 dB bass, +3 dB treble: quiet listening",
-                 "Small speaker": "cuts below 90 Hz, lifts the bass above it"}
+                 "Small speaker": "cuts below 90 Hz, lifts the bass above it",
+                 "Bass cut": "-5 dB below 120 Hz"}
+EQ_BANDS = ("31", "44", "63", "88", "125", "175", "250", "350", "500", "700",
+            "1k", "1.4k", "2k", "2.8k", "4k", "5.6k", "8k", "10k", "12.5k", "16k")
+EQ_PRESETS = {
+    "Flat": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    "Club": (4, 4, 4, 3, 2, 0, -1, -2, -2, -1, 0, 0, 0, 1, 1, 2, 3, 3, 3, 2),
+    "House": (3, 4, 5, 4, 2, 0, -2, -3, -2, -1, 0, 0, 1, 1, 2, 2, 3, 3, 3, 2),
+    "Hip Hop": (5, 6, 6, 5, 3, 1, 0, -1, -1, -1, 0, 0, 0, -1, 0, 1, 1, 2, 2, 1),
+    "Bass Boost": (5, 5, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    "Bass Cut": (-6, -6, -5, -4, -3, -2, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    "Vocal": (-3, -3, -3, -2, -2, -1, 0, 0, 1, 2, 3, 3, 3, 3, 2, 1, 0, -1, -1, -2),
+    "Bright": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 3, 4, 4, 5, 5),
+    "Warm": (2, 2, 3, 3, 3, 2, 2, 1, 0, 0, 0, 0, -1, -1, -2, -2, -3, -3, -4, -4),
+    "Small Speaker": (-12, -10, -6, -1, 3, 4, 3, 2, 0, 0, 0, 0, 1, 1, 2, 2, 1, 1, 0, 0),
+}
+EQ_CUSTOM = "Custom"
+
+
+def _geq_curve(v):
+    """a clamped 20-band config curve, or None when the value is not one"""
+    if not (isinstance(v, list) and len(v) == 20 and
+            all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)):
+        return None
+    return [int(max(-12, min(12, x))) for x in v]
+
+
+def geq_migrate(cfg):
+    """0.3.129: remember the preset; 0.3.128 configs are classified by their saved curve"""
+    curve = _geq_curve(cfg.get("geq"))
+    cfg["geq"] = curve if curve is not None else [0] * 20
+    user = _geq_curve(cfg.get("geq_user"))
+    if user is None:
+        cfg.pop("geq_user", None)
+    else:
+        cfg["geq_user"] = user
+    name = cfg.get("geq_preset")
+    if not isinstance(name, str) or (name not in EQ_PRESETS and name != EQ_CUSTOM):
+        name = None
+    if name == EQ_CUSTOM and "geq_user" not in cfg:
+        name = None
+    if name in EQ_PRESETS and cfg["geq"] != list(EQ_PRESETS[name]):
+        name = None
+    if name is None:
+        name = "Flat" if not any(cfg["geq"]) else next(
+            (n for n, v in EQ_PRESETS.items() if cfg["geq"] == list(v)), EQ_CUSTOM)
+        if name == EQ_CUSTOM:
+            cfg["geq_user"] = list(cfg["geq"])
+    if name == EQ_CUSTOM:
+        cfg["geq"] = list(cfg["geq_user"])
+    cfg["geq_preset"] = name
+    return name
 GAIN_ITEMS = ("Gain A", "Gain B")
 GAIN_MAX = 12.0
+GAIN_DEF = -3.0            # 0.3.124: where each channel's gain starts, and double-tap returns to
 GAIN_C = (235, 235, 242)                # 0.3.94: the Twin CDJ gain knobs
 
 
@@ -4133,17 +4869,18 @@ def bt_cards(text):
     return out
 
 
-AUDIO_ITEMS = ("Speaker", "Compressor", *COMP_ITEMS, "Safe buffer")
+AUDIO_ITEMS = ("Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Safe buffer")
 # the main menu's groups, each a menu of its own
 GROUPS = {
-    "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "RB cue source", "RB cue priority", "Back"],
+    "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "Pitch step", "RB cue source", "RB cue priority", "Auto mix",
+               "Back"],
     "Headphones": ["Phones cue", "Phones volume", "Split cue", "Back"],
-    "Sound": ["Speaker", "Compressor", *COMP_ITEMS, "Back"],
+    "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Back"],
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Back"],
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
     "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "BT adaptor", "Back"],
-    "Display": ["Look", "View", "Waveform colours", "Back"],
+    "Display": ["View", "Colours", "Waveform colours", "Pop ups", "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
 
@@ -4158,13 +4895,15 @@ def menu_group(menu):
 # 0.3.62 esc > Audio outputs: the master and the phones on any PipeWire output, each output with a nickname
 AUDMENU = ["Master", "Phones", "Rename", "Refresh", "Back"]
 HDMI_DEFAULT = "NATIVE 1080"
+ADJ_IDLE = 4.0             # 0.3.124 (was 2): adjust mode ends after this long without Del / P
+HP_ADJ = (60, 235, 110)    # 0.3.118: headphone symbols in phones volume mode
 BLIP = int(os.environ.get("CZDJ_BLIP_MS", 100)) * OSR // 1000  # 0.3.56: paused step/search plays this much (CDJ pause sound)
 GRACE_MS = int(os.environ.get("CZDJ_GRACE_MS", 0))        # 0.3.56 (off; 150 to try): Quantize on, a synced PLAY/CUE this late
 GRACE_BT_MS = int(os.environ.get("CZDJ_GRACE_BT_MS", 0))    # (350 to try) starts at once (master on Bluetooth: heard ~0.3 s late)
 NET_PACE = int(os.environ.get("CZDJ_NET_PACE", 1200000))  # 0.3.55; 0.3.53 800, was 400 KB/s; NAS bytes/s while a deck plays or the master is on BT
 NET_PACES = (400, 600, 800, 1200, 2000)  # 0.3.53: esc > NAS > Copy speed choices, KB/s (cfg net.pace)
 NET_DEFAULT = {"host": "", "share": "", "mode": "copy"}   # set up in esc > Network
-NET_MODES = {"copy": "Copy to card", "ram": "RAM only"}
+NET_MODES = {"copy": "On", "ram": "Off"}
 def nas_view(d):
     """for a library folder in "From NAS": (its path below, the real folders it shows); else None.
     The NAS folders above a "rekordbox" folder are skipped: From NAS/x shows every */rekordbox/x"""
@@ -4266,81 +5005,88 @@ CHARS = {**{c: (c, c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"},
          "semicolon": (";", ":"), "apostrophe": ("'", '"'), "grave": ("`", "~"), "leftbrace": ("[", "{"),
          "rightbrace": ("]", "}"), "backslash": ("\\", "|"), "space": (" ", " ")}
 # 0.3.61: help pages as (key, what) rows, the key column in orange; a "" key is a dim note under the row above
+FX_NAMES = ("", "JET", "ZIP", "WAH")    # 0.3.135: DjDeck.fx
+FX_ON = False                            # 0.3.139: effects parked: no keys, no help; the code stays
+FX_SEL = {"5": 0, "6": 1}               # with Shift: the next effect on deck A / B
+FX_COL = (255, 90, 200)
 HELP_KEYS, HELP_TEXT = 13, 37          # 0.3.104: dot cells of the key and the text column
 HELP = [
     ("DECKS  A / B", [
-        ("q / p", "CUE: playing: back to the cue"),
-        ("", "paused: set the cue here"),
-        ("", "at the cue: hold to preview"),
-        ("w / o", "play / pause"),
-        ("e / i", "sync on / off"),
-        ("shift+e / i", "sync off, tempo back to 0"),
-        ("a s / l enter", "tempo - / +    shift: fine"),
-        ("5 / 6", "loop on / off"),
-        ("shift+5 / 6", "next loop size"),
-        ("5 6 + \u2191 \u2193", "held: double / halve the loop")]),
-    ("NUDGE, SEARCH, GRID", [
-        ("z x / n m", "playing: hold to nudge (bend)"),
-        ("", "paused: tap 1/32 beat, hold search"),
-        ("ctrl+z x", "search back / forward"),
-        ("", "tap: 1 bar, hold: faster and faster"),
-        ("shift+z x", "move the beat grid"),
-        ("", "deck B: the same with n m"),
-        ("alt", "waveform zoom")]),
+        ("Q / P", "Cue: playing: back to the cue"),
+        ("", "Paused: set the cue here"),
+        ("", "At the cue: hold to preview"),
+        ("W / O", "Play / pause"),
+        ("E / I", "Sync on / off"),
+        ("A S / L OK", "Tempo - / + (always)"),
+        ("Hold + DEL/0", "A held EQ/filt/vol: change it"),
+        ("5 / 6", "Loop on / off"),
+        ("5 6 + DEL 0", "Held: double / halve the loop"),
+        ("DEL / 0", "Loop running: double / halve it")]),
+    ("NUDGE, SEARCH", [
+        ("Z X / N M", "Playing: hold to nudge (bend)"),
+        ("", "Paused: tap 1/32 beat, hold search"),
+        ("SHIFT+Z X", "Playing: wind, deck A (N M: B)"),
+        ("ALT", "Waveform zoom")]),
     ("MIXER", [
-        ("d f g / h j k", "EQ low, mid, high: tap to select"),
-        ("", "double-tap: kill   shift: reset"),
-        ("r / u", "filter: tap   double-tap: centre"),
-        ("t / y", "volume: tap to select"),
-        ("shift+t / y", "deck gain   double-tap: 0 dB"),
-        ("8 / 9", "gain A / B  double-tap: 0 dB"),
-        ("0", "master level: tap to select"),
-        ("\u2191 \u2193", "change the selected control"),
-        ("del / p", "the same: del up, p down"),
-        ("", "tap its key again to let go")]),
+        ("D F G / H J K", "EQ low, mid, high: tap to select"),
+        ("", "Double-tap: kill"),
+        ("R / U", "Filter: tap   double-tap: centre"),
+        ("T / Y", "Volume: tap to select"),
+        ("8 / 9", "Gain A / B  double-tap: -3 dB"),
+        ("7", "Master level: tap to select"),
+        ("DEL / 0", "Held key + DEL / 0: change it"),
+        ("", "Tap its key again to let go")]),
     ("CROSSFADER, PHONES", [
-        ("v / b", "crossfader left / right (hold)"),
-        ("c", "crossfader to the centre"),
-        ("space", "auto mix to the other deck, 96 bars"),
-        ("", "space again: stop it"),
-        ("1 / 2", "phones cue: deck A / B"),
-        ("3", "phones cue: master (or shift+space)"),
-        ("-  =", "phones volume down / up")]),
+        ("V / B", "Crossfader left / right (hold)"),
+        ("C", "Crossfader to the centre"),
+        ("SHIFT+V / B", "Crossfader full to deck A / B"),
+        ("SPACE", "Auto mix to the other deck"),
+        ("", "SPACE again: stop it"),
+        ("SHIFT+1-4", "Hot cue A-D, deck A"),
+        ("SHIFT+7-0", "Hot cue A-D, deck B"),
+        ("", "Empty: set it. Set: tap to jump"),
+        ("", "Hold 2 s: clear it, no jump"),
+        ("1 / 2", "Phones cue: deck A / B"),
+        ("3", "Phones cue: master"),
+        ("4", "Phones volume: tap, then DEL / 0"), ("CTRL", "BT volume: tap, then DEL / 0")]),
     ("LIBRARY", [
-        ("tab", "library / back to the decks"),
-        ("\u2191 \u2193", "select, hold to scroll fast"),
-        ("\u2190 \u2192", "page up / down"),
-        ("enter", "open a folder, load to a free deck"),
-        ("z / c", "load to deck A / B"),
-        ("b", "view: folder/artist/BPM/date/title"),
-        ("shift+b", "sort by BPM / name"),
-        ("a", "analyse the tracks shown"),
-        ("esc", "up a folder; at the top: the decks"),
+        ("TAB", "Library / back to the decks"),
+        ("F / X", "Select, hold to scroll fast"),
+        ("R / V", "Page up / down"),
+        ("OK", "Open a folder, load to a free deck"),
+        ("Z / C", "Load to deck A / B"),
+        ("B", "View: folder/artist/BPM/date/title"),
+        ("SHIFT+B", "Sort by BPM / name"),
+        ("A", "Analyse the tracks shown"),
+        ("ESC", "Up a folder; at the top: the decks"),
+        ("SPACE", "USB/NAS: tick a file or folder"),
+        ("S", "Copy ticked to the card; again: stop"),
+        ("SHIFT+SPACE", "Clear all ticks"),
         ("USB", "Rekordbox drives open at Contents")]),
     ("RECORDING", [
-        ("Record mix", "the master to a WAV; again: stop"),
-        ("Record video", "screen and mix to MP4; again: stop"),
-        ("Record start", "now, on play, or after 10-30 s"),
-        ("n", "after a save: rename   enter: close"),
-        ("Recordings", "library folder of the saved mixes"),
-        ("n", "there: rename the mix"),
-        ("space", "there: play its video, decks stopped"),
-        ("space", "video: pause / play"),
-        ("esc", "video: stop")]),
-    ("MENU  (esc)", [
-        ("\u2191 \u2193", "choose"),
-        ("\u2190 \u2192", "change a value"),
-        ("enter", "open, start, stop"),
-        ("esc", "back, close"),
-        ("Analyse all", "every track, waits while decks play"),
-        ("Mixing", "gain, quantize, tempo range, RB cues"),
-        ("Headphones", "phones cue, volume, split cue"),
-        ("Sound", "speaker tone, compressor"),
-        ("Performance", "buffer, radios, dropouts"),
-        ("Outputs", "audio outputs, HDMI output"),
+        ("Record mix", "The master to a WAV; again: stop"),
+        ("Record video", "Screen and mix to MP4; again: stop"),
+        ("Record start", "Now, on play, or after 10-30 s"),
+        ("N", "After a save: rename   OK: close"),
+        ("Recordings", "Library folder of the saved mixes"),
+        ("N", "There: rename the mix"),
+        ("SPACE", "There: play its video, decks stopped"),
+        ("SPACE", "Video: pause / play"),
+        ("ESC", "Video: stop")]),
+    ("MENU  (ESC)", [
+        ("F / X", "Choose"),
+        ("Z / C", "Change a value"),
+        ("OK", "Open, start, stop"),
+        ("ESC", "Back, close"),
+        ("Analyse all", "Every track, waits while decks play"),
+        ("Mixing", "Gain, quantize, tempo, auto mix"),
+        ("Headphones", "Phones cue, volume, split cue"),
+        ("Sound", "Speaker tone, EQ presets, compressor"),
+        ("Performance", "Buffer, radios, dropouts"),
+        ("Outputs", "Audio outputs, HDMI output"),
         ("", "Reset devices: restart Bluetooth, asks"),
-        ("Bluetooth", "speaker, volume, codec, buffer"),
-        ("Display", "look, view, waveform colours"),
+        ("Bluetooth", "Speaker, volume, codec, buffer"),
+        ("Display", "View, colours, waves, pop ups"),
         ("Network", "NAS: find, user, password, share")]),
     ("USB DRIVES", [
         ("Refused?", "some systems let only an"),
@@ -4351,6 +5097,64 @@ HELP = [
         ("", "the cz-dj folder in usr/share/doc"),
         ("Unplug", "any time: nothing is written")]),
 ]
+
+
+SPLASH_FONT = {k: v.split() for k, v in {
+    "Z": "11111 00001 00010 00100 01000 10000 11111",
+    "J": "00111 00010 00010 00010 00010 10010 01100",
+    "e": "00000 00000 01110 10001 11111 10000 01110",
+    "r": "00000 00000 10110 11001 10000 10000 10000",
+    "o": "00000 00000 01110 10001 10001 10001 01110",
+    "0": "01110 10001 10011 10101 11001 10001 01110",
+    "1": "00100 01100 00100 00100 00100 00100 01110",
+    "2": "01110 10001 00001 00010 00100 01000 11111",
+    "3": "11111 00010 00100 00010 00001 10001 01110",
+    "4": "00010 00110 01010 10010 11111 00010 00010",
+    "5": "11111 10000 11110 00001 00001 10001 01110",
+    "6": "00110 01000 10000 11110 10001 10001 01110",
+    "7": "11111 00001 00010 00100 01000 01000 01000",
+    "8": "01110 10001 10001 01110 10001 10001 01110",
+    "9": "01110 10001 10001 01111 00001 00010 01100",
+    ".": "00000 00000 00000 00000 00000 01100 01100",
+}.items()}
+
+
+def splash_frame(progress, version=""):
+    """the rings fill with progress; the words stay still"""
+    k = 3
+    bg, ghost, white = (4, 7, 10), (22, 36, 50), (236, 244, 255)
+    blue, amber, dim = (40, 170, 255), (255, 170, 40), (110, 120, 135)
+    im = Image.new("RGB", (320 * k, 170 * k), bg)
+    d = ImageDraw.Draw(im)
+
+    def dot(x, y, r, c):
+        d.ellipse(((x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k), fill=c)
+
+    def text(s, x, y, p, cols):
+        for i, ch in enumerate(s):
+            for row, bits in enumerate(SPLASH_FONT.get(ch, ())):
+                for col, b in enumerate(bits):
+                    if b == "1":
+                        dot(x + (i * 6 + col) * p, y + row * p, p * .43, cols[min(i, len(cols) - 1)])
+
+    def width(s, p):
+        return (len(s) * 6 - 2) * p
+
+    p = min(1.0, max(0.0, progress))
+    for radius, n, size, colour, share in ((66, 48, 3.0, blue, .75), (54, 40, 2.5, amber, .43)):
+        lit = round(n * share * p)
+        for i in range(n):
+            a = math.radians(i * 360 / n - 90)
+            dot(84 + radius * math.cos(a), 85 + radius * math.sin(a), size, colour if i < lit else ghost)
+    s = 6.2
+    text("ZJ", 84 - width("ZJ", s) / 2, 85 - 3 * s, s, [white, blue])
+    s = 5.0
+    x = 238 - width("ZeroJ", s) / 2
+    text("ZeroJ", x, 62, s, [white] * 4 + [blue])
+    if version:
+        v = 1.6
+        text(version, 238 - width(version, v) / 2, 112, v, [dim])
+    return im.resize((320, 170), Image.LANCZOS)
 
 
 class App:
@@ -4367,14 +5171,15 @@ class App:
             d.pfl = False                # headphones: no cue at start, the master off
         MIX.cue_mst = 0
         MIX.pvol = min(1.0, max(0.0, float(self.cfg.get("pvol", 0.8))))
-        MIX.mvol = min(1.0, max(0.0, float(self.cfg.get("mvol", 1.0))))    # 0.3.66: master level
-        self.btv = (None, None)          # 0.3.66: (Bluetooth sink, its volume %) for esc > BT volume
+        MIX.mvol = min(1.0, max(0.0, float(self.cfg.get("mvol", 0.4))))    # 0.3.66: master level
+        self.btv, self.btv_acc = (None, None), 0.0   # 0.3.66: (Bluetooth sink, its volume %) for esc > BT volume
         try:
             self.btbuf = int(self.cfg.get("btbuf", 0)) % len(BT_BUF_LABELS)
         except (TypeError, ValueError):
             self.btbuf = 0                   # 0.3.68: esc > BT buffer, cfg index (Off by default)
         self.eng.split = bool(self.cfg.get("split", False))
         self.quant = bool(self.cfg.get("quant", True))
+        self.pstep_i = int(self.cfg.get("pstep", 0)) % len(PITCH_STEPS)
         self.range_i = int(self.cfg.get("trange", 0)) % len(RANGES)       # default ±8%
         self.cfg_dirty = 0.0             # cue points changed: saved half a second later
         self.cfg["cfg_ver"] = CFG_VER
@@ -4396,8 +5201,9 @@ class App:
         self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
         set_wave_pal(self.wpal)
         self.look = int(self.cfg.get("look", 1)) % len(LOOKS)   # 0.3.44: Pioneer by default
-        set_look(self.look)
         self.view = int(self.cfg.get("view", 0)) % len(VIEWS)   # 0.3.67: Classic by default
+        self.cols = [int(self.cfg.get(f"col{v}", 0)) % len(SCHEMES[v]) for v in range(len(VIEWS))]
+        self.set_colours()
         if self.cfg.get("comp") not in (*COMP_PRESETS, "Custom"):
             self.cfg["comp"] = "Off"
         if self.cfg.get("buffer") not in BUFFERS:
@@ -4412,7 +5218,17 @@ class App:
         if self.cfg.get("speaker") not in SPEAKERS:
             self.cfg["speaker"] = "Off"
         self.speaker_apply()
-        MIX.deck_db[0] = MIX.deck_db[1] = 0.0
+        self.cfg["geq_preset"] = geq_migrate(self.cfg)
+        self.cfg["geq_on"] = bool(self.cfg.get("geq_on", True))
+        self.geq_ui, self.geq_i, self.geq_flat_t = False, 0, 0.0
+        self.geq_apply()
+        am_migrate(self.cfg)                           # 0.3.134
+        self.am_ui, self.am_i, self.am_step = None, 0, 0   # None, "list" or "edit"; preset and step shown
+        self.am_del = (-1, 0.0)                        # d pressed once on this preset, at this time
+        g = self.cfg.get("gains")                      # 0.3.124: each channel's gain, kept between sessions
+        ok = isinstance(g, list) and len(g) == 2 and all(isinstance(v, (int, float)) for v in g)
+        self.cfg["gains"] = [float(min(GAIN_MAX, max(-GAIN_MAX, v))) for v in g] if ok else [GAIN_DEF] * 2
+        MIX.deck_db[0], MIX.deck_db[1] = self.cfg["gains"]
         self.btc = None                  # 0.3.86: esc > BT codec: (card id, current, choices) or a message
         self.btc_busy = False
         self.eng.set_buffer(BUFFERS[self.cfg["buffer"]])
@@ -4443,11 +5259,18 @@ class App:
         script = os.environ.get("CZDJ_SCRIPT")
         self.keys = ScriptKeys(script, self.screen) if script else EvKeys()
         self.keys.app = self
+        self.splash(0.3)                 # 0.3.136
         self.down = {}                   # key -> press time
         self.search = {}                 # 0.3.75: held search key -> [press time, next step, dt not yet applied]
         self.used = set()                # held keys that took a -/+ (so their release is not a tap)
+        self.loop_last = 0               # 0.3.120: the deck Del / 0 size when both loops run
         self.act = None                  # 0.3.65: [deck, what, band, time] F/X and the arrows adjust, until re-tapped
-        self.fx_keys = set()             # f / x pressed while a control was active (arrows, not EQ MID / nudge)
+        self.fx_sel_held = set()                 # 0.3.135: Shift+5 / 6 presses taken
+        self.fx_swp, self.fx_last = set(), 0     # 0.3.139: Del / 0 sweeping; the effect changed last
+        self.phys = {}                           # 0.3.139: pressed key -> the name it acts as
+        self.ffw = set()                         # 0.3.139: nudge keys pressed with Shift on a playing deck
+        self.km_ui, self.km_i, self.km_wait = False, 0, False
+        self.fx_keys = set()             # Del / 0 pressed while a control was active or its key is held
         self.tap_t = {}                  # key -> last tap time (double-tap: EQ kill, filter centre)
         self.mode = "mix"
         self.menu_i, self.help_i = 0, 0
@@ -4468,8 +5291,11 @@ class App:
         self.key_last = 0.0
         self.vid = VidRec()
         self.popup = None                        # 0.3.101 finished / failed save dialog
-        self.quit_ask = None                     # quit while saving: None, 0 = keep open, 1 = quit
+        self.quit_ask = None                     # quit while saving / playing: None, 0 = keep open, 1 = quit
         self.rec_view = False                    # library > Recordings
+        self.tags = {}                           # 0.3.114: key -> what to copy to the card
+        self.card_copy = None                    # the CardCopy that runs
+        self.copy_stop_t = 0.0
         self.rec_map = {}
         self.video_play = None                   # the external player, if any
         self._scroll_saved = False
@@ -4479,6 +5305,7 @@ class App:
         except (TypeError, ValueError):
             self.rec_start_i = 0
         self.rec_arm = None                      # None or {"kind", "mode", "at", "src", "warm"}
+        self.xf_jumped = {}              # v / b -> press time of a Shift jump
         self.auto = None                 # auto mix in progress (a dict, see auto_mix)
         self.run = True
         self.frame_ms = self.show_ms = 0.0
@@ -4492,9 +5319,9 @@ class App:
         elif not os.path.isdir(self.dir) or not os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC)):
             self.dir = MUSIC
         os.makedirs(MUSIC, exist_ok=True)
-        self.sort_bpm = False
+        self.sort_bpm = bool(self.cfg.get("sort_bpm", False))
         self.lib_scroll_acc = 0.0            # held library scroll: rows/s accumulator, not deck seek_acc
-        self.browse_mode = 0                 # 0 = native folder tree (existing behaviour)
+        self.browse_mode = int(self.cfg.get("browse", 0)) % len(MODES)   # 0 = native folder tree
         self.flat_entries = []               # [(label, "group"|False)] for the 16 px rows
         self.flat_by_key = {}                # label -> rbmeta.Entry (first wins)
         self.flat_rows = []                  # row-aligned entries; survives duplicate labels
@@ -4525,10 +5352,23 @@ class App:
         self.rb, self.rb_root = None, None      # Rekordbox USB: mount point and its Contents/ root
         self.rb_off = set()                     # drives the DJ closed: don't auto-open them again
         self.rb_cues = None                     # rbcue.CueMap for the detected RB export
+        self.ind_tag = "LINE"
+        self.ind_wifi_on = False
+        self.ind_lan_on = False
+        self._ind_sink = ""
+        self._ind_sink_t = 0.0
+        self._ind_mon = None
+        self._ind_mon_t = 0.0
+        self._ind_mon_seen = False
+        self._ind_mon_stop = threading.Event()
+        threading.Thread(target=self._ind_loop, daemon=True, name="ind").start()
         self.usb_scan(True)
         if self.bt_on:                          # a saved On setting: find the sink in the background
             self.bt_status_start()
+        self.splash(0.6)
         self.list_dir()
+        if self.browse_mode:                 # 0.3.142: the first call listed the folder, this one the saved view
+            self.list_dir()
         loops = self.cfg.get("loop")
         if isinstance(loops, list):
             for d, v in zip(self.decks, loops):
@@ -4541,6 +5381,13 @@ class App:
         if not os.path.exists(CFG) and not self.has_music():     # first run: show where music comes from
             self.mode = "lib"
         self.bg = self.make_bg()
+
+    def splash(self, progress):
+        """0.3.136: the start-up picture; a screen that cannot show it must not stop the start"""
+        try:
+            self.screen.show(np.array(splash_frame(progress, VERSION)))
+        except Exception as exc:
+            print(f"splash: {exc!r}", file=sys.stderr, flush=True)
 
     # -- settings
     def load_cfg(self):
@@ -4556,11 +5403,11 @@ class App:
         for d in self.decks:
             p = d.path or getattr(d, "pending", None)
             last.append(p if isinstance(p, str) and p else None)
-        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, dir=self.dir,
+        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, col0=self.cols[0], col1=self.cols[1], dir=self.dir,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud,
-                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i)
+                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
         try:
@@ -4583,7 +5430,6 @@ class App:
             if "rb_cue" in t and abs(cue - t["rb_cue"]) > 1e-3:
                 t.pop("rb_cue")                     # DJ moved the imported cue
             t["cue"] = cue
-            t.pop("hot", None)                      # hot cues were removed
             t["grid0"], t["bpm"] = d.grid0, d.bpm
             self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
@@ -4630,6 +5476,11 @@ class App:
 
     def toast(self, msg, secs=1.6):
         self.toast_msg, self.toast_t = msg, time.monotonic() + secs
+
+    def pop(self, msg, secs=1.6):
+        """0.3.139: a key's pop up; esc > Display > Pop ups turns these off (warnings still show)"""
+        if self.cfg.get("popups", True):
+            self.toast(msg, secs)
 
     def radio_start(self):
         """in a thread at start: what may be paused here, then pause what the settings say"""
@@ -5276,6 +6127,8 @@ class App:
 
     def list_dir(self):
         self._list_dir()
+        if self.dir != self.cfg.get("dir"):     # 0.3.142: the folder is saved too
+            self.cfg_dirty = self.cfg_dirty or time.monotonic()
         if self._first and not (self.net_path is not None and self.net_busy):
             self._first = False
             self.sel = next((i for i, e in enumerate(self.entries) if e[0] != ".." and e[1] != "group"), 0)
@@ -5467,6 +6320,128 @@ class App:
         pace = self.net.get("pace")
         return (pace * 1000 if pace in NET_PACES else NET_PACE) if busy else 0
 
+    # -- 0.3.114: tag USB / NAS files and folders, copy them to the card
+    def usb_mounts(self):
+        m = {mp: lab for mp, (_, lab) in self.usb_mp.items()}
+        if self.rb and self.rb not in m:
+            m[self.rb] = next((x[1] for x in self.usb if x[3] == self.rb), os.path.basename(self.rb))
+        return m
+
+    def tag_item(self, i, mounts=None):
+        """what ticking row i would copy, or None (a row with no check box: not on USB or the NAS)"""
+        if self.rec_view or not 0 <= i < len(self.entries):
+            return None
+        name, isdir = self.entries[i]
+        if isdir not in (True, False) or name == "..":
+            return None
+        e = self.flat_rows[i] if (self.browse_mode and i < len(self.flat_rows)) else None
+        if self.net_path is not None:
+            if e is not None and e.source != "NAS":
+                return None
+            n = e.path if e is not None else name
+            rp = (self.net_path + "/" + n).strip("/")
+            if not N.safe(rp):
+                return None
+            host, share = self.net["host"], self.net["share"]
+            size, mt = self.net_info.get(n, (0, 0.0))
+            return dict(key=("nas", host, share, rp), kind="nas", src=rp, host=host, share=share,
+                        dest=os.path.join(MUSIC, NAS_KEEP, *rp.split("/")), isdir=isdir, size=size, mtime=mt)
+        p = e.path if (e is not None and e.source != "NAS") else self.path_of(name)
+        mounts = self.usb_mounts() if mounts is None else mounts
+        mp = U.root_of(p, mounts)
+        if mp is None:
+            return None
+        rel = os.path.relpath(p, mp)
+        if rel == "." or rel.startswith(".."):
+            return None
+        lab = "".join("_" if c in "/\\\0" else c for c in mounts[mp]).strip(". ") or "drive"
+        return dict(key=("usb", os.path.abspath(p)), kind="usb", src=os.path.abspath(p),
+                    dest=os.path.join(MUSIC, USB_KEEP, lab, rel), isdir=isdir, size=0, mtime=0.0)
+
+    def tag_state(self, key):
+        """2: ticked; 1: inside a ticked folder; 0: not"""
+        if key in self.tags:
+            return 2
+        for k, t in self.tags.items():
+            if t["isdir"] and k[:-1] == key[:-1] and                     key[-1].replace(os.sep, "/").startswith(k[-1].replace(os.sep, "/").rstrip("/") + "/"):
+                return 1
+        return 0
+
+    def tag_toggle(self):
+        it = self.tag_item(self.sel)
+        if it is None:
+            self.toast("Tick files and folders on USB or the NAS", 1.6)
+        else:
+            st = self.tag_state(it["key"])
+            if st == 2:
+                del self.tags[it["key"]]
+            elif st == 1:
+                self.toast("Its folder is ticked", 1.2)
+            else:
+                self.tags[it["key"]] = it
+        if self.sel < len(self.entries) - 1:
+            self.sel += 1
+            self.lib_show()
+
+    def copy_key(self):
+        if self.card_copy is not None:
+            if time.monotonic() - self.copy_stop_t < 3.0:
+                self.card_copy.cancel()
+            else:
+                self.copy_stop_t = time.monotonic()
+                self.toast("s again: stop copying", 2.5)
+        elif not self.tags:
+            self.toast("space ticks files and folders first", 1.6)
+        else:
+            self.copy_stop_t = 0.0
+            self.card_copy = CardCopy(self.tags.values(), self.copy_held, self.copy_rate,
+                                      self.copy_busy, MUSIC)
+
+    def copy_held(self):
+        """why the copy waits now: nothing is written while a recording runs or is being saved"""
+        if self.rec_arm is not None or self.rec.active or self.vid.active or self.vid.saving:
+            return "recording"
+        return ""
+
+    def copy_rate(self, kind):
+        if kind == "nas":
+            return self.net_rate()
+        busy = self.bt["routed"] or any(x.playing or x.preview for x in self.decks)
+        return COPY_PLAY_RATE if busy else 0
+
+    def copy_busy(self, dest):
+        return any(f and f[1] == dest and not f[0].done for f in self.fetch)
+
+    def copy_status(self):
+        c = self.card_copy
+        if c.waiting:
+            return f"copy waits: {c.waiting}"
+        if c.scanning:
+            return "copy: looking for files   s stop"
+        pct = int(100 * c.bytes / c.total) if c.total else 100
+        return f"copy {c.n}/{c.files}  {pct}%  {c.bytes / 1e6:.0f}/{c.total / 1e6:.0f} MB   s stop"
+
+    def poll_copy(self):
+        c = self.card_copy
+        if c is None or not c.done:
+            return
+        self.card_copy = None
+        for k in c.ok_keys:
+            self.tags.pop(k, None)
+        if c.err:
+            msg = c.err
+        elif c.stop.is_set():
+            msg = f"Copy stopped: {c.copied} copied"
+        elif c.failed:
+            msg = f"{c.copied} copied, {c.failed} failed: {c.lasterr}"[:50]
+        elif c.copied:
+            msg = f"Copied {c.copied} to the card" + (f", {c.skipped} there" if c.skipped else "")
+        else:
+            msg = "All on the card already" if c.skipped else "No music in the ticked folders"
+        self.toast(msg, 4.0)
+        if self.net_path is None and not self.rec_view and U.root_of(self.dir, {MUSIC: 0}):
+            self.list_dir()
+
     def poll_fetch(self):
         for di, f in enumerate(self.fetch):
             if not f:
@@ -5531,6 +6506,8 @@ class App:
     def _swap(self, di, d, pcm, fd, n, keep=False, reset=False, grid=None):
         """0.3.107: hand the engine a deck's audio in one C call. The caller keeps the old mapping alive until
         this returns, and closes the old fd after it"""
+        if reset:                                    # 0.3.135: a new track starts with no effect
+            d.c.fx = d.c.fx_dir = 0
         ptr = None if pcm is None else pcm.ctypes.data
         if isinstance(self.eng.lock, _CLock) and hasattr(LIB, "djeng_swap"):
             bg = None if grid is None else (C.c_double * 2)(*grid)
@@ -5570,11 +6547,11 @@ class App:
         self.match_bpm(d, float(info["bpm"]))  # match the other deck's BPM, SYNC stays off
         d.title, d.artist = str(info["title"]), str(info["artist"])
         d.cue, d.pos, d.jump = float(cue), float(cue), None
+        self.load_hot(d)
         d.playing = bool(getattr(d, "autoplay", False))
         d.preview = d.end = False
         d.loop, d.sync, d.trim, d.nudge = None, False, 0.0, 0.0
         d.nudge_sign, d.nudge_t0 = 0, 0.0
-        MIX.deck_db[di] = 0.0
         d.partial = True
         d.status = ""
         self._swap(di, d, pcm, fd, len(pcm), reset=True)     # publish
@@ -5686,11 +6663,11 @@ class App:
         self.match_bpm(d, float(info["bpm"]))  # match the other deck's BPM, SYNC stays off
         d.title, d.artist = str(info["title"]), str(info["artist"])
         d.cue, d.pos, d.jump = float(cue), float(cue), None
+        self.load_hot(d)
         d.playing = bool(getattr(d, "autoplay", False))
         d.preview = d.end = False
         d.loop, d.sync, d.trim, d.nudge = None, False, 0.0, 0.0
         d.nudge_sign, d.nudge_t0 = 0, 0.0
-        MIX.deck_db[di] = 0.0
         d.partial = False
         d.status = ""
         self._swap(di, d, pcm, fd, len(pcm), reset=True)     # publish
@@ -5838,6 +6815,83 @@ class App:
             target += (ofs_now - ofs_t + bl / 2) % bl - bl / 2
         return max(0.0, target)
 
+    hot_hold = {}                       # 0.3.116: key -> (pressed at, deck, pad, track) of a set pad held down
+
+    def hot_key(self, k, v):
+        """Shift+pad key. An empty pad is set at once. A set pad: let go within HOT_TAP s to jump,
+        keep Shift and the pad held HOT_HOLD s to clear it (hot_tick), with no jump"""
+        if v == 0:
+            h = self.hot_hold.pop(k, None)
+            if h:
+                t0, di, j, key = h
+                if self.decks[di].key == key and time.monotonic() - t0 < HOT_TAP:
+                    self.hot_cue(self.decks[di], j)
+        if v != 1:
+            return
+        di, j = HOT_KEYS[k]
+        d = self.decks[di]
+        if d.loaded and d.hot[j] is not None:
+            self.hot_hold[k] = (self.down[k], di, j, d.key)
+        else:
+            self.hot_hold.pop(k, None)
+            self.hot_cue(d, j)
+
+    def hot_tick(self, now):
+        for k, (t0, di, j, key) in list(self.hot_hold.items()):
+            d = self.decks[di]
+            shift = "leftshift" in self.down or "rightshift" in self.down
+            if self.down.get(k) != t0 or d.key != key or (not shift and now - t0 >= HOT_TAP):
+                del self.hot_hold[k]
+            elif shift and now - t0 >= HOT_HOLD:
+                del self.hot_hold[k]
+                self.hot_cue(d, j, True)
+
+    def load_hot(self, d):
+        v = self.cfg.get("tracks", {}).get(d.key, {}).get("hot")
+        v = v if isinstance(v, list) else []
+        hot = [None] * 4
+        for j, x in enumerate(v[:4]):
+            if isinstance(x, (int, float)) and 0.0 <= x * SR < d.n:
+                hot[j] = x * SR
+        d.hot = hot
+
+    def store_hot(self, d):
+        if not d.key:
+            return
+        t = self.track_cfg(d)
+        if any(x is not None for x in d.hot):
+            t["hot"] = [None if x is None else x / SR for x in d.hot]
+        else:
+            t.pop("hot", None)
+        self.cfg_dirty = self.cfg_dirty or time.monotonic()
+
+    def hot_cue(self, d, j, clear=False):
+        """pad j of deck d: set an empty pad, jump to a set one, or clear it"""
+        if not d.loaded:
+            return
+        name = f"{d.name} hot cue {'ABCD'[j]}"
+        if clear:
+            if d.hot[j] is not None:
+                d.hot[j] = None
+                self.store_hot(d)
+                self.pop(name + " cleared", 0.8)
+            return
+        if d.hot[j] is None:
+            d.hot[j] = max(0.0, min(d.n - 1.0, d.pos))  # exactly where it is, like CUE
+            self.store_hot(d)
+            self.pop(name + " set", 0.8)
+            return
+        live = d.playing or d.preview
+        t = self.phase_jump(d, d.hot[j]) if live else d.hot[j]
+        t = min(max(t, 0.0), d.n - 1.0)
+        if d.loop and not (d.loop[0] <= t < d.loop[1]):
+            d.loop = None
+        d.end = False
+        d.jump = t
+        if not live:
+            d.c.blip = BLIP                             # paused: hear where it landed
+        self.prefetch(d, t, 8)
+
     def loop_toggle(self, d):
         if not d.loaded:
             return
@@ -5847,11 +6901,13 @@ class App:
         p = d.pos
         s = d.floor_beat(p) if self.quant else p
         d.loop = (max(0.0, s), max(0.0, s) + d.loop_beats * d.beatlen())
+        self.loop_last = d.idx
 
     def loop_size(self, d, sign):
         i = LOOP_SIZES.index(d.loop_beats) if d.loop_beats in LOOP_SIZES else 4
         i = int(np.clip(i + sign, 0, len(LOOP_SIZES) - 1))
         d.loop_beats = LOOP_SIZES[i]
+        self.loop_last = d.idx
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
         if d.loop:
             s = d.loop[0]
@@ -5860,10 +6916,10 @@ class App:
             if d.pos >= e:
                 d.jump = s + (d.pos - s) % (e - s)
         lb = d.loop_beats
-        self.toast(f"Loop {lb:g} beats" if lb >= 1 else f"Loop 1/{round(1 / lb)} beat", 0.8)
+        self.pop(f"Loop {d.name} {lb:g} beats" if lb >= 1 else f"Loop {d.name} 1/{round(1 / lb)} beat", 0.8)
 
     def target(self, di):
-        """what deck di's -/+ keys change now"""
+        """0.3.125: the held key Del / 0 changes on deck di (loop / EQ / filter / volume), else tempo"""
         k = DECK_KEYS[di]
         for i, b in enumerate(k["bands"]):
             if b in self.down:
@@ -5876,11 +6932,51 @@ class App:
     def active(self, di=None):
         """0.3.62: the tapped control the up/down arrows adjust, (deck, what, band), or None"""
         a = self.act
+        if a is not None and time.monotonic() - a[3] > ADJ_IDLE:
+            a = self.act = None                       # 0.3.118: idle: adjust mode ends by itself
         if a is None:
             return None
         if di is not None and a[0] != di:
             return None
         return a[0], a[1], a[2]
+
+    def mvol_text(self):
+        v = MIX.mvol
+        db = f"{40 * math.log10(v):+.1f} dB" if v > 0.001 else "off"
+        return f"Master {round(v * 100)}%  {db}"
+
+    def adj_text(self, di, what, i=None):
+        """0.3.118: the pop up's name and value of the control being adjusted"""
+        if what == "mvol":
+            return self.mvol_text()
+        if what == "pvol":
+            return f"Phones volume {round(MIX.pvol * 100)}%"
+        if what == "btv":
+            v = self.btv[1]
+            return "BT volume" if v is None else f"BT volume {v}%"
+        d = self.decks[di]
+        if what == "tempo":
+            bpm = f"  {d.bpm * d.base_rate():.1f} BPM" if d.loaded and d.bpm > 0 else ""
+            return f"Tempo {d.name} {d.tempo:+.2f}%{bpm}"
+        if what == "gain":
+            return f"Deck {d.name} gain {MIX.deck_db[di]:+.1f} dB"
+        if what == "eq":
+            v = "KILL" if d.kill[i] else f"{round(d.eq[i] * 100)}%"
+            return f"EQ {('low', 'mid', 'high')[i]} {d.name} {v}"
+        if what == "filt":
+            v = "centre" if abs(d.filt) < 0.005 else f"{round(d.filt * 100):+d}%"
+            return f"Filter {d.name} {v}"
+        return f"Volume {d.name} {round(d.vol * 100)}%"
+
+    def adj_pop(self, hint=True, secs=ADJ_IDLE):
+        a = self.active()
+        if a is not None:
+            self.pop(self.adj_text(*a) + (": Del / 0" if hint else ""), secs)
+
+    def hp_lit(self, d):
+        """0.3.118: a headphone symbol: 2 (green) in phones volume mode, else cued or not"""
+        a = self.active()
+        return 2 if a is not None and a[1] == "pvol" else bool(d.pfl)
 
     def activate(self, di, what, i=None):
         self.act = [di, what, i, time.monotonic()]
@@ -5890,11 +6986,14 @@ class App:
         Active: the tap releases it. A double-tap (EQ kill, filter centre) leaves it released."""
         if self.dtap(k):
             self.act = None
+            self.toast_msg = ""
             return True
         if self.active() == (di, what, i):
             self.act = None
+            self.toast_msg = ""
         else:
             self.activate(di, what, i)
+            self.adj_pop()
         return False
 
     def dtap(self, k):
@@ -5906,28 +7005,68 @@ class App:
         self.tap_t[k] = now
         return False
 
-    def arrow(self, sign, dt=None):
-        """0.3.62: up/down on the active control (a tap: dt None, or held for dt seconds).
-        A held loop key wins: the arrows halve / double its size (and its release is then not a tap)."""
-        for di, km in enumerate(DECK_KEYS):
-            if km["loop"] in self.down:
+    def hold_adjust(self, sign, dt=None):
+        """0.3.125: Del / 0 on a held loop / EQ / filter / volume key: both decks, the first in
+        target() order for each. A held repeat never resizes a loop."""
+        hit = False
+        for di in range(len(DECK_KEYS)):
+            what, i, key = self.target(di)
+            if what == "tempo":
+                continue
+            if key:
+                self.used.add(key)                       # its release is then not a tap
+            if what == "loop":
                 if dt is None:
-                    self.used.add(km["loop"])
                     self.loop_size(self.decks[di], sign)
-                return
+            else:
+                self.adjust(di, sign, dt, (what, i, None))
+            hit = True
+        return hit
+
+    def loop_running(self, sign):
+        """0.3.125: Del / 0 with nothing held or tapped: the running loop, the one last started or
+        sized if both run"""
+        run = [di for di, d in enumerate(self.decks) if d.loop]
+        if not run:
+            return False
+        self.loop_size(self.decks[self.loop_last if self.loop_last in run else run[0]], sign)
+        return True
+
+    def del_step(self, sign, dt=None):
+        """0.3.125: Del / 0: a held loop or control key wins over the tapped control, then (0.3.139)
+        a sounding effect ("fx": the engine sweeps it), then a running loop. True when something
+        moved; a held repeat (dt) never resizes a loop"""
+        if self.hold_adjust(sign, dt):
+            return True
+        if self.active() is not None:
+            self.arrow(sign, dt)
+            return True
+        if self.fx_target() is not None:
+            return "fx" if dt is None else False
+        return dt is None and self.loop_running(sign)
+
+    def arrow(self, sign, dt=None):
+        """0.3.62: up/down on the active control (a tap: dt None, or held for dt seconds)"""
         a = self.active()
         if a is None:
             if dt is None:
                 self.toast("Tap an EQ, filter or volume key first", 1.2)   # (the arrows only; F / X are deck keys then)
             return
         di, what, i = a
+        self.act[3] = time.monotonic()
+        if what == "btv":
+            self.btv_adj(sign, dt)
+            return
         if what == "mvol":
             self.mvol_step(sign, dt)
+            return
+        if what == "pvol":
+            self.pvol_step(sign, dt)
             return
         if what == "loop" and dt is not None:
             return
         self.adjust(di, sign, dt, (what, i, None))
-        self.act[3] = time.monotonic()
+        self.adj_pop(False, 0.8)
 
     def adjust(self, di, sign, dt=None, tgt=None):
         """-/+ on deck di: a tap (dt None) or held for dt seconds"""
@@ -5935,9 +7074,8 @@ class App:
         what, i, held = tgt or self.target(di)
         if held:
             self.used.add(held)
-        shift = "leftshift" in self.down
         if what == "tempo":
-            step = (0.01 if shift else 0.05) if dt is None else 1.0 * dt
+            step = PITCH_STEPS[self.pstep_i] if dt is None else 1.0 * dt
             self.set_tempo(d, d.tempo + sign * step)
         elif what == "eq":
             d.kill[i] = False
@@ -5952,19 +7090,59 @@ class App:
             d.filt = float(np.clip(v, -1, 1))
         elif what == "vol":
             d.vol = float(np.clip(d.vol + sign * (0.05 if dt is None else 1.0 * dt), 0, 1))
-        elif what == "loop" and dt is None:
-            self.loop_size(d, sign)
         elif what == "gain":
             self.gain_step(di, sign * (0.5 if dt is None else 6.0 * dt))
+        if what != "loop":
+            self.pop(self.adj_text(di, what, i), 0.8)
+
+    def fx_cycle(self, di):
+        """0.3.135: Shift+5 / 6: off, JET, ZIP, WAH"""
+        d = self.decks[di]
+        if not d.loaded:
+            self.toast(f"Deck {d.name}: load a track first", 1.0)
+            return
+        d.c.fx = (d.c.fx + 1) % len(FX_NAMES)
+        self.fx_last = di                        # Del / 0 sweep the deck changed last
+        self.fx_dirs()
+        self.pop(f"Effect {d.name}: {FX_NAMES[d.c.fx] or 'off'}", 1.0)
+
+    def fx_sweeps(self, d):
+        """Del / 0 can sweep the effect: it is on and the deck is heard"""
+        return bool(d.loaded and d.c.fx and (d.playing or d.preview))
+
+    def wind(self, d, samples):
+        """0.3.139: move a playing deck, stopping a second short of the end"""
+        base = d.jump if d.c.jump_req else d.pos     # a jump the audio has not taken yet
+        end = max(0.0, d.n - 1.0 - SR)
+        if samples > 0:
+            end = max(end, base)                     # never back from inside the last second
+            d.jump = min(end, base + samples)
+        else:
+            d.jump = max(0.0, base + samples)
+
+    def fx_target(self):
+        """0.3.139: the deck Del / 0 sweep: the effect changed last if that deck is heard"""
+        live = [i for i, d in enumerate(self.decks) if self.fx_sweeps(d)]
+        if not live:
+            return None
+        return self.fx_last if self.fx_last in live else live[0]
+
+    def fx_dirs(self):
+        self.fx_swp.intersection_update(self.down)
+        t = self.fx_target() if self.mode == "mix" else None
+        sign = ("backspace" in self.fx_swp) - ("0" in self.fx_swp)
+        for i, d in enumerate(self.decks):
+            d.c.fx_dir = sign if i == t else 0
+
+    def nudge_pop(self, d, sign):
+        what = "Nudge" if d.playing else "Search"
+        self.pop(f"{what} {d.name} {'forward' if sign > 0 else 'back'}", 0.8)
 
     def nudge_key(self, d, sign, press):
         if not d.loaded:
             return
-        if "leftshift" in self.down:
-            if press:
-                d.grid0 += sign * 0.005
-                self.store_cues(d)
-            return
+        if press:
+            self.nudge_pop(d, sign)
         if d.playing:
             if press:
                 d.nudge_sign, d.nudge_t0 = sign, time.monotonic()
@@ -5974,9 +7152,6 @@ class App:
         elif press:                                 # 0.3.36: paused tap = 1/32 beat (~15 ms), for placing a cue
             d.jump = max(0.0, min(d.n - 1.0, d.pos + sign * d.beatlen() / 32))
             d.c.blip = BLIP                         # 0.3.56: and play a moment of it (CDJ pause sound)
-
-    def ctrl(self):
-        return "leftctrl" in self.down or "rightctrl" in self.down
 
     def seek(self, d, beats):
         """fast forward / rewind by whole beats, so the phase (and a synced mix) stays in time"""
@@ -6001,9 +7176,15 @@ class App:
     def xf_move(self, sign, dt=None):
         self.cancel_auto()
         self.eng.xf = float(np.clip(self.eng.xf + sign * (0.05 if dt is None else 1.6 * dt), 0, 1))
+        self.xf_pop()
+
+    def xf_pop(self):
+        v = self.eng.xf - 0.5
+        t = "centre" if abs(v) < 0.005 else f"{'B' if v > 0 else 'A'} {round(abs(v) * 200)}%"
+        self.pop("Crossfader " + t, 0.8)
 
     def auto_mix(self):
-        """space: mix from the deck you hear to the other one along AUTO_PLAN (96 bars, fewer if the track ends
+        """space: mix from the deck you hear to the other one along the active preset (fewer bars if the track ends
         first). The incoming deck starts on the next bar (from where it is cued; lined up to the bar only if
         its SYNC is on, which space never turns on); the crossfader follows the plan from where it is (never
         back); at the end the old deck stops and the new one is the master. 0.3.35: the EQ is never touched."""
@@ -6026,7 +7207,8 @@ class App:
             self.toast("Load the other deck first")
             return
         left = int((o.n - o.pos) / o.beatlen()) // 4 * 4           # whole bars left on the outgoing track
-        beats = min(AUTO_BARS * 4, max(16, left))
+        plan = self.am_plan()                                       # 0.3.134: this run keeps it
+        beats = min(sum(b for b, _ in plan) * 4, max(16, left))
         if i.sync and self.eng.master != o.idx:  # 0.3.34: space never turns SYNC on
             r = o.bpm * o.base_rate() / i.bpm
             i.sync_mult = min((0.5, 1.0, 2.0), key=lambda m: abs(math.log(r * m)))
@@ -6036,8 +7218,8 @@ class App:
             i.sync, i.snap = True, True
         x1 = 1.0 if o.idx == 0 else 0.0
         c = min(max(abs(xf - (1 - x1)), 0.0), 1.0)             # how far across it already is
-        f0 = plan_find(c) if c > 0.001 else 0.0
-        self.auto = dict(o=o, i=i, x0=xf, x1=x1, c=c, f0=f0, beats=beats, b0=None, bar=None, f=f0)
+        f0 = plan_find(c, plan) if c > 0.001 else 0.0
+        self.auto = dict(o=o, i=i, x0=xf, x1=x1, c=c, f0=f0, beats=beats, b0=None, bar=None, f=f0, plan=plan)
         if i.playing:                                           # already in the mix: the plan starts now
             self.auto["b0"] = o.beat(o.pos)
 
@@ -6068,7 +7250,7 @@ class App:
         f = min(max(a["f0"] + (b - a["b0"]) / a["beats"], 0.0), 1.0)
         a["f"] = f
         xs = 1 - a["x1"]
-        self.eng.xf = xs + (a["x1"] - xs) * max(a["c"], plan_at(f))
+        self.eng.xf = xs + (a["x1"] - xs) * max(a["c"], plan_at(f, a["plan"]))
         if f >= 1.0 or not o.playing:
             o.playing = False
             self.cancel_auto()
@@ -6077,8 +7259,20 @@ class App:
             self.eng.master = i.idx
 
     # -- keys
+    def mixing_keys(self):
+        return self.mode == "mix" and self.edit is None and self.quit_ask is None and self.popup is None \
+            and self.video_play is None
+
     def key(self, k, v):
         self.key_last = time.monotonic()
+        if v == 1:                                    # 0.3.139: remapped on the mixer; repeat, release match
+            to = km_load(self.cfg.get("keymap")).get(k, k) if self.mixing_keys() else k
+            self.phys[k] = to
+            k = to
+        elif v == 0:
+            k = self.phys.pop(k, k)
+        else:
+            k = self.phys.get(k, k)
         if v == 1:
             self.down[k] = time.monotonic()
         elif v == 0:
@@ -6124,7 +7318,9 @@ class App:
         if self.mode == "menu":
             if v and self.edit is not None:
                 self.edit_key(k)
-            elif v == 1 or (v == 2 and k in ("up", "down", "f", "x", "left", "right")):
+            elif v == 1 or (v == 2 and (k in ("up", "down", "f", "x", "left", "right")
+                    or self.geq_ui and k in ("backspace", "0")
+                    or self.am_ui == "edit" and k in ("backspace", "0", "z", "c"))):
                 self.menu_key(k)
             return
         if self.mode == "help":
@@ -6133,23 +7329,41 @@ class App:
             return
         if v == 2:
             return                                    # holds are handled per frame
-        if k in ("backspace", "p"):                   # 0.3.66: Del up / P down on the active control
-            if v == 1 and self.active() is not None:
-                self.fx_keys.add(k)
-                self.arrow(1 if k == "backspace" else -1)
-                return
+        shift = "leftshift" in self.down or "rightshift" in self.down
+        if k in ("backspace", "0"):                   # 0.3.125: Del up / 0 down: a held key wins, then active, loop
             if v == 0 and k in self.fx_keys:
                 self.fx_keys.discard(k)
                 return
-        shift = "leftshift" in self.down
+            if v == 0 and k in self.fx_swp:
+                self.fx_dirs()
+                return
+            if v == 1 and not (k == "0" and shift):
+                r = self.del_step(1 if k == "backspace" else -1)
+                if r == "fx":
+                    self.fx_swp.add(k)
+                    d = self.decks[self.fx_target()]
+                    self.pop(f"{FX_NAMES[d.c.fx]} {d.name} sweep {'up' if k == 'backspace' else 'down'}", 0.8)
+                    self.fx_dirs()
+                elif r:
+                    self.fx_keys.add(k)
+                return
+        if FX_ON and k in FX_SEL:                    # 0.3.135: Shift+5 / 6: the effect
+            if v == 1 and shift:
+                self.fx_sel_held.add(k)
+                self.fx_cycle(FX_SEL[k])
+                return
+            if v == 0 and k in self.fx_sel_held:
+                self.fx_sel_held.discard(k)
+                return
+            self.fx_sel_held.discard(k)
+        if k in HOT_KEYS and (shift or k in self.hot_hold):
+            self.hot_key(k, v)
+            return
         for di, km in enumerate(DECK_KEYS):
             d = self.decks[di]
             if k == km["cue"]:
                 if v == 1:
-                    if shift:
-                        self.toggle_cue_deck(di)     # legacy alias; 1 / 2 are the main buttons
-                    else:
-                        self.cue_down(d)
+                    self.cue_down(d)
                 else:
                     self.cue_up(d)
                 return
@@ -6159,32 +7373,28 @@ class App:
                 return
             if k == km["sync"]:
                 if v == 1:
-                    if shift:
-                        d.sync = False
-                        d.tempo = 0.0
-                    else:
-                        self.do_sync(d)
+                    self.do_sync(d)
+                    if d.loaded and self.other(d).loaded:
+                        self.pop(f"Sync {d.name} {'on' if d.sync else 'off'}", 1.0)
                 return
             if k == km["loop"]:
                 if v == 0 and k not in self.used:
-                    if shift:
-                        self.loop_size(d, 1 if d.loop_beats < 32 else -7)
-                    else:
-                        self.loop_toggle(d)
+                    self.loop_toggle(d)
+                    if d.loaded:
+                        self.pop(f"Loop {d.name} {f'on: {d.loop_beats:g} beats' if d.loop else 'off'}", 1.0)
                 self.used.discard(k)
                 return
             if k in (km["minus"], km["plus"]):
-                if v == 1:
-                    self.adjust(di, -1 if k == km["minus"] else 1)
+                if v == 1:                              # 0.3.125: tempo always, whatever else is held
+                    self.adjust(di, -1 if k == km["minus"] else 1, None, ("tempo", None, None))
                 return
             if k in km["bands"]:
                 i = km["bands"].index(k)
                 if v == 0:
                     if k not in self.used:
-                        if shift:
-                            d.eq[i], d.kill[i] = 0.5, False
-                        elif self.tap_ctl(k, di, "eq", i):
+                        if self.tap_ctl(k, di, "eq", i):
                             d.kill[i] = not d.kill[i]
+                            self.pop(self.adj_text(di, "eq", i), 1.0)
                     self.used.discard(k)
                 return
             if k == km["filt"]:
@@ -6192,41 +7402,51 @@ class App:
                     if k not in self.used:
                         if self.tap_ctl(k, di, "filt"):
                             d.filt = 0.0
+                            self.pop(self.adj_text(di, "filt"), 1.0)
                     self.used.discard(k)
                 return
             if k == km["vol"]:
                 if v == 0:
                     if k not in self.used:
-                        if not shift:
-                            self.tap_ctl(k, di, "vol")
-                        elif self.tap_ctl(k, di, "gain"):       # double-tap: back to 0
-                            self.gain_step(di, None)
+                        self.tap_ctl(k, di, "vol")
                     self.used.discard(k)
                 return
             if k in (km["nback"], km["nfwd"]):
                 s = -1 if k == km["nback"] else 1
-                if self.ctrl() or k in self.used:
-                    if v == 1:
-                        self.used.add(k)              # this press is a search, not a nudge
-                        self.seek_acc[di] = 0.0
-                        self.seek(d, 4 * s)
-                    elif v == 0:
-                        self.used.discard(k)
+                if v == 1 and shift and d.loaded and (d.playing or d.preview):
+                    self.ffw.add(k)                  # 0.3.139: one beat now, held: winds on
+                    d.nudge, d.nudge_sign = 0.0, 0
+                    self.wind(d, s * d.beatlen())
+                    self.pop(f"{'Forward' if s > 0 else 'Rewind'} {d.name}", 0.8)
                     return
+                if k in self.ffw:
+                    self.ffw.discard(k)
+                    if v == 0:
+                        return
                 self.nudge_key(d, s, v == 1)
                 return
-        if k in ("up", "down"):                      # 0.3.62: the tapped control (holds: held())
-            if v == 1:
-                self.arrow(1 if k == "up" else -1)
-            return
         if k in ("8", "9"):                          # 0.3.94: a deck's gain (tap, then Del / P)
             di = int(k == "9")
             if v == 1 and self.tap_ctl(k, di, "gain"):
-                self.gain_step(di, None)                 # double-tap: 0 dB
+                self.gain_step(di, None)                 # double-tap: GAIN_DEF
             return
-        if k == "0":                                 # 0.3.66: the master level knob (tap, then Del / P)
+        if k == "7":                                 # 0.3.120: the master level knob (tap, then Del / 0)
             if v == 1:
                 self.tap_ctl(k, 2, "mvol")
+            return
+        if k == "4":                                 # 0.3.116: the phones volume (tap, then Del / P)
+            if v == 1:
+                self.tap_ctl(k, 2, "pvol")
+            return
+        if k in ("leftctrl", "rightctrl"):           # 0.3.120: the BT speaker volume (tap, then Del / P)
+            if v == 1:
+                if not self.bt_on:
+                    self.toast("Bluetooth is off", 1.5)
+                else:
+                    self.tap_ctl(k, 2, "btv")
+                    if self.active() is not None:
+                        self.btv_acc = 0.0
+                        self.btv_refresh()
             return
         if k in ("1", "2", "3") and v == 1:         # dedicated headphone cue buttons
             if k == "1":
@@ -6238,25 +7458,29 @@ class App:
             return
         if k in ("minus", "equal") and v in (1, 2):           # headphone volume (held: repeats)
             self.phones_vol(1 if k == "equal" else -1)
-            self.toast(f"Phones volume {round(MIX.pvol * 100)}%", 1.0)
+            self.pop(f"Phones volume {round(MIX.pvol * 100)}%", 1.0)
             return
         if v != 1:
             return
-        if k == "v":
+        if k in ("v", "b") and shift:             # 0.3.132: all the way to deck A / B
+            self.cancel_auto()
+            self.eng.xf = 0.0 if k == "v" else 1.0
+            self.xf_jumped[k] = self.down.get(k)  # this press never slides the fader afterwards
+            self.xf_pop()
+        elif k == "v":
             self.xf_move(-1)
         elif k == "b":
             self.xf_move(1)
         elif k == "c":
             self.cancel_auto()
             self.eng.xf = 0.5
+            self.xf_pop()
         elif k == "space":
-            if "leftshift" in self.down:
-                self.toggle_cue_mst()
-            else:
-                self.auto_mix()
+            self.auto_mix()
         elif k == "leftalt":
             self.zoom = (self.zoom + 1) % len(ZOOMS)
-            self.toast(f"Zoom {ZOOMS[self.zoom]} px/s", 0.8)
+            self.cfg_dirty = time.monotonic()
+            self.pop(f"Zoom {ZOOMS[self.zoom]} px/s", 0.8)
         elif k == "tab":
             self.mode = "lib"
             self.list_dir()
@@ -6280,6 +7504,8 @@ class App:
     def held(self, dt):
         """smooth changes for keys held past HOLD"""
         now = time.monotonic()
+        self.hot_tick(now)
+        self.fx_dirs()                           # 0.3.135: follows play / pause / screen changes
         for d in self.decks:                    # 0.3.101: ease a held nudge from 1.2% to 2.5% in 0.8 s
             if d.nudge_sign and d.playing:
                 t = min(1.0, max(0.0, (now - d.nudge_t0) / NUDGE_RAMP))
@@ -6310,28 +7536,28 @@ class App:
                 continue                            # handled above, never a deck/menu action
             if self.mode in ("menu", "help"):
                 continue                            # 0.3.104: x held in the menu searched deck A
-            if k in self.fx_keys:                   # 0.3.65: held F / X on the active control
+            if k in self.fx_swp:                    # 0.3.139: the engine does the sweep
+                continue
+            if k in self.fx_keys:                   # 0.3.65 / 0.3.125: Del / 0 held on a control
                 if self.mode == "mix":
-                    self.arrow(1 if k == "backspace" else -1, dt)
+                    self.del_step(1 if k == "backspace" else -1, dt)
                 continue
             for di, km in enumerate(DECK_KEYS):
-                if k in (km["minus"], km["plus"]):
-                    if self.target(di)[0] != "loop":
-                        self.adjust(di, -1 if k == km["minus"] else 1, dt)
-                elif k in (km["nback"], km["nfwd"]) and k in self.used:
-                    # held search: keeps accelerating the longer it is held, in whole-beat jumps
-                    s = -1 if k == km["nback"] else 1
-                    age = max(0.0, now - t0 - HOLD)
-                    rate = min(256.0, 16.0 + 120.0 * age)  # 0.3.36: 16 beats/s -> 136 at 1 s -> 256 at 2 s
-                    self.seek_acc[di] += s * rate * self.search_tick(k, t0, now, dt)
-                    whole = int(self.seek_acc[di])
-                    if whole:
-                        self.seek_acc[di] -= whole
-                        self.seek(self.decks[di], whole)
+                if k in (km["minus"], km["plus"]):  # 0.3.125: tempo always, whatever else is held
+                    self.adjust(di, -1 if k == km["minus"] else 1, dt, ("tempo", None, None))
                 elif k in (km["nback"], km["nfwd"]):
                     d = self.decks[di]
+                    if k in self.ffw:                # 0.3.139: 8 beats/s, 128 after 4 s
+                        if d.loaded and (d.playing or d.preview):
+                            rate = min(128.0, 8.0 + 30.0 * max(0.0, now - t0 - HOLD))
+                            step = self.search_tick(k, t0, now, dt)
+                            if step:
+                                self.wind(d, (-1 if k == km["nback"] else 1) * rate * d.beatlen() * step)
+                        continue
+                    if d.loaded:
+                        self.nudge_pop(d, -1 if k == km["nback"] else 1)
                     # 0.3.37: while playing, a held key stays a pitch bend (no search)
-                    if d.loaded and not d.playing and "leftshift" not in self.down:
+                    if d.loaded and not d.playing:
                         s = -1 if k == km["nback"] else 1
                         age = max(0.0, now - t0 - HOLD)
                         rate = min(256.0, 4.0 + 30.0 * age)   # 0.3.63 paused: 4 beats/s, 34 at 1 s, 64 at 2 s, 256 at 8.4 s (was 120/s)
@@ -6340,8 +7566,8 @@ class App:
                             base = d.jump if d.c.jump_req else d.pos   # a jump the audio has not taken yet
                             d.jump = max(0.0, min(d.n - 1.0, base + s * rate * d.beatlen() * step))
                             d.c.blip = BLIP             # 0.3.56: a search stutters like a CDJ's
-            if k in ("up", "down") and self.mode == "mix":
-                self.arrow(1 if k == "up" else -1, dt)
+            if k in ("v", "b") and self.xf_jumped.get(k) == t0:
+                continue
             if k == "v":
                 self.xf_move(-1, dt)
             elif k == "b":
@@ -6384,6 +7610,14 @@ class App:
             self.lib_show()
         elif k in ("tab",):
             self.mode = "mix"
+        elif k == "space" and not self.rec_view:
+            if "leftshift" in self.down:
+                self.tags.clear()
+                self.toast("Ticks cleared", 1.0)
+            elif n:
+                self.tag_toggle()
+        elif k == "s" and not self.rec_view:
+            self.copy_key()
         elif k in ("esc", "backspace"):
             if self.rec_view or self.net_path is not None or self.rb or not self.at_top():
                 self.go_up()
@@ -6392,10 +7626,12 @@ class App:
         elif k == "b":
             if "leftshift" in self.down:                # keep the old sort, now on shift+b
                 self.sort_bpm = not self.sort_bpm
+                self.cfg_dirty = time.monotonic()
                 self.list_dir()
                 self.toast("Sorted by BPM" if self.sort_bpm else "Sorted by name", 0.8)
             else:
                 self.browse_mode = (self.browse_mode + 1) % len(MODES)
+                self.cfg_dirty = time.monotonic()
                 self.build_flat()
                 self.list_dir()
                 self.toast("View " + MODES[self.browse_mode], 0.8)
@@ -6550,7 +7786,72 @@ class App:
         elif k in ("esc", "tab", "backspace"):
             self.mode = "menu"                      # self.menu / menu_i still point at Keys help
 
+    def km_key(self, k):
+        """f/x pick, enter then the new key, esc back / cancel"""
+        n = len(KM_ACTIONS) + 1                       # row 0: reset
+        if self.km_wait:
+            if k in KM_FIXED:
+                return
+            self.km_wait = False
+            if k != "esc":
+                self.cfg["keymap"] = km_assign(km_load(self.cfg.get("keymap")), KM_ACTIONS[self.km_i - 1][0], k)
+                self.save_cfg()
+        elif k in ("up", "f"):
+            self.km_i = (self.km_i - 1) % n
+        elif k in ("down", "x"):
+            self.km_i = (self.km_i + 1) % n
+        elif k in ("enter", "space"):
+            if self.km_i:
+                self.km_wait = True
+            else:
+                self.cfg["keymap"] = {}
+                self.save_cfg()
+                self.toast("Keys reset", 1.2)
+        elif k in ("esc", "tab", "backspace"):
+            self.km_ui = False
+
+    def draw_km(self, dr):
+        def lcd(x, y, t, col, cols):
+            dm_text(dr, x, y, t[:cols], cols, col)
+
+        table = km_load(self.cfg.get("keymap"))
+        n, rows = len(KM_ACTIONS) + 1, 8
+        dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
+        dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
+        lcd(4, 3, "REMAP KEYS", DECK_COL[0], 10)
+        lcd(70, 3, "mixer only", DIM, 10)
+        pos = f"{self.km_i + 1}/{n}"
+        lcd(W - 3 - len(pos) * 6, 3, pos, DIM, len(pos))
+        top = max(0, min(self.km_i - rows // 2, n - rows))
+        for r in range(rows):
+            i, y = top + r, 16 + r * 16
+            sel = i == self.km_i
+            if sel:
+                dr.rectangle((0, y, W - 1, y + 15), fill=(36, 52, 86))
+            col = (255, 255, 255) if sel else (170, 200, 225)
+            if not i:
+                lcd(4, y + 3, "Reset all keys", col, 26)
+                continue
+            action, label = KM_ACTIONS[i - 1]
+            key = km_key_of(table, action)
+            text = "press a key" if sel and self.km_wait else KM_NAMES.get(key, key.upper())
+            lcd(4, y + 3, label, col, 26)
+            lcd(220, y + 3, text, (255, 255, 255) if key != action else CUE_COL, 15)
+        y = H - 24
+        dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+        lcd(4, y + 2, "Press the new key" if self.km_wait else "f/x pick  enter change", TXT, 52)
+        lcd(4, y + 13, "esc cancels" if self.km_wait else "keys swap places  esc back", DIM, 52)
+
     def menu_key(self, k):
+        if self.km_ui:
+            self.km_key(k)
+            return
+        if self.am_ui:
+            self.am_key(k)
+            return
+        if self.geq_ui:
+            self.geq_key(k)
+            return
         if self.ask is not None:
             self.ask_key(k)
             return
@@ -6601,6 +7902,11 @@ class App:
                 self.btc_step(-1 if k in ("left", "z") else 1)
             elif m == "Back":
                 self.menu_back(menu_group(self.menu))
+            elif m == "Equaliser":
+                self.geq_ui = True
+            elif m == "Auto mix":
+                self.am_ui, self.am_i = "list", self.cfg["automix_i"]
+                self.am_del = (-1, 0.0)
             elif m in AUDIO_ITEMS:
                 self.audio_menu_key(m, k)
             elif m == "Network":
@@ -6648,6 +7954,9 @@ class App:
                 self.toast("Sound thread priority: set by the system", 2.5)
             elif m == "File server":
                 self.toast("Stopping it needs admin rights", 2.5)
+            elif m == "Pop ups":
+                self.cfg["popups"] = not self.cfg.get("popups", True)
+                self.toast_msg = ""
             elif m == "Split cue":
                 self.eng.split = not self.eng.split
             elif m == "Quantize":
@@ -6674,17 +7983,25 @@ class App:
                 self.rb_priority = RB_PRIORITIES[(i + 1) % len(RB_PRIORITIES)]
             elif m == "Tempo range":
                 self.range_i = (self.range_i + 1) % len(RANGES)
+            elif m == "Pitch step":
+                self.pstep_i = (self.pstep_i + (-1 if k in ("left", "z") else 1)) % len(PITCH_STEPS)
             elif m == "Waveform zoom":
                 self.zoom = (self.zoom + 1) % len(ZOOMS)
             elif m == "Look":
                 self.look = (self.look + (-1 if k in ("left", "z") else 1)) % len(LOOKS)
-                set_look(self.look)
+                self.set_colours()
                 self.bg = self.make_bg()
                 for d in self.decks:
                     if d.ov is not None:
                         d.ov = self.colour_ov(d.ov[2])
             elif m == "View":
                 self.view = (self.view + (-1 if k in ("left", "z") else 1)) % len(VIEWS)
+                self.set_colours()
+                self.bg = self.make_bg()
+            elif m == "Colours":
+                v = self.view
+                self.cols[v] = (self.cols[v] + (-1 if k in ("left", "z") else 1)) % len(SCHEMES[v])
+                self.set_colours()
                 self.bg = self.make_bg()
             elif m == "Waveform colours":
                 self.wpal = (self.wpal + (-1 if k in ("left", "z") else 1)) % len(WAVE_PALS)
@@ -6700,11 +8017,14 @@ class App:
                     self.jobs.bulk_start(MUSIC)
             elif m == "Dropouts":
                 self.toast(self.drops.last or "No dropouts since start", 3.0)
+            elif m == "Remap keys":
+                self.km_ui, self.km_i, self.km_wait = True, 0, False
             elif m == "Keys help":
                 self.mode, self.help_i = "help", 0
                 self.help_row = self.help_top = 0
             elif m == "Quit":
-                if self.vid.saving:              # 0.3.101: a quit from the menu asks first
+                # 0.3.101 / 0.3.124: a quit from the menu asks first while saving or playing
+                if self.vid.saving or any(d.playing for d in self.decks):
                     self.quit_ask = 0            # default = keep open
                 else:
                     self.run = False
@@ -6731,10 +8051,290 @@ class App:
     def speaker_apply(self):
         MIX.spk_hp, MIX.spk_lo, MIX.spk_hi = SPEAKERS[self.cfg["speaker"]]
 
+    # -- 0.3.134 esc > Mixing > Auto mix
+    def am_plan(self):
+        """the active preset as plan_at's ((bars, 0..1 across), ...)"""
+        return tuple((b, p / 100) for b, p in self.cfg["automix"][self.cfg["automix_i"]]["steps"])
+
+    def am_key(self, k):
+        (self.am_list_key if self.am_ui == "list" else self.am_edit_key)(k)
+
+    def am_list_key(self, k):
+        """f/x pick, enter use, e edit, n new, r rename, d twice delete, esc back"""
+        ps = self.cfg["automix"]
+        i = self.am_i
+        if k != "d":
+            self.am_del = (-1, 0.0)
+        if k in ("up", "f"):
+            self.am_i = (i - 1) % len(ps)
+        elif k in ("down", "x"):
+            self.am_i = (i + 1) % len(ps)
+        elif k in ("enter", "space"):
+            self.cfg["automix_i"] = i
+            self.save_cfg()
+        elif k == "e":
+            self.am_ui, self.am_step = "edit", 0
+        elif k == "n":
+            if len(ps) >= AM_PRESETS:
+                self.toast(f"{AM_PRESETS} presets is the most", 2.0)
+                return
+            base = ps[i]["name"][:AM_NAME - 5] + " copy"
+            ps.append({"name": am_unique(base, [p["name"] for p in ps]),
+                       "steps": [list(x) for x in ps[i]["steps"]]})
+            self.am_i = len(ps) - 1
+            self.save_cfg()
+        elif k == "r":
+            self.edit = ["Preset", ps[i]["name"]]
+        elif k == "d":
+            now = time.monotonic()
+            if len(ps) == 1:
+                self.toast("The last preset stays", 2.0)
+            elif self.am_del[0] == i and now - self.am_del[1] < 2.0:
+                act = self.cfg["automix_i"]
+                del ps[i]
+                self.cfg["automix_i"] = min(act - 1 if i < act else act, len(ps) - 1)
+                self.am_i = min(i, len(ps) - 1)
+                self.am_del = (-1, 0.0)
+                self.toast_msg = ""
+                self.save_cfg()
+            else:
+                self.am_del = (i, now)
+                self.toast("D again: delete this preset", 2.0)
+        elif k in ("esc", "tab", "backspace"):
+            self.am_ui = None
+
+    def am_edit_key(self, k):
+        """f/x step, z/c bars, del/0 position (shift: 1 %), n add, d delete, esc back"""
+        st = self.cfg["automix"][self.am_i]["steps"]
+        j = self.am_step = min(self.am_step, len(st) - 1)
+        if k in ("up", "f"):
+            self.am_step = (j - 1) % len(st)
+            return
+        if k in ("down", "x"):
+            self.am_step = (j + 1) % len(st)
+            return
+        if k in ("left", "z", "right", "c"):
+            st[j][0] = min(AM_BARS, max(1, st[j][0] + (-1 if k in ("left", "z") else 1)))
+        elif k in ("backspace", "0"):
+            if j == len(st) - 1:
+                self.toast("The last step ends at 100%", 2.0)
+                return
+            d = 1 if "leftshift" in self.down or "rightshift" in self.down else 5
+            v = st[j][1] + (d if k == "backspace" else -d)
+            st[j][1] = min(st[j + 1][1], max(st[j - 1][1] if j else 0, v))     # never backwards
+        elif k == "n":
+            if len(st) >= AM_STEPS:
+                self.toast(f"{AM_STEPS} steps is the most", 2.0)
+                return
+            st.insert(j + 1, list(st[j]))
+            self.am_step = j + 1
+        elif k == "d":
+            if len(st) == 1:
+                self.toast("One step is the least", 2.0)
+                return
+            del st[j]
+            st[-1][1] = 100
+            self.am_step = min(j, len(st) - 1)
+        elif k in ("esc", "tab"):
+            self.am_ui = "list"
+            self.save_cfg()
+            return
+        else:
+            return
+        self.cfg_dirty = time.monotonic()
+
+    def draw_am(self, dr):
+        ps = self.cfg["automix"]
+        i = self.am_i = min(self.am_i, len(ps) - 1)
+        listing = self.am_ui == "list"
+        dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
+        dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
+        dm_text(dr, 4, 3, "AUTO MIX", 8, DECK_COL[0])
+        st = ps[i]["steps"]
+        pos = f"{i + 1}/{len(ps)}" if listing else f"{min(self.am_step, len(st) - 1) + 1}/{len(st)}"
+        dm_text(dr, W - 3 - len(pos) * 6, 3, pos, len(pos), DIM)
+        if listing:
+            dm_text(dr, 58, 3, "presets", 7, DIM)
+            self.draw_am_list(dr, ps, i)
+            f1, f2 = "f/x pick  enter use  e edit  esc back", "n new copy  r rename  d twice: delete"
+            if self.edit is not None:
+                f1, f2 = "type a name, enter to keep, esc to cancel", ""
+        else:
+            name = self.mq_cut("am_head", i, ps[i]["name"], 35)
+            dm_text(dr, 58, 3, name, len(name), CUE_COL)
+            self.draw_am_edit(dr, st)
+            f1, f2 = "f/x step  z/c bars  del/0 position  esc back", "shift+del/0: 1%  n add step  d delete step"
+        y = H - 24
+        dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+        dm_text(dr, 4, y + 2, f1, 52, TXT)
+        dm_text(dr, 4, y + 13, f2, 52, DIM)
+
+    def draw_am_list(self, dr, ps, i):
+        rows, rh, y0, n = 8, 16, 16, len(ps)
+        top = min(max(getattr(self, "am_top", 0), i - rows + 1), i, max(0, n - rows))
+        self.am_top = top = max(0, top)
+        for r in range(min(rows, n - top)):
+            j, y = top + r, y0 + r * rh
+            sel = j == i
+            if sel:
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
+            if j == self.cfg["automix_i"]:
+                dm_text(dr, 4, y + 3, "\u2713", 1, HP_ADJ)
+            if sel and self.edit is not None:
+                cursor = "_" if int(time.monotonic() * 2) % 2 else " "
+                dr.rectangle((14, y + 1, 310, y + 14), fill=(0, 0, 0), outline=CUE_COL)
+                dm_text(dr, 16, y + 3, self.edit[1][-47:] + cursor, 48, (255, 255, 255))
+                continue
+            name = ps[j]["name"]
+            if sel:
+                name = self.mq_cut("am_row", j, name, 30)
+            elif len(name) > 30:
+                name = name[:29] + "\u2026"
+            dm_text(dr, 16, y + 3, name, 30, (255, 255, 255) if sel else (170, 200, 225))
+            st = ps[j]["steps"]
+            t = f"{len(st):2d} step{' ' if len(st) == 1 else 's'} {sum(b for b, _ in st):4d} bars"
+            dm_text(dr, W - 12 - len(t) * 6, y + 3, t, len(t), CUE_COL)
+        if top > 0:
+            dr.polygon(((W - 9, y0 + 5), (W - 5, y0 + 1), (W - 1, y0 + 5)), fill=DIM)
+        if top + rows < n:
+            yb = y0 + rows * rh
+            dr.polygon(((W - 9, yb - 6), (W - 5, yb - 2), (W - 1, yb - 6)), fill=DIM)
+
+    def draw_am_edit(self, dr, st):
+        rows, rh, y0, n = 8, 16, 16, len(st)
+        sel = self.am_step = min(self.am_step, n - 1)
+        top = min(max(getattr(self, "am_step_top", 0), sel - rows + 1), sel, max(0, n - rows))
+        self.am_step_top = top = max(0, top)
+        for r in range(min(rows, n - top)):
+            j, y = top + r, y0 + r * rh
+            if j == sel:
+                dr.rectangle((0, y, 106, y + rh - 1), fill=(36, 52, 86))
+            t = f"{j + 1:2d} {st[j][0]:3d} bar{' ' if st[j][0] == 1 else 's'} {st[j][1]:3d}%"
+            dm_text(dr, 4, y + 3, t, 16, (255, 255, 255) if j == sel else (170, 200, 225))
+        x0, x1, ya, yb = 138, 312, 24, 118                 # the graph: bars across, 0..100 % up
+        for t, y in (("100%", ya), (" 50%", (ya + yb) // 2), ("  0%", yb)):
+            dm_text(dr, 112, y - 3, t, 4, DIM)
+            dr.rectangle((x0, y, x1, y), fill=PANEL)
+        total = sum(b for b, _ in st)
+        j, t0, p0, prev = 0, 0, 0, yb
+        for x in range(x0, x1 + 1):
+            t = (x - x0) * total / (x1 - x0)
+            while j < n - 1 and t > t0 + st[j][0]:
+                t0, p0, j = t0 + st[j][0], st[j][1], j + 1
+            p = p0 + (st[j][1] - p0) * min(1.0, (t - t0) / st[j][0])
+            y = int(round(yb - (yb - ya) * p / 100))
+            dr.rectangle((x, min(y, prev), x, max(y, prev) + 1),
+                         fill=CUE_COL if j == sel else DECK_COL[0])
+            prev = y
+        a = sum(b for b, _ in st[:sel])                    # the selected step, under the graph
+        xa, xb = (x0 + (x1 - x0) * v // total for v in (a, a + st[sel][0]))
+        dr.rectangle((xa, yb + 5, max(xa + 1, xb), yb + 6), fill=CUE_COL)
+        t = f"total {total} bars"
+        dm_text(dr, (x0 + x1 - len(t) * 6) // 2, 133, t, len(t), TXT)
+
+    def geq_names(self):
+        """the cycle: ten presets, then Custom once a hand-edited curve exists"""
+        return list(EQ_PRESETS) + ([EQ_CUSTOM] if "geq_user" in self.cfg else [])
+
+    def geq_select(self, name):
+        """apply a named preset (or the saved Custom curve), remember it, and save"""
+        self.cfg["geq"] = list(EQ_PRESETS[name] if name != EQ_CUSTOM else self.cfg["geq_user"])
+        self.cfg["geq_preset"] = name
+        self.cfg["geq_on"] = True
+        self.geq_apply()
+        self.save_cfg()
+
+    def geq_step(self, step):
+        names = self.geq_names()
+        name = self.cfg.get("geq_preset")
+        i = names.index(name) if name in names else 0
+        self.geq_select(names[(i + step) % len(names)])
+
+    def geq_custom(self):
+        """a hand edit names the current curve Custom; cycling back restores it"""
+        self.cfg["geq_user"] = list(self.cfg["geq"])
+        self.cfg["geq_preset"] = EQ_CUSTOM
+        self.cfg["geq_on"] = True
+
+    def geq_apply(self):
+        on = self.cfg["geq_on"]
+        for i, v in enumerate(self.cfg["geq"]):
+            MIX.geq[i] = v if on else 0
+
+    def geq_key(self, k):
+        """0.3.129: a/d preset, z/c band, f/x or del/0 gain, enter on/off, r twice flat, esc back"""
+        g = self.cfg["geq"]
+        if k == "a":
+            self.geq_step(-1)
+            return
+        if k == "d":
+            self.geq_step(1)
+            return
+        if k in ("left", "z"):
+            self.geq_i = (self.geq_i - 1) % 20
+        elif k in ("right", "c"):
+            self.geq_i = (self.geq_i + 1) % 20
+        elif k in ("up", "f", "backspace", "down", "x", "0"):
+            d = 1 if k in ("up", "f", "backspace") else -1
+            g[self.geq_i] = max(-12, min(12, g[self.geq_i] + d))
+            self.geq_custom()
+        elif k in ("enter", "space"):
+            self.cfg["geq_on"] = not self.cfg["geq_on"]
+        elif k == "r":
+            now = time.monotonic()
+            if now - self.geq_flat_t < 2.0:
+                g[:] = [0] * 20
+                self.geq_flat_t = 0.0
+                self.cfg["geq_preset"] = "Flat"   # a flat curve keeps the saved Custom one
+            else:
+                self.geq_flat_t = now
+                self.toast("R again: all bands to 0", 2.0)
+                return
+        elif k in ("esc", "tab"):
+            self.geq_ui = False
+        else:
+            return
+        self.geq_apply()
+        self.cfg_dirty = time.monotonic()
+
+    def draw_geq(self, dr):
+        on, g, i = self.cfg["geq_on"], self.cfg["geq"], self.geq_i
+        dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
+        dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
+        dm_text(dr, 4, 3, "EQUALISER", 9, DECK_COL[0])
+        dm_text(dr, 64, 3, "master", 6, DIM)
+        name = self.cfg["geq_preset"]
+        dm_text(dr, 106, 3, name, len(name), CUE_COL)
+        state = "ON " if on else "OFF"
+        dm_text(dr, W - 21, 3, state, 3, HP_ADJ if on else CUE_COL)
+        mid, half = 76, 52                       # 0 dB line, pixels for 12 dB
+        for db, y in (("+12", mid - half), ("  0", mid), ("-12", mid + half)):
+            dm_text(dr, 2, y - 3, db, 3, DIM)
+            dr.rectangle((24, y, W - 3, y), fill=PANEL)
+        for b, v in enumerate(g):
+            x = 25 + b * 14 + 4
+            y = mid - v * half // 12
+            sel = b == i
+            dr.rectangle((x + 3, mid - half, x + 4, mid + half), fill=(36, 52, 86))
+            col = (255, 255, 255) if sel else DECK_COL[0] if on else DIM
+            if v:
+                dr.rectangle((x + 1, min(y, mid), x + 6, max(y, mid)), fill=col if on else DIM)
+            dr.rectangle((x - 1, y - 1, x + 8, y + 1), fill=col)
+            if sel:
+                dr.rectangle((x - 1, mid + half + 5, x + 8, mid + half + 6), fill=CUE_COL)
+        t = f"{EQ_BANDS[i]} Hz  {g[i]:+d} dB".replace("k Hz", " kHz")
+        dm_text(dr, (W - len(t) * 6) // 2, 137, t, len(t), CUE_COL)
+        y = H - 24
+        dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+        dm_text(dr, 4, y + 2, "a/d preset  z/c band  f/x or del/0  esc back", 52, TXT)
+        dm_text(dr, 4, y + 13, "enter on/off  r twice: flat", 52, DIM)
+
     def gain_step(self, di, step):
-        """0.3.86: deck di's manual gain by step dB (None: back to 0); a new track starts at 0"""
-        v = 0.0 if step is None else min(GAIN_MAX, max(-GAIN_MAX, MIX.deck_db[di] + step))
+        """0.3.86: deck di's manual gain by step dB (None: back to GAIN_DEF); kept across tracks and sessions"""
+        v = GAIN_DEF if step is None else min(GAIN_MAX, max(-GAIN_MAX, MIX.deck_db[di] + step))
         MIX.deck_db[di] = round(v * 10) / 10
+        self.cfg["gains"][di] = round(v * 10) / 10
+        self.cfg_dirty = self.cfg_dirty or time.monotonic()
         self.toast(f"Deck {self.decks[di].name} gain {MIX.deck_db[di]:+.1f} dB", 1.0)
 
     # -- esc > Bluetooth > BT codec
@@ -6821,6 +8421,8 @@ class App:
     def audio_value(self, m):
         if m == "Speaker":
             return self.cfg["speaker"]
+        if m == "Equaliser":
+            return "Off" if not self.cfg["geq_on"] else self.cfg["geq_preset"]
         if m == "Compressor":
             return self.cfg["comp"]
         if m in COMP_ITEMS:
@@ -6844,13 +8446,15 @@ class App:
     def aud_dev(self, key):
         return next((d for d in self.aud_devs if d["key"] == key), None)
 
-    def aud_name(self, key):
+    def aud_name(self, key, full=False):
         if key in ("auto", "off"):
             return key.title()
         if self.aud["names"].get(key):
             return self.aud["names"][key]
         d = self.aud_dev(key)
-        return d["label"] if d else (key[3:] if key.startswith("bt:") else key.split(".")[-1])[:24]
+        if d:
+            return d.get("full", d["label"]) if full else d["label"]
+        return (key[3:] if key.startswith("bt:") else key.split(".")[-1])[:None if full else 24]
 
     def aud_refresh(self, apply=False):
         """read the outputs (and apply the choices) in a thread, never in the UI loop"""
@@ -7013,7 +8617,7 @@ class App:
                 self.net_changed()
             elif not self.net_job:
                 self.net_task("shares")
-        elif m == "NAS tracks":
+        elif m == "Copy to card":
             self.net["mode"] = "copy" if self.net.get("mode") == "ram" else "ram"
             self.save_cfg()
         elif m == "Copy speed":
@@ -7025,6 +8629,119 @@ class App:
             self.net_task("test")
 
     # -- esc > Bluetooth: speaker output, master-only routing (the cue stream is never touched)
+    def _ind_tag_update(self):
+        sink = self.bt.get("routed") or self.eng.master_sink or ""
+        if not sink:
+            sink = self._ind_sink or self.eng.builtin or BT.builtin_sink() or ""
+        self.ind_tag = ind_classify(sink)
+
+    def _ind_mon_busy(self):
+        return any(d.playing or d.preview for d in self.decks) or self.rec.active or \
+               self.vid.active or self.rec_arm is not None
+
+    def _ind_mon_ensure(self):
+        if self._ind_mon_stop.is_set() or sys.platform != "linux" or self.eng.test:
+            return
+        p = self._ind_mon
+        if p is not None and p.poll() is None:
+            return
+        if p is not None:
+            self._ind_mon = None
+            self._ind_mon_t = time.monotonic()
+        if time.monotonic() - self._ind_mon_t < 30.0 or self._ind_mon_busy():
+            return
+        for cmd in (["stdbuf", "-oL", "pw-metadata", "-m", "0"], ["pw-metadata", "-m", "0"]):
+            try:
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True, bufsize=1)
+                break
+            except FileNotFoundError:
+                p = None
+                continue
+            except OSError:
+                p = None
+                break
+        if p is None:
+            self._ind_mon_t = time.monotonic()
+            return
+        self._ind_mon = p
+        threading.Thread(target=self._ind_mon_loop, args=(p,), daemon=True, name="ind-mon").start()
+
+    def _ind_mon_loop(self, p):
+        try:
+            for line in p.stdout:
+                if self._ind_mon_stop.is_set():
+                    break
+                name = ind_sink_parse(line)
+                if name is None:
+                    continue
+                self._ind_sink = name
+                self._ind_mon_seen = True
+                self._ind_tag_update()
+        except Exception:
+            pass
+        finally:
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=1)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            if self._ind_mon is p:
+                self._ind_mon = None
+                self._ind_mon_t = time.monotonic()
+
+    def ind_close(self):
+        self._ind_mon_stop.set()
+        p = self._ind_mon
+        self._ind_mon = None
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=1)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def _ind_poll(self):
+        if getattr(self, "_ind_hold", False):
+            return
+        self.ind_wifi_on = ind_wifi()
+        self.ind_lan_on = ind_lan()
+        if not self._ind_mon_seen and not (self.bt.get("routed") or self.eng.master_sink):
+            now = time.monotonic()
+            busy = self._ind_mon_busy()
+            test = bool(os.environ.get("CZDJ_NULL") or getattr(self.eng, "test", False))
+            if not busy and not test and now - self._ind_sink_t >= 10.0:
+                self._ind_sink_t = now
+                d = default_sink()
+                if d:
+                    self._ind_sink = d
+        self._ind_tag_update()
+
+    def _ind_loop(self):
+        while not self._ind_mon_stop.is_set():
+            try:
+                self._ind_mon_ensure()
+                self._ind_poll()
+            except Exception:
+                pass
+            self._ind_mon_stop.wait(3.0)
+
     def bt_status_start(self, force=False):
         """refresh adapter / connected speaker / A2DP sink in a thread, never in the UI loop"""
         b = self.bt
@@ -7252,7 +8969,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def bt_route_check(self):
-        """master-only: move the CZ DJ master sink-input, never the phones/cue stream"""
+        """master-only: move the ZeroJ master sink-input, never the phones/cue stream"""
         b = self.bt
         if self.aud["master"] != "auto":         # 0.3.62: esc > Audio outputs chose the master's output
             return
@@ -7318,7 +9035,7 @@ class App:
                     if share not in s:
                         self.net["share"] = s[0]
                         self.save_cfg()
-                    self.net_msg = f"{len(s)} shares: enter / \u2190 \u2192 to pick" if len(s) > 1 else "1 share"
+                    self.net_msg = f"{len(s)} shares: enter / z c to pick" if len(s) > 1 else "1 share"
                 else:
                     self.net_msg = err or "no shares"
             else:
@@ -7432,10 +9149,10 @@ class App:
             return t
 
         dr.rounded_rectangle((x0, y0, x0 + w, y0 + h), 5, fill=(16, 16, 24), outline=DECK_COL[0])
-        dr.text((x0 + 8, y0 + 3), "FIND A NAS", font=F10B, fill=DECK_COL[0])
+        dr.text((x0 + 10, y0 + 3), "FIND A NAS", font=F10B, fill=DECK_COL[0])
         if sc["sub"]:
-            sub = fit(sc["sub"], F9, 120)
-            dr.text((x0 + w - 8 - dr.textlength(sub, font=F9), y0 + 4), sub, font=F9, fill=DIM)
+            sub = self.mq_fit("scansub", 0, dr, sc["sub"], F9, 120)
+            dr.text((x0 + w - 9 - dr.textlength(sub, font=F9), y0 + 4), sub, font=F9, fill=DIM)
         by = y0 + 18
         dr.rectangle((x0 + 10, by, x0 + w - 10, by + 3), fill=(40, 40, 52))
         if not sc["done"]:
@@ -7454,10 +9171,16 @@ class App:
                 use = ip == self.net.get("host")
                 iw = dr.textlength(ip, font=F10)
                 lab = ("\u2713 " if use else "") + (name or "(no name)")
-                lab = fit(lab, F10B if name else F10, w - 26 - iw)
+                f = F10B if name else F10
+                if top + r == i:
+                    mark = "\u2713 " if use else ""
+                    mw = dr.textlength(mark, font=f) + 1 if mark else 0
+                    lab = mark + self.mq_fit("scan", (i, ip), dr, name or "(no name)", f, w - 26 - iw - mw)
+                else:
+                    lab = fit(lab, f, w - 26 - iw)
                 dr.text((x0 + 10, yy), lab, font=F10B if name else F10,
                         fill=PLAY_COL if use else TXT if name else DIM)
-                dr.text((x0 + w - 8 - iw, yy), ip, font=F10, fill=CUE_COL)
+                dr.text((x0 + w - 9 - iw, yy), ip, font=F10, fill=CUE_COL)
             else:
                 dr.text((x0 + 10, yy), "Scan again" if what == "again" else "Back", font=F10, fill=TXT)
         yy = y0 + 30 + n * 15
@@ -7469,7 +9192,7 @@ class App:
         else:
             msg, col = (f"{nh} found: enter to use one" if nh else "None found: is the NAS on this network?"), TXT
         dr.text((x0 + 10, yy), fit(msg, F9, w - 20), font=F9, fill=col)
-        dr.text((x0 + 10, yy + 12), "File servers (SMB) only; nothing is logged in to", font=F9, fill=DIM)
+        dr.text((x0 + 10, yy + 12), "SMB file servers only; no logins", font=F9, fill=DIM)
 
     def net_changed(self):
         self.net_msg = ""
@@ -7559,6 +9282,12 @@ class App:
             self.edit = None
         elif k == "enter":
             self.edit = None
+            if f == "Preset":                      # 0.3.134: empty keeps the old name
+                ps, t = self.cfg["automix"], t.strip()
+                if t:
+                    ps[self.am_i]["name"] = am_unique(t, [p["name"] for j, p in enumerate(ps) if j != self.am_i])
+                    self.save_cfg()
+                return
             if f == "MixName":
                 self.rename_mix(self.rename_from or "", t)
                 self.rename_from = None
@@ -7614,7 +9343,7 @@ class App:
         MIX.mvol = min(1.0, max(0.0, MIX.mvol + sign * (0.05 if dt is None else 0.25 * dt)))
         if dt is None:
             MIX.mvol = round(MIX.mvol * 20) / 20
-        self.toast(f"Master {round(MIX.mvol * 100)}%", 0.8)
+        self.toast(self.mvol_text(), 0.8)
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
     def btv_refresh(self):
@@ -7622,7 +9351,25 @@ class App:
         def run():
             s = self.eng.master_sink if str(self.eng.master_sink or "").startswith("bluez_output") else bt_sink()
             self.btv = (s, sink_volume(s) if s else None)
+            a = self.act
+            if a is not None and a[1] == "btv":          # 0.3.118: the value arrives after the key
+                if self.btv[1] is None:
+                    self.act = None
+                    self.toast("No Bluetooth speaker", 1.5)
+                else:
+                    self.adj_pop()
         threading.Thread(target=run, daemon=True).start()
+
+    def btv_adj(self, sign, dt=None):
+        """0.3.118: Del / P on the BT volume: a tap 5%, held 25%/s in 5% steps"""
+        if dt is not None:
+            self.btv_acc += 25.0 * dt
+            if self.btv_acc < 5.0:
+                return
+            self.btv_acc -= 5.0
+        if self.btv[1] is not None:
+            self.btv_step(sign)
+            self.adj_pop(False, 0.8)
 
     def btv_step(self, step):
         """0.3.66: the Bluetooth speaker's own volume (AVRCP), 5% steps"""
@@ -7661,6 +9408,14 @@ class App:
                 pass
         threading.Thread(target=job, daemon=True).start()
 
+    def pvol_step(self, sign, dt=None):
+        """a tap 5%, held 25%/s, as the master level"""
+        MIX.pvol = min(1.0, max(0.0, MIX.pvol + sign * (0.05 if dt is None else 0.25 * dt)))
+        if dt is None:
+            MIX.pvol = round(MIX.pvol * 20) / 20
+        self.toast(f"Phones volume {round(MIX.pvol * 100)}%", 0.8)
+        self.cfg_dirty = self.cfg_dirty or time.monotonic()
+
     def phones_vol(self, step, wrap=False):
         v = round(MIX.pvol * 20) + step
         MIX.pvol = (v % 21 if wrap else min(20, max(0, v))) / 20
@@ -7675,7 +9430,8 @@ class App:
         MIX.cue_mst = int(not MIX.cue_mst)
         self.toast("Phones: " + self.cue_label(), 1.0)
 
-    def menu_value(self, m):
+    def menu_value(self, m, full=False):
+        """full (0.3.133): names are not shortened, for the selected row that scrolls them"""
         if self.menu is NETMENU:
             if m == "Host":
                 return self.net.get("host") or "not set"
@@ -7687,7 +9443,7 @@ class App:
                 return N.read_auth()[0] or "guest"
             if m == "Password":
                 return "\u2022" * 6 if N.read_auth()[1] else "not set"
-            if m == "NAS tracks":
+            if m == "Copy to card":
                 return NET_MODES.get(self.net.get("mode"), NET_MODES["copy"])
             if m == "Copy speed":
                 pace = self.net.get("pace")
@@ -7696,7 +9452,7 @@ class App:
         if self.menu is BTMENU:
             b = self.bt
             sel = next((d for d in b["devs"] if d["mac"] == b["sel"]), None)
-            short = (sel["name"] if sel else "")[:14] or (b["sel"][:17] if b["sel"] else "pick one")
+            short = (sel["name"] if sel else "")[:None if full else 14] or (b["sel"][:17] if b["sel"] else "pick one")
             mac = b["sel"][:17] if b["sel"] else ""
             return {"On/Off": "On" if self.bt_on else "Off",
                     "Scan": (f"{len(b['scan']['found'])} found" if b["scan"] and b["scan"]["done"] else
@@ -7704,6 +9460,8 @@ class App:
                     "Devices": f"{len(b['devs'])} found",
                     "Trust/Pair": short, "Connect": mac, "Disconnect": mac,
                     "Forget": mac}.get(m, "")
+        if m == "Pop ups":
+            return "On" if self.cfg.get("popups", True) else "Off"
         if m in AUDIO_ITEMS:
             return self.audio_value(m)
         if self.menu is HDMI_MENU:
@@ -7711,12 +9469,13 @@ class App:
         if self.menu is AUDMENU:
             if m in ("Master", "Phones"):
                 key = self.aud[m.lower()]
-                v = "Auto (USB)" if m == "Phones" and key == "auto" else self.aud_name(key)
+                v = "Auto (USB)" if m == "Phones" and key == "auto" else self.aud_name(key, full)
                 if key not in ("auto", "off") and self.aud_devs and not self.aud_dev(key):
                     v += " (gone)"
                 return v
             if m == "Rename":
-                return self.aud_name(self.aud_devs[self.aud_ren % len(self.aud_devs)]["key"]) if self.aud_devs else "-"
+                return self.aud_name(self.aud_devs[self.aud_ren % len(self.aud_devs)]["key"], full) \
+                    if self.aud_devs else "-"
             if m == "Refresh":
                 return "reading\u2026" if self.aud_busy else f"{len(self.aud_devs)} outputs"
             return ""
@@ -7734,14 +9493,14 @@ class App:
         if m == "File server":
             return self.smbd or "\u2026"
         if m == "Audio outputs":
-            return self.aud_name(self.aud["master"])
+            return self.aud_name(self.aud["master"], full)
         if m == "HDMI output":
             return self.hdmi_mode
         if m == "Network":
             return self.net.get("host", "") if self.net_ready() else "set up"
         if m == "Bluetooth audio":
             return ("On" if self.bt_on else "Off") + (
-                " \u00b7 " + (self.bt["status"].get("name") or self.bt["status"].get("mac"))[:12]
+                " \u00b7 " + (self.bt["status"].get("name") or self.bt["status"].get("mac"))[:None if full else 12]
                 if self.bt_on and self.bt["status"].get("mac") else "")
         if self.rec_arm is not None and m in ("Record mix", "Record video"):
             a = self.rec_arm
@@ -7791,12 +9550,16 @@ class App:
             return f"{MIX.deck_db[GAIN_ITEMS.index(m)]:+.1f} dB"
         if m == "BT buffer":
             return BT_BUF_LABELS[self.btbuf]
+        if m == "Auto mix":
+            return self.cfg["automix"][self.cfg["automix_i"]]["name"]
         return {"Split cue": "L cue / R master" if self.eng.split else "Off",
                 "Quantize": "On" if self.quant else "Off",
                 "Tempo range": f"\u00b1{RANGES[self.range_i]}%",
+                "Pitch step": f"{PITCH_STEPS[self.pstep_i]:g}%",
                 "Waveform zoom": f"{ZOOMS[self.zoom]} px/s",
                 "Look": LOOKS[self.look],
                 "View": VIEWS[self.view],
+                "Colours": SCHEMES[self.view][self.cols[self.view]][0],
                 "Waveform colours": WAVE_PALS[self.wpal][0]}.get(m, "")
 
     # -- drawing
@@ -7852,20 +9615,31 @@ class App:
         if HIRES:
             self.bg_labels.append((xy, s, font, fill))
         else:
-            dr.text(xy, s, font=font, fill=fill)
+            FastDraw(dr._image).text(xy, s, font=font, fill=fill)
 
     def mix_names(self, dr, col):
         """0.3.77 Classic: the master meters take the middle, so each knob column has its own EQ names
         (whole words on HDMI; the 320 px panel only has room for a letter)"""
         for i, lab in enumerate(("HI", "MID", "LOW")):
-            s, f = (lab, F4B) if HIRES else (lab[0], F7B)
+            s, f = lab[0], F7B
             for cx in (149.5, 170.5):
-                self.bg_text(dr, (cx - dr.textlength(s, font=f) / 2, self.KY[i] + (4 if HIRES else 2)), s, f, col)
-        s, f = ("GAIN", F4B) if HIRES else ("G", F7B)
+                self.bg_text(dr, (cx - dr.textlength(s, font=f) / 2, self.KY[i] + 2), s, f, col)
+        s, f = "G", F7B
         for cx in (149.5, 170.5):
-            self.bg_text(dr, (cx - dr.textlength(s, font=f) / 2, self.GY + (4 if HIRES else 2)), s, f, col)
+            self.bg_text(dr, (cx - dr.textlength(s, font=f) / 2, self.GY + 2), s, f, col)
+
+    def set_colours(self):
+        set_look(self.look, SCHEMES[self.view][self.cols[self.view]])
 
     def make_bg(self):
+        b = self.make_bg_plain()
+        if TINT:
+            t = np.array(TINT, np.float32)
+            for a in (b, self.bg_twin):
+                a[:] = np.minimum(255, a * t).astype(np.uint8)
+        return b
+
+    def make_bg_plain(self):
         self.dz = None                                 # 0.3.71: everything must be redrawn
         self.WH = 26                                   # 0.3.94: Classic too, for a taller bottom section
         self.comp = {}
@@ -7921,8 +9695,8 @@ class App:
         for k in range(9):
             x = self.XF0 + round(k * (self.XF1 - self.XF0) / 8)
             dr.line((x, self.XFY - 3, x, self.XFY - 2), fill=(70, 70, 80) if k % 4 else (120, 120, 135))
-        self.bg_text(dr, (109, 161), "A", F8B, DECK_COL[0])
-        self.bg_text(dr, (206, 161), "B", F8B, DECK_COL[1])
+        self.bg_text(dr, (109, 159), "A", F8B, DECK_COL[0])
+        self.bg_text(dr, (206, 159), "B", F8B, DECK_COL[1])
         self.silver_trim(img, dr)
         # 0.3.38 waveform lanes: a soft vertical glow behind, and band colours shaded brighter at the centre
         h = self.WH
@@ -7957,7 +9731,7 @@ class App:
             arr[self.TOY:self.TOY + 8, x0:x1 + 1] = (6, 6, 10)
             arr[54:64, x0:x1 + 1] = (12, 12, 18)
             arr[64:170, x0:x1 + 1] = DECK_BG
-            x = tx(di, 3, 98)
+            x = tdx(di, 3)
             arr[65:86, x:x + 98] = LCD_BG
         arr[:, 159:161] = (60, 60, 74)                            # the divider
         arr[self.TWY:self.TOY + 8, self.TH - 2:self.TH + 1] = 0   # 0.3.80: black down both waveform rows
@@ -7971,16 +9745,16 @@ class App:
             if HIRES:
                 self.twin_labels.append(((x, y), s, f, c))        # drawn each frame: no doubled text
             else:
-                dr.text((x, y), s, font=f, fill=c)
+                FastDraw(img).text((x, y), s, font=f, fill=c)
 
         for di, x0 in enumerate((0, self.TH)):
             x1 = x0 + self.TH - 1
             edge = tuple(int(v * 0.55) for v in DECK_COL[di])
             dr.rectangle((x0, self.TWY, x1, self.TWY + self.WH - 1), outline=edge)    # zoomed wave frame
             dr.rectangle((x0 + 2, self.TOY, x1 - 2, self.TOY + 7), outline=(32, 32, 42))
-            x = tx(di, 3, 98)
+            x = tdx(di, 3)
             dr.rectangle((x, 65, x + 97, 85), outline=LCD_EDGE)   # BPM / pitch, remaining time
-            px = tx(di, self.TPX, 1)
+            px = tdx(di, self.TPX)
             dr.rounded_rectangle((px - 5, 88, px + 5, 152), 2, fill=(18, 18, 24), outline=(50, 50, 62))
             dr.line((px, self.TPY0 - 1, px, self.TPY1 + 1), fill=(0, 0, 0))
             for i in range(9):                                    # tempo scale
@@ -7996,7 +9770,6 @@ class App:
                 w = 2 if i % 5 else 3
                 dr.line((fx - 4 - w, y, fx - 5, y), fill=(70, 70, 80))
                 dr.line((fx + 4, y, fx + 3 + w, y), fill=(70, 70, 80))
-            lab(fx - 3, 69, "AB"[di], F8B, DECK_COL[di])
         span = self.TXF1 - self.TXF0
         for k in range(9):                                        # crossfader scale
             x = self.TXF0 + round(k * span / 8)
@@ -8006,12 +9779,12 @@ class App:
         # 0.3.76: the master meters take the middle, so each knob column has its own names beside it
         # (whole words on HDMI; the 320 px panel only has room for a letter)
         for row, s in enumerate(("HI", "MID", "LOW", "FILT")):
-            s, f = (s, F4B) if HIRES else (s[0], F7B)
+            s, f = s[0], F7B
             for cx in (149.5, 170.5):
-                lab(cx - dr.textlength(s, font=f) / 2, self.TKY[row] + (4 if HIRES else 2), s, f)
-        s, f = ("GAIN", F4B) if HIRES else ("G", F7B)
+                lab(cx - dr.textlength(s, font=f) / 2, self.TKY[row] + 2, s, f)
+        s, f = "G", F7B
         for cx in (149.5, 170.5):
-            lab(cx - dr.textlength(s, font=f) / 2, self.TGY + (4 if HIRES else 2), s, f)
+            lab(cx - dr.textlength(s, font=f) / 2, self.TGY + 2, s, f)
         return np.array(img)
 
     def silver_trim(self, img, dr):
@@ -8075,7 +9848,7 @@ class App:
         xa, xb = self.DX[0], self.DX[0] + 101
         pa = [(xa + c, PY + 1), (xb, PY + 1), (xb, H - 1), (xa, H - 1), (xa, PY + 1 + c)]
         xa, xb = self.DX[1], self.DX[1] + 101
-        pb = [(xa, PY + 1), (xb - c, PY + 1), (xb, PY + 1 + c), (xb, H - 1), (xa, H - 1)]
+        pb = [(xa + c, PY + 1), (xb, PY + 1), (xb, H - 1), (xa, H - 1), (xa, PY + 1 + c)]
         pm = [(105 + cm, PY + 1), (214 - cm, PY + 1), (214, PY + 1 + cm), (214, H - 1), (105, H - 1),
               (105, PY + 1 + cm)]
         panels = ((pa, DECK_BG, DECK_COL[0]), (pb, DECK_BG, DECK_COL[1]), (pm, MIX_BG, NEON_MIX))
@@ -8093,8 +9866,7 @@ class App:
         lcds = []
         for di, x0 in enumerate(self.DX):                               # tempo LCDs, the outer corner cut
             l, r, t, b = x0 + 2, x0 + 99, PY + 3, PY + 17
-            pts = [(l + 4, t), (r, t), (r, b), (l, b), (l, t + 4)] if di == 0 else \
-                [(l, t), (r - 4, t), (r, t + 4), (r, b), (l, b)]
+            pts = [(l + 4, t), (r, t), (r, b), (l, b), (l, t + 4)]
             dr.polygon(pts, fill=LCD_BG)
             lcds.append((pts, DECK_COL[di]))
         for pts, _, col in panels:
@@ -8109,8 +9881,8 @@ class App:
         for i, (pts, _, col) in enumerate(panels):
             dr.line(pts + [pts[0]], fill=tuple(int(v * 0.72) for v in col), width=1)
             hi = tuple(min(255, int(v * 0.6) + 70) for v in col)            # HUD brackets either side of the cut
-            p0, p1 = (pts[0], pts[-1]) if i != 1 else (pts[1], pts[2])
-            dr.line((p0, (p0[0] + (8 if i != 1 else -8), p0[1])), fill=hi)
+            p0, p1 = pts[0], pts[-1]
+            dr.line((p0, (p0[0] + 8, p0[1])), fill=hi)
             dr.line((p1, (p1[0], p1[1] + 8)), fill=hi)
             if i < 2:
                 m = Image.new("L", (W, H), 0)
@@ -8136,8 +9908,8 @@ class App:
         for k in range(9):
             x = self.XF0 + round(k * span / 8)
             dr.line((x, self.XFY - 3, x, self.XFY - 2), fill=(56, 50, 86) if k % 4 else (130, 110, 190))
-        self.bg_text(dr, (109, 161), "A", F8B, DECK_COL[0])
-        self.bg_text(dr, (206, 161), "B", F8B, DECK_COL[1])
+        self.bg_text(dr, (109, 159), "A", F8B, DECK_COL[0])
+        self.bg_text(dr, (206, 159), "B", F8B, DECK_COL[1])
         # waveform lanes: scanlines, a purple glow at the centre, the deck's neon along both edges
         h = self.WH
         yy = np.abs(np.arange(h) - (h - 1) / 2) / ((h - 1) / 2)
@@ -8202,7 +9974,7 @@ class App:
             x1, x2 = max(0, x1), min(w, x2)
             if x2 > x1:
                 r = reg[:, x1:x2].astype(np.float32)
-                reg[:, x1:x2] = (r * 0.55 + np.array(LOOP_COL) * 0.3).astype(np.uint8)
+                reg[:, x1:x2] = (r * 0.5 + np.array(LOOP_COL) * 0.45).astype(np.uint8)
         # beat grid
         spb = 60.0 / d.bpm
         tl, tr = c0 / pps, (c0 + w) / pps
@@ -8219,6 +9991,14 @@ class App:
                         reg[:, x] = (reg[:, x] * 0.5 + 60).astype(np.uint8)
                     reg[:ln, x] = c
                     reg[h - ln:, x] = c
+        if d.loop:                                       # 0.3.140: solid edges, where they are in sight
+            x1 = max(0, int(d.loop[0] / SR * pps) - c0)
+            x2 = min(w, int(d.loop[1] / SR * pps) - c0)
+            if x2 > x1:
+                if x1 > 0:
+                    reg[:, x1:min(x1 + 2, x2)] = LOOP_COL
+                if x2 < w:
+                    reg[:, max(x2 - 2, x1):x2] = LOOP_COL
         # cues
         for p, col in [(d.cue, CUE_LIGHT)]:
             x = int(p / SR * pps) - c0
@@ -8281,6 +10061,13 @@ class App:
         CMIX.cmix_ovx(pf, W, H, x0, w, y0, pi, pd, x, la, lb, int(d.cue / d.n * w), flash)
         return True
 
+    def hot_marks(self, reg, d):
+        w = reg.shape[1]
+        for j, p in enumerate(d.hot):
+            if p is not None:
+                x = min(w - 2, max(0, int(p / d.n * w)))
+                reg[5:8, x:x + 2] = HOT_COLS[j]
+
     def overview(self, fr, d, y0, x0=0, w=W):
         """0.3.67: x0 / w give Twin CDJ a half-width strip; Classic uses the full 320 px as before."""
         h = 8
@@ -8299,6 +10086,7 @@ class App:
                 self.ov_half[d.idx] = half
             img, dim = half[1], half[2]
         if CDRAW and self._c_overview(fr, d, y0, x0, w, img, dim):
+            self.hot_marks(reg, d)
             return
         x = int(d.heard() / max(1, d.n) * w)
         x = min(max(x, 0), w)
@@ -8306,11 +10094,12 @@ class App:
         reg[:, x:] = img[:, x:]
         if d.loop:
             a, b = int(d.loop[0] / d.n * w), int(d.loop[1] / d.n * w) + 1
-            reg[:, a:b] = (reg[:, a:b] * 0.5 + np.array(LOOP_COL) * 0.5).astype(np.uint8)
+            reg[:, a:b] = ((reg[:, a:b] + np.array(LOOP_COL, np.uint16) * 3) // 4).astype(np.uint8)
         cx = int(d.cue / d.n * w)
         if 0 <= cx < w:
             reg[0:3, cx] = CUE_LIGHT
         reg[:, min(w - 1, x)] = (255, 255, 255)
+        self.hot_marks(reg, d)
         left = (d.n - d.heard()) / SR
         if d.playing and left < 30 and int(time.monotonic() * 3) % 2:
             reg[0, :] = (255, 40, 40)
@@ -8444,7 +10233,7 @@ class App:
         self.put_hi(fr, x0 + 3, self.PY + 46, Skin.disc("play", play, 24))    # 0.3.77: PLAY on the left
         # 0.3.75: the SYNC key above them (pbutton's look, as pixels so the dirty-rect path gets it too)
         _, on, col = self.sync_state(d)
-        k = fr[self.PY + 36:self.PY + 44, x0 + 3:x0 + 53]
+        k = fr[self.PY + 35:self.PY + 44, x0 + 3:x0 + 53]
         if on:
             k[:] = col
             k[0, 1:-1] = [min(255, c + 60) for c in col]
@@ -8532,7 +10321,7 @@ class App:
 
     def jog_place(self, d, jx, jy):
         """a Classic jog the dirty-box path did not redraw: the thread still needs this frame's figures"""
-        lt, loop, pfl = self._jog_quick(d)[4], d.loop is not None, bool(d.pfl)
+        lt, loop, pfl = self._jog_quick(d)[4], d.loop is not None, self.hp_lit(d)
         self.jparm[d.idx] = (jx, jy, Skin.jog_hub(lt, loop, pfl) if HIRES else None, None, (lt, loop, pfl))
 
     def pjog_args(self, d, jx, jy, hub, bg, hubk):
@@ -8614,7 +10403,7 @@ class App:
         s = self.jst[i] or self._jog_quick(d)
         self.jst[i] = None
         st, lv, (col, cf), ca, lt = s
-        loaded, loop, pfl = d.loaded, d.loop is not None, bool(d.pfl)
+        loaded, loop, pfl = d.loaded, d.loop is not None, self.hp_lit(d)
         hi, hv = Skin.jog_hub_px(lt, loop, pfl)
         g32, ga32, a32, c32, r32, t32 = Skin.jog_sparse_c()
         CMIX.cmix_jog(_ptr(fr), _ptr(self.bg if bg is None else bg), W, H, jx, jy, n,
@@ -8666,7 +10455,7 @@ class App:
         st, lv, col, ca, lt = self.jog_state(d)
         gi, ga, arc, ci, cr, cth = Skin.jog_sparse()
         hx, hy = jx + n // 2 - Skin.hub_w() // 2, jy + n // 2 - Skin.hub_w() // 2
-        hi, hv = Skin.jog_hub_px(lt, d.loop is not None, bool(d.pfl))
+        hi, hv = Skin.jog_hub_px(lt, d.loop is not None, self.hp_lit(d))
         if CMIX is not None:
             lit = Skin.jog_lit(st) if d.loaded else None
             jogp = None if d.loaded else Skin.jog(st)
@@ -8678,7 +10467,7 @@ class App:
                           col.ctypes.data, lv.ctypes.data,
                           len(c32), c32.ctypes.data, r32.ctypes.data, t32.ctypes.data,
                           ca, 1 if d.loaded else 0,
-                          len(hi), Skin.jog_hub_px_c(lt, d.loop is not None, bool(d.pfl)).ctypes.data,
+                          len(hi), Skin.jog_hub_px_c(lt, d.loop is not None, self.hp_lit(d)).ctypes.data,
                           hv.ctypes.data)
         else:
             if d.loaded:
@@ -8698,7 +10487,7 @@ class App:
                     reg[ii] = (reg[ii] * (1 - ak) + np.array(CUE_LIGHT, np.float32) * ak + 0.5).astype(np.uint8)
             fr[jy:jy + n, jx:jx + n] = reg.reshape(n, n, 3)
         if HIRES:
-            hub = Skin.jog_hub(lt, d.loop is not None, bool(d.pfl))
+            hub = Skin.jog_hub(lt, d.loop is not None, self.hp_lit(d))
             if JogHi.lib():                         # 0.3.64: the whole wheel composed at full res (czhdmi)
                 self.hisp.append((JogHi.frame(self, d, jx, jy, st, lv, col, ca if d.loaded else None, hub, bg),
                                   (jx, jy)))
@@ -8729,7 +10518,7 @@ class App:
     def sync_state(self, d):
         """(label, lit, colour) of a deck's SYNC button: gold MASTER on the deck being followed"""
         if d.loaded and self.eng.master == d.idx and self.other(d).sync:
-            return "MASTER", True, (255, 200, 60)
+            return "MSTR", True, (255, 200, 60)
         return "SYNC", bool(d.sync), SYNC_COL
 
     def sync_button(self, dr, d, x, y, w, h, f=F8B):
@@ -8748,19 +10537,14 @@ class App:
             pt = f"{t:+.2f}%" if abs(t) > 0.005 else " 0.00%"      # 0.3.43: CDJ-100 style 7-segment numbers
             xe = seg_text(dr, x0 + 4, y + 1, pt, 11)
             bs = f"{d.eff_bpm():5.1f}"
-            seg_text(dr, max(xe + 3, x0 + 85 - seg_width(bs, 11)), y + 1, bs, 11)   # 0.3.44: same size as the pitch
-        if d.nudge:                                 # the range gives way to the nudge arrow while bending
-            dr.text((x0 + 88, y + 1), "\u25c0" if d.nudge < 0 else "\u25b6", font=F8B, fill=CUE_COL)
-        else:
-            rs = f"\u00b1{RANGES[self.range_i]}"
-            dr.text((x0 + 97 - dr.textlength(rs, font=F8), y + 2), rs, font=F8, fill=(90, 110, 130))
+            seg_text(dr, max(xe + 3, x0 + 97 - seg_width(bs, 11)), y + 1, bs, 11)   # 0.3.44: same size as the pitch
 
     def pad_target(self, di):
         what, wi, _ = self.target(di)
-        keys = "\u2191\u2193" if what == "loop" else "\u2212/+"
+        keys = "\u2212/+" if what == "tempo" else "Del/0"   # 0.3.125: held keys use Del / 0
         ac = self.active(di)
-        if what == "tempo" and ac:                  # 0.3.62: a tapped control is on the arrows
-            what, wi, keys = ac[1], ac[2], "Del/P"
+        if what == "tempo" and ac:                  # 0.3.62: a tapped control is on Del / 0
+            what, wi, keys = ac[1], ac[2], "Del/0"
         return what, wi, keys
 
     def pad_lab(self, dr, d, x0):
@@ -8769,34 +10553,70 @@ class App:
         what, wi, keys = self.pad_target(di)
         lab = {"tempo": "TEMPO", "eq": "EQ " + ("LOW", "MID", "HI")[wi or 0], "filt": "FILTER", "vol": "VOLUME",
                "loop": "LOOP SIZE", "gain": f"G {MIX.deck_db[di]:+g}"}[what]
-        dr.text((x0 + 3, y), f"{keys}  {lab}", font=F8, fill=DECK_COL[di] if what != "tempo" else (95, 95, 110))
+        col = DECK_COL[di] if what != "tempo" else (120, 120, 138)
+        if what == "tempo":                 # 0.3.115: eight letters fit beside the jog
+            r = f"\u00b1{RANGES[self.range_i]}"
+            lab = f"TEMPO {r}" if len(r) < 3 else f"TMP {r}"
+        elif what == "gain":
+            lab = f"GAIN{MIX.deck_db[di]:+g}"[:8]
+        elif what == "loop":
+            lab = "LOOP"
+        if d.nudge:
+            lab, col = "BEND " + ("\u25c0" if d.nudge < 0 else "\u25b6"), CUE_COL
+        dr.text((x0 + 3, y), lab, font=F8, fill=col)
         lab, on, col = self.sync_state(d)                      # 0.3.75: SYNC's label; discs() draws its key
         tc = (12, 12, 14) if on else tuple(int(c * (0.8 if CYBER else 0.75)) for c in col)
-        dr.text((x0 + 28 - dr.textlength(lab, font=F8B) / 2, self.PY + 35), lab, font=F8B, fill=tc)
+        dr.text((x0 + 28 - dr.textlength(lab, font=F8B) / 2, self.PY + 34), lab, font=F8B, fill=tc)
+
+    def draw_indicators_classic(self, dr, y, right):
+        tag = self.ind_tag
+        col = (80, 160, 255) if tag == "BT" else (175, 175, 185)
+        tw = dr.textlength(tag, font=F8B)
+        tx = right - tw - 10
+        dr.text((tx, y - 1), tag, font=F8B, fill=col)
+        x = tx
+        label, on = self.ind_net()
+        x = int(x - dr.textlength(label, font=F8B) - 5)
+        self.draw_ind_net(dr, x, y - 1, label, on, F8B)
+        return x - 4
+
+    def fx_badge(self, dr, di, x, y):
+        name = FX_NAMES[self.decks[di].c.fx]
+        dr.rectangle((x, y, x + 22, y + 8), fill=FX_COL)
+        dr.text((x + 12 - dr.textlength(name, font=F8B) / 2, y - 1), name, font=F8B, fill=(10, 10, 12))
 
     def info(self, dr, d, y):
         di = d.idx
-        dr.rounded_rectangle((0, y, 11, y + 10), 2, fill=DECK_COL[di])
-        dr.text((2 + (di == 0), y - 1), d.name, font=F10B, fill=(0, 0, 0))
+        dr.rounded_rectangle((0, y, 10, y + 8), 2, fill=DECK_COL[di])
+        dr.text((3, y - 2), d.name, font=F10B, fill=(0, 0, 0))
+        ind_r = W - 2
+        if di == 1:
+            rt_w = seg_width("-00:00:00", 9)
+            ind_r = self.draw_indicators_classic(dr, y, W - 2 - rt_w - 2)
         if d.status:
             pg = d.progress if d.status == "COPYING" else \
                 self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0
             dr.text((14, y - 1), f"{d.status} {int(pg * 100)}%", font=F9B, fill=CUE_COL)
-            dr.rectangle((110, y + 3, 110 + int(pg * 120), y + 7), fill=CUE_COL)
+            bar_r = min(110 + int(pg * 120), ind_r - 2) if di == 1 else 110 + int(pg * 120)
+            dr.rectangle((110, y + 2, max(110, bar_r), y + 6), fill=CUE_COL)
             return
         if not d.loaded:
             dr.text((14, y - 1), "empty  \u2013  tab: library", font=F9, fill=DIM)
             return
         left = (d.n - d.heard()) / SR               # 0.3.36: the BPM moved to the tempo LCD, next to the pitch
-        rt = f"-{mmss(left)}"
+        rt = f"-{mmssf(left)}"
         x2 = W - 2 - seg_width(rt, 9)
-        seg_text(dr, x2, y - 1, rt, 9, SEG_RED if left < 30 else SEG_ON)
+        seg_text(dr, x2, y, rt, 9, SEG_RED if left < 30 else SEG_ON)
         # 0.3.62: the title on a 5x7 dot-matrix LCD strip, "TITLE / ARTIST"
         title = (d.title + (f" / {d.artist}" if d.artist else "")).upper()
-        cols = (x2 - 18) // 6
+        right = ind_r if di == 1 else x2
+        if d.c.fx:                                   # 0.3.135: the effect's name
+            right -= 25
+            self.fx_badge(dr, di, right + 1, y)
+        cols = max(1, (right - 18) // 6)
         if len(title) > cols:
             title = title[:cols - 1].rstrip() + "\u2026"
-        dm_text(dr, 14, y, title, cols)
+        dm_text(dr, 14, y, title, cols, clear=True)
 
     def _cmix_overview(self, cmix, fr, d, y0):
         if CDRAW:
@@ -8814,6 +10634,7 @@ class App:
         flash = 1 if (d.playing and left < 30 and int(time.monotonic() * 3) % 2) else 0
         cmix.cmix_overview(fr.ctypes.data, W, H, y0, 8, img.ctypes.data, dim.ctypes.data,
                            x, la, lb, cx, flash)
+        self.hot_marks(fr[y0:y0 + 8], d)
 
     def _cmix_wave(self, cmix, fr, d, y0):
         if CDRAW:
@@ -8884,6 +10705,7 @@ class App:
         return fr
 
     def draw_mix(self):
+        self.mq_begin()
         self.jog_c, self.jog_p, self.jparm = self.jog_free(), self.pjog_free(), [None, None]
         self.lib_last = None
         if CDRAW and (self.mode == "help" or (self.mode == "menu" and not self.bt["ui"] and self.scan is None)):
@@ -8950,7 +10772,7 @@ class App:
 
     def draw_rec(self, dr, lab):
         bx = W - 4 - dr.textlength(lab, font=F8B)
-        dr.rectangle((bx - 3, 12, W - 2, 23), fill=(150, 20, 20))
+        dr.rectangle((bx - 3, 12, W - 3, 23), fill=(150, 20, 20))
         dr.text((bx, 13), lab, font=F8B, fill=(255, 255, 255))
 
     def mst_button(self, dr):
@@ -8967,7 +10789,7 @@ class App:
             la, lb = int(d.loop[0] / d.n * W), int(d.loop[1] / d.n * W) + 1
         flash = bool(d.playing and (d.n - h) / SR < 30 and int(time.monotonic() * 3) % 2)
         return (id(d.ov[0]), id(d.ov[1]), int(h / max(1, d.n) * W), la, lb, int(d.cue / d.n * W),
-                bool(d.loop), flash), (d.ov[0], d.ov[1])
+                bool(d.loop), flash, tuple(d.hot)), (d.ov[0], d.ov[1])
 
     def _info_key(self, d):
         if d.status:
@@ -8977,7 +10799,7 @@ class App:
         if not d.loaded:
             return None
         left = (d.n - d.heard()) / SR
-        return mmss(left), left < 30, d.title, d.artist
+        return mmssf(left), left < 30, d.title, d.artist, d.c.fx
 
     def _wave_key(self, d):
         if not d.loaded:
@@ -9003,8 +10825,8 @@ class App:
         else:
             st, lv, col, ca, lt = self.jog_state(d)
             lv, col = lv.tobytes(), col.tobytes()
-        return (self.jog_c, self.pad_target(d.idx), self.disc_state(d), bool(d.loaded), st, lv, col,
-                ca, lt, d.loop is not None, bool(d.pfl), self.sync_state(d))
+        return (self.jog_c, self.range_i, d.nudge, MIX.deck_db[d.idx], self.pad_target(d.idx), self.disc_state(d), bool(d.loaded), st, lv, col,
+                ca, lt, d.loop is not None, self.hp_lit(d), self.sync_state(d))
 
     def _mix_key(self):
         k = []
@@ -9105,8 +10927,11 @@ class App:
         ok, refs = self._ov_key(da)
         box("ov0", ro, ok, lambda: (restore(ro), ovw(da)), refs=refs)
         ok, refs = self._ov_key(db)
-        box("top1", rb, (ok, self._info_key(db)), lambda: (restore(rb), ovw(db)),
-            lambda dr: self.info(dr, db, self.IY[1] + 1), True, refs)
+        iy = self.IY[1]
+        ro1, rb = (0, self.OY[1], W, iy), (0, iy, W, self.PY + 1)
+        box("ov1", ro1, ok, lambda: (restore(ro1), ovw(db)), refs=refs)
+        box("top1", rb, (self._info_key(db), self.ind_tag, self.ind_wifi_on, self.ind_lan_on), lambda: restore(rb),
+            lambda dr: self.info(dr, db, iy + 1), True)
         # the waveforms (with REC; one box for both while a toast lies across them)
         wk = [self._wave_key(d) for d in self.decks]
 
@@ -9213,7 +11038,7 @@ class App:
             else:
                 fr[y:y + h, x:x + w] = Skin.cap(w, h, tint)
         # CDJ tempo fader: down = faster, the cap against the selected tempo range
-        px = tx(di, self.TPX, 1)
+        px = tdx(di, self.TPX)
         r = RANGES[self.range_i]
         fy = int(round(self.TPY1 - (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
         if lw == "tempo":
@@ -9259,15 +11084,15 @@ class App:
         paused_off_cue = d.loaded and not d.playing and abs(d.pos - d.cue) > 256
         cue = d.loaded and ((not d.playing and not paused_off_cue) or d.preview or (paused_off_cue and blink))
         play = d.playing or (d.loaded and not d.playing and blink)
-        jx = tx(di, self.TJX, 56)
+        jx = tdx(di, self.TJX)
         self.jog(fr, d, jx, self.TJY, self.bg_twin)
-        self.put_hi(fr, tx(di, 20, 20), 106, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
-        self.put_hi(fr, tx(di, 20, 20), 131, Skin.disc("play", bool(play), 20), self.bg_twin)
+        self.put_hi(fr, tdx(di, 20), 106, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
+        self.put_hi(fr, tdx(di, 20), 131, Skin.disc("play", bool(play), 20), self.bg_twin)
         # four hot-cue pads
         for j in range(4):
             hx, hw = twin_pad(di, j)
             c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
-            fr[155:167, hx:hx + hw] = c if d.loaded and j == 0 else (28, 28, 34)
+            fr[155:167, hx:hx + hw] = c if d.loaded and d.hot[j] is not None else (28, 28, 34)
 
     def twin_text(self, dr):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
@@ -9277,14 +11102,14 @@ class App:
             di, x0, x1 = d.idx, d.idx * self.TH, d.idx * self.TH + self.TH - 1
             col = DECK_COL[di]
             dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
-            dr.text((x0 + 5 + (di == 0), 3), "AB"[di], font=F10B, fill=(0, 0, 0))
+            dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
             if d.status:
                 pg = d.progress if d.status == "COPYING" else \
                     self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0
-                dr.text((x0 + 17, 0), f"{d.status} {int(pg * 100)}%", font=F9B, fill=CUE_COL)
-                dr.rectangle((x0 + 17, 8, x0 + 17 + int(pg * 100), 10), fill=CUE_COL)
+                dr.text((x0 + 17, -1), f"{d.status} {int(pg * 100)}%", font=F9B, fill=CUE_COL)
+                dr.rectangle((x0 + 17, 11, x0 + 17 + int(pg * 100), 13), fill=CUE_COL)
             elif not d.loaded:
-                dr.text((x0 + 17, 3), "empty  -  tab: library", font=F9, fill=DIM)
+                dr.text((x0 + 17, 4), "empty  -  tab: library", font=F9, fill=DIM)
             else:
                 names = (d.title.upper(), (d.artist or "").upper())
                 now = time.monotonic()
@@ -9295,34 +11120,54 @@ class App:
             # the bar / beat counter under the wave
             b = d.beat(d.heard()) if d.loaded else -1.0
             beat = int(b % 4) + 1 if b >= 0 else 0
-            sx = tx(di, 3, 26)
+            sx = x0 + 3
             for k in range(4):
                 xx = sx + k * 7
-                dr.rectangle((xx, 56, xx + 4, 61), fill=col if k < beat else (40, 40, 50))
-            bar = f"BAR {int(b // 4) + 1}.{beat}" if b >= 0 else "BAR -.-"
-            dr.text((tx(di, 33, dr.textlength(bar, font=F8)), 54), bar, font=F8, fill=DIM)
+                dr.rectangle((xx, 56, xx + 4, 62), fill=col if k < beat else (40, 40, 50))
+            if d.loaded and d.c.fx:                  # 0.3.135
+                self.fx_badge(dr, di, x0 + 87, 54)
             lb = d.loop_beats
             lt = f"LOOP {lb:g}" if lb >= 1 else f"LOOP 1/{round(1 / lb)}"
             lw = dr.textlength(lt, font=F8)
-            dr.text((tx(di, 157 - lw, lw), 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
+            fx = tx(di, self.TFX, 1)               # 0.3.132: above the channel faders
+            if di == 0:
+                tag = self.ind_tag
+                tw = dr.textlength(tag, font=F7B)
+                dr.text((max(105, int(fx - tw / 2)), 71), tag, font=F7B,
+                        fill=(80, 160, 255) if tag == "BT" else (175, 175, 185))
+            else:
+                label, on = self.ind_net()
+                self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
+            dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
             if d.loaded:
-                x = tx(di, 3, 98)
-                seg_text(dr, x + 5, 66, f"{d.eff_bpm():.1f}", 9, col)
-                pt = f"{d.tempo:+.2f}%" if abs(d.tempo) > 0.005 else " 0.00%"
-                seg_text(dr, x + 93 - seg_width(pt, 9), 66, pt, 9, SEG_ON)
+                x = tdx(di, 3)
+                # 0.3.144: top row pitch (left) and time left (right), BPM below
+                pt = f"{d.tempo:+.2f}" if abs(d.tempo) > 0.005 else " 0.00"
+                if abs(d.tempo) < 9.995:       # two digits: no room for the % beside a long time
+                    pt += "%"
+                seg_text(dr, x + 3, 66, pt, 9, SEG_ON)
                 left = (d.n - d.heard()) / SR
-                rt = f"-{mmss(left)}"
-                seg_text(dr, x + (98 - seg_width(rt, 9)) // 2, 75, rt, 9, SEG_RED if left < 30 else SEG_ON)
+                rt = f"-{mmssf(left)}"
+                seg_text(dr, x + 95 - seg_width(rt, 9), 66, rt, 9, SEG_RED if left < 30 else SEG_ON)
+                seg_text(dr, x + 3, 75, f"{d.eff_bpm():.1f}", 9, col)
             for j in range(4):
                 hx, hw = twin_pad(di, j)
                 c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
-                on = d.loaded and j == 0
+                on = d.loaded and d.hot[j] is not None
                 dr.rectangle((hx, 155, hx + hw - 1, 166), fill=c if on else (28, 28, 34),
                              outline=c if on else (55, 55, 68))
                 s = "ABCD"[j]
                 dr.text((hx + hw / 2 - dr.textlength(s, font=F8B) / 2, 156), s, font=F8B,
                         fill=(10, 10, 10) if on else DIM)
-            self.sync_button(dr, d, tx(di, 15, 30), 88, 30, 13, F7B)
+            self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
+
+    def ind_net(self):
+        """0.3.139: one word: LAN while a cable is up, else WIFI (dim when not connected)"""
+        return ("LAN", True) if self.ind_lan_on else ("WIFI", self.ind_wifi_on)
+
+    def draw_ind_net(self, dr, x, y, label, on, font):
+        """0.3.136: text like the output tag: green when connected, dim when not"""
+        dr.text((x, y), label, font=font, fill=(60, 235, 110) if on else (90, 90, 105))
 
     def draw_twin(self):
         """0.3.67: the Twin CDJ mix screen: two mirrored 160 px decks around the divider"""
@@ -9372,7 +11217,7 @@ class App:
         self.put_hi(fr, 154, 67, Skin.knob(int(round(MIX.mvol * 40 - 20)), MVOL_C,
                                                     MVOL_LIT if on else RING_OFF, False, on, uni=True),
                     self.bg_twin)
-        self.put_hi(fr, 155, 81, Skin.mst_phones(bool(MIX.cue_mst)), self.bg_twin)
+        self.put_hi(fr, 155, 81, Skin.mst_phones(2 if ac and ac[1] == "pvol" else bool(MIX.cue_mst)), self.bg_twin)
         img = Image.fromarray(fr)
         dr = FastDraw(img)
         for p, xy in self.hisp:                          # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
@@ -9389,7 +11234,7 @@ class App:
             _, elapsed, _, _ = self.rec.status()
             lab = f"\u25cf REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
             bx = W - 4 - dr.textlength(lab, font=F8B)
-            dr.rectangle((bx - 3, 19, W - 2, 30), fill=(150, 20, 20))
+            dr.rectangle((bx - 3, 19, W - 3, 30), fill=(150, 20, 20))
             dr.text((bx, 20), lab, font=F8B, fill=(255, 255, 255))
         if self.mode == "menu" and self.bt["ui"]:
             self.draw_bt_list(dr, self.bt["ui"] == "scan")
@@ -9403,8 +11248,8 @@ class App:
     def draw_ask(self, dr):
         """0.3.97 the confirm dialog over the menu"""
         dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
-        for y, t, c in ((48, "RESET DEVICES?", (255, 255, 255)), (66, "Bluetooth restarts; its sound drops.", TXT),
-                        (78, "The speaker is connected again.", TXT)):
+        for y, t, c in ((46, "RESET DEVICES?", (255, 255, 255)), (63, "Bluetooth restarts: sound drops.", TXT),
+                        (79, "The speaker is connected again.", TXT)):
             dr.text(((W - dr.textlength(t, font=F9B)) / 2, y), t, font=F9B, fill=c)
         for i, t in enumerate(("NO", "YES")):
             bx = 90 + i * 90
@@ -9418,19 +11263,24 @@ class App:
         """0.3.101: a thin top strip: visible, but it leaves the decks and controls alone"""
         pct = self.vid.save_percent()
         dr.rectangle((0, 0, W - 1, 11), fill=(10, 14, 24), outline=(255, 180, 40))
-        dr.text((3, 0), f"SAVE {pct:3d}%  DO NOT CLOSE THE APP", font=F9B, fill=(255, 220, 120))
-        dr.rectangle((W - 62, 8, W - 3, 10), fill=(45, 45, 55))
-        dr.rectangle((W - 62, 8, W - 3 + int(59 * pct / 100.0), 10), fill=(255, 180, 40))
+        dr.text((4, 0), f"SAVE {pct:3d}%  DO NOT CLOSE THE APP", font=F9B, fill=(255, 220, 120))
+        dr.rectangle((W - 62, 4, W - 4, 7), fill=(45, 45, 55))
+        dr.rectangle((W - 62, 4, W - 62 + int(58 * pct / 100.0), 7), fill=(255, 180, 40))
 
     def draw_popup(self, dr):
+        """0.3.113: dot matrix, like the menu"""
         dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
+
+        def lcd(y, t, col):                          # centred, cut with ... at 38 cells
+            if len(t) > 38:
+                t = t[:37] + "…"
+            if t:
+                dm_text(dr, (W - len(t) * 6 + 1) // 2, y, t, len(t), col)
+
         if self.popup is not None and self.popup[0] == "ok":
-            name, length = self.popup[1], self.popup[2]
-            dr.text(((W - dr.textlength("MIX SAVED", font=F12B)) / 2, 45), "MIX SAVED", font=F12B,
-                    fill=(150, 230, 160))
-            dr.text(((W - dr.textlength(name, font=F11)) / 2, 65), fit_text(dr, name, F11, 250), font=F11, fill=TXT)
-            dr.text(((W - dr.textlength("Length " + length, font=F10)) / 2, 82), "Length " + length,
-                    font=F10, fill=DIM)
+            lcd(47, "MIX SAVED", (150, 230, 160))
+            lcd(64, self.popup[1], TXT)
+            lcd(80, "Length " + self.popup[2], DIM)
             foot = "enter / esc close   n rename"
         elif self.popup is not None and self.popup[0] == "usb":
             for y, t, f, c in ((45, "USB NOT ALLOWED", F12B, (255, 180, 40)),
@@ -9443,29 +11293,27 @@ class App:
         else:
             head = self.popup[1] if self.popup is not None else "SAVE FAILED"
             kept = self.popup[2] if self.popup is not None and len(self.popup) > 2 else "files kept"
-            dr.text(((W - dr.textlength("SAVE FAILED", font=F12B)) / 2, 45), "SAVE FAILED", font=F12B,
-                    fill=(255, 90, 90))
-            dr.text(((W - dr.textlength(fit_text(dr, head, F11, 250), font=F11)) / 2, 66),
-                    fit_text(dr, head, F11, 250), font=F11, fill=TXT)
-            dr.text(((W - dr.textlength(fit_text(dr, kept, F10, 250), font=F10)) / 2, 83),
-                    fit_text(dr, kept, F10, 250), font=F10, fill=DIM)
+            lcd(47, "SAVE FAILED", (255, 90, 90))
+            lcd(64, head, TXT)
+            lcd(80, kept, DIM)
             foot = "enter / esc close"
         if self.edit is not None and self.edit[0] == "MixName":
             t = self.edit[1]
             cursor = "_" if int(time.monotonic() * 2) % 2 else " "
-            dr.rectangle((50, 96, W - 51, 110), fill=(0, 0, 0), outline=CUE_COL)
-            dr.text((53, 97), t[-34:] + cursor, font=F10B, fill=(255, 255, 255))
+            dr.rectangle((43, 96, W - 44, 110), fill=(0, 0, 0), outline=CUE_COL)
+            dm_text(dr, 46, 99, t[-37:] + cursor, 38, (255, 255, 255))
             foot = "type, enter to keep, esc to cancel"
-        dr.text(((W - dr.textlength(foot, font=F9)) / 2, 115), foot, font=F9, fill=DIM)
+        lcd(115, foot, DIM)
 
     def draw_quit_ask(self, dr):
         dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
-        for y, t, f, c in ((46, "QUIT WHILE SAVING?", F12B, (255, 180, 40)),
-                           (67, "The mix is still being written.", F10, TXT),
-                           (81, "Enter / esc keeps the app open.", F9, DIM)):
+        head, why = ("QUIT WHILE SAVING?", "The mix is still being written.") if self.vid.saving else             ("QUIT WHILE PLAYING?", "Music will stop.")
+        for y, t, f, c in ((44, head, F12B, (255, 180, 40)),
+                           (62, why, F10, TXT),
+                           (79, "Enter / esc keeps the app open.", F9, DIM)):
             dr.text(((W - dr.textlength(t, font=f)) / 2, y), t, font=f, fill=c)
         for i, t in enumerate(("KEEP OPEN", "QUIT ANYWAY")):
-            bx = 50 + i * 112
+            bx = 51 + i * 112
             on = self.quit_ask == i
             dr.rectangle((bx, 98, bx + 105, 116), fill=(150, 20, 20) if on and i else (36, 52, 86) if on else BG,
                          outline=(255, 255, 255) if on else DIM)
@@ -9484,9 +11332,9 @@ class App:
         else:
             head = "REC PAUSE" + ("  ●" if int(time.monotonic() * 2) % 2 else "  ○")
             col = (255, 150, 90) if int(time.monotonic() * 2) % 2 else (150, 160, 175)
-        dr.rectangle((0, 0, W - 1, 21), fill=(12, 14, 22), outline=col)
-        dr.text((4, 2), head, font=F12B, fill=col)
-        dr.text((4, 14), "press Record again to cancel · starts at real start", font=F9, fill=DIM)
+        dr.rectangle((0, 0, W - 1, 23), fill=(12, 14, 22), outline=col)
+        dr.text((4, 0), head, font=F12B, fill=col)
+        dr.text((4, 12), "press Record again to cancel · starts at real start", font=F9, fill=DIM)
 
     def overlay_frame(self, fr):
         """one post-draw pass, so panel and HDMI see the same banner / dialog in every view"""
@@ -9516,10 +11364,41 @@ class App:
 
     def draw_toast(self, dr):
         if self.toast_msg and time.monotonic() < self.toast_t:
-            tw = dr.textlength(self.toast_msg, font=F10B)
+            msg = self.toast_msg if len(self.toast_msg) <= 50 else self.toast_msg[:49] + "…"
+            tw = dr.textlength(msg, font=F10B)
             x = (W - tw) / 2
             dr.rounded_rectangle((x - 8, 44, x + tw + 8, 62), 4, fill=(20, 20, 28), outline=CUE_COL)
-            dr.text((x, 47), self.toast_msg, font=F10B, fill=TXT)
+            dr.text((x, 47), msg, font=F10B, fill=TXT)
+
+    mq_now, mq_old = {}, {}     # 0.3.133: scrolling slot -> [what it shows, since when]
+
+    def mq_begin(self):
+        """a new frame: a slot that is not asked for in it starts again from the beginning"""
+        self.mq_old, self.mq_now = self.mq_now, {}
+
+    def mq_t(self, slot, key):
+        """seconds since slot began to show key (the selection and its whole text)"""
+        e = self.mq_now.get(slot) or self.mq_old.get(slot)
+        now = time.monotonic()
+        if e is None or e[0] != key:
+            e = [key, now]
+        self.mq_now[slot] = e
+        return now - e[1]
+
+    def mq_cut(self, slot, sel, text, cols):
+        """text for a field of cols cells: as it is when it fits, else scrolling (marquee)"""
+        if len(text) <= cols:
+            return text
+        return marquee(text, cols, self.mq_t(slot, (sel, text)))
+
+    def mq_fit(self, slot, sel, dr, text, font, maxw):
+        """mq_cut for a field of maxw pixels"""
+        if len(text) < 2 or dr.textlength(text, font=font) <= maxw:
+            return text
+        t = marquee(text, len(text) - 1, self.mq_t(slot, (sel, text)))
+        while t and dr.textlength(t, font=font) > maxw:
+            t = t[:-1]
+        return t
 
     def draw_menu(self, dr):
         self.draw_menu_page(dr)
@@ -9527,6 +11406,15 @@ class App:
             self.draw_ask(dr)
 
     def draw_menu_page(self, dr):
+        if self.km_ui:
+            self.draw_km(dr)
+            return
+        if self.am_ui:
+            self.draw_am(dr)
+            return
+        if self.geq_ui:
+            self.draw_geq(dr)
+            return
         """0.3.58: full screen, header bar, 16 px rows (8 shown, scrolling), footer bar; 0.3.91: dot matrix"""
         if self.scan is not None:
             self.draw_scan(dr)
@@ -9549,7 +11437,7 @@ class App:
         title = (group.upper() if group else "NETWORK" if net else "BLUETOOTH" if btmenu else "HDMI OUTPUT" if hdmi else
                  "AUDIO OUTPUTS" if aud else "MENU")
         lcd(4, 3, title, DECK_COL[0])
-        sub = ("" if group else "NAS, SMB" if net else "audio" if btmenu else "" if hdmi else "master, phones" if aud else f"CZ DJ {VERSION}")
+        sub = ("" if group else "NAS, SMB" if net else "audio" if btmenu else "" if hdmi else "master, phones" if aud else f"ZeroJ {VERSION}")
         lcd(10 + len(title) * 6, 3, sub, DIM)
         pos = f"{self.menu_i + 1}/{len(self.menu)}"
         lcd(W - 3 - len(pos) * 6, 3, pos, DIM)
@@ -9563,17 +11451,24 @@ class App:
                 dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
             sub_m = (m in GROUPS or m in ("Network", "Audio outputs", "Bluetooth audio", "HDMI output")) and not (net or btmenu or hdmi or aud)
             white = i == self.menu_i
-            lcd(4, y + 3, ("> " if sub_m else "") + m,
-                (255, 255, 255) if white else (240, 210, 120) if sub_m else (170, 200, 225), 25)
+            label = ("> " if sub_m else "") + m
+            if white:
+                label = self.mq_cut("label", (id(self.menu), i), label, 26)
+            lcd(4, y + 3, label,
+                (255, 255, 255) if white else (240, 210, 120) if sub_m else (170, 200, 225), 26)
             if self.edit is not None and (net and self.edit[0] == m or aud and m == "Rename"):
                 t = "*" * len(self.edit[1]) if m == "Password" else self.edit[1]
                 cursor = "_" if int(time.monotonic() * 2) % 2 else " "
-                dr.rectangle((153, y + 1, 305, y + 14), fill=(0, 0, 0), outline=CUE_COL)
-                lcd(155, y + 3, t[-24:] + cursor, (255, 255, 255), 25)
+                dr.rectangle((158, y + 1, 310, y + 14), fill=(0, 0, 0), outline=CUE_COL)
+                lcd(160, y + 3, t[-24:] + cursor, (255, 255, 255), 25)
                 continue
-            lcd(154, y + 3, self.menu_value(m) or "", CUE_COL, 25, right=True)
+            dr.rectangle((159, y + 3, 159, y + 11), fill=DM_BG)
+            value = self.menu_value(m, full=white) or ""
+            if white:
+                value = self.mq_cut("value", (id(self.menu), i), value, 25)
+            lcd(160, y + 3, value, CUE_COL, 25, right=True)
             if m == "Analyse all" and self.jobs.bulk_on:
-                self.bar(dr, 4, y + 13, 149, 3, self.jobs.bulk_progress()[2])
+                self.bar(dr, 4, y + 13, 155, 3, self.jobs.bulk_progress()[2])
         if top > 0:
             dr.polygon(((W - 9, y0 + 5), (W - 5, y0 + 1), (W - 1, y0 + 5)), fill=DIM)
         if top + rows < n:
@@ -9585,7 +11480,7 @@ class App:
             s1 = "type, enter to keep, esc to cancel" if self.edit is not None else                 self.net_msg or ("enter: type the name   \u2190 \u2192: find shares"
                                  if self.menu[self.menu_i] == "Share" else "Find NAS, then user, password and share")
             c1 = TXT if self.net_msg and self.edit is None else DIM
-            s2 = "Streamed through RAM, no copy kept" if self.net.get("mode") == "ram" else                 "Copies kept in the library: From NAS"
+            s2 = "Off: no copy kept, just audio cache" if self.net.get("mode") == "ram" else                 "Copies kept in the library: From NAS"
         elif aud:
             if self.edit is not None:
                 s1, c1 = "type a nickname (empty: default)  enter / esc", DIM
@@ -9593,7 +11488,7 @@ class App:
                 s1 = self.aud_msg or ("Outputs: " + ", ".join(self.aud_name(d["key"]) for d in self.aud_devs)
                                       if self.aud_devs else "Reading the outputs\u2026")
                 c1 = TXT if self.aud_msg else DIM
-            s2 = "left/right: choose  enter on Rename: type a name"
+            s2 = "z/c: choose  enter on Rename: type a name"
         elif sound:
             i = self.menu[self.menu_i]
             if i == "Safe buffer":
@@ -9604,7 +11499,7 @@ class App:
                 s2 = "on the master: recordings and cued master too"
             else:
                 s1 = f"compressor on the master: reducing {abs(MIX.comp_gr):.1f} dB"
-                s2 = "left/right change; changing a value makes it Custom"
+                s2 = "z/c change; changing a value makes it Custom"
             c1 = DIM
         elif hdmi:
             s1, c1 = f"current: {self.hdmi_mode}  -  applies on next launch", CUE_COL
@@ -9631,10 +11526,14 @@ class App:
                 t = d.status or (f"{d.eff_bpm():.1f} {d.title}" if d.loaded else "empty")
                 lcd(4 + d.idx * 162, y + 2, f"{d.name} {t}", DECK_COL[d.idx], 25)
             s1 = None
-            s2 = "up/down select  left/right change  enter  esc"
+            s2 = "f/x select  z/c change  enter  esc"
             if self.menu[self.menu_i] == "Analyse all":
                 s2 = ("enter: stop" if self.jobs.bulk_on else "enter: all tracks on card") + \
                      " - waits while decks play"
+            if self.menu[self.menu_i] == "Remap keys":
+                s2 = "enter: choose which key does what on the mixer"
+            if self.menu[self.menu_i] == "Auto mix":
+                s2 = "enter: the presets that space uses"
             if self.menu[self.menu_i] == "BT adaptor":
                 s2 = self.radio["msg"] or ("plug in a USB Bluetooth adaptor to switch"
                                            if len(self.radio["list"] or []) < 2 else
@@ -9654,13 +11553,13 @@ class App:
     def deck_line(self, dr, y):
         """the decks' status line of the library and menu footers"""
         for d in self.decks:
-            x = 2 + d.idx * 160
-            dr.rectangle((x, y + 2, x + 9, y + 11), fill=DECK_COL[d.idx])
+            x = 4 + d.idx * 162
+            dr.rectangle((x, y + 2, x + 8, y + 10), fill=DECK_COL[d.idx])
             dr.text((x + 2, y + 1), d.name, font=F9B, fill=(0, 0, 0))
             t = d.status or (f"{d.eff_bpm():.1f} {d.title}" if d.loaded else "empty")
-            while t and dr.textlength(t, font=F9) > 144:
+            while t and dr.textlength(t, font=F9) > 138:
                 t = t[:-1]
-            dr.text((x + 13, y + 1), t, font=F9, fill=TXT if d.playing else DIM)
+            dr.text((x + 12, y + 1), t, font=F9, fill=TXT if d.playing else DIM)
 
     def draw_bt_list(self, dr, scanning):
         """NETMENU-style overlay: scan progress / discovered + paired devices (8-row browser untouched)"""
@@ -9682,7 +11581,7 @@ class App:
             return t
 
         dr.rounded_rectangle((x0, y0, x0 + w, y0 + h), 5, fill=(16, 16, 24), outline=DECK_COL[0])
-        dr.text((x0 + 8, y0 + 3), "BLUETOOTH SCAN" if scanning else "BLUETOOTH DEVICES",
+        dr.text((x0 + 10, y0 + 3), "BLUETOOTH SCAN" if scanning else "BLUETOOTH DEVICES",
                 font=F10B, fill=DECK_COL[0])
         if scanning:
             frac = (1.0 if sc["done"] else min(0.99, (time.monotonic() - sc["t0"]) / BT_SCAN_SEC))
@@ -9690,7 +11589,7 @@ class App:
         else:
             frac, tag = 1.0, f"{len(b['devs'])}"
         tw = dr.textlength(tag, font=F9)
-        dr.text((x0 + w - 8 - tw, y0 + 4), tag, font=F9, fill=DIM)
+        dr.text((x0 + w - 9 - tw, y0 + 4), tag, font=F9, fill=DIM)
         by = y0 + 18
         dr.rectangle((x0 + 10, by, x0 + w - 10, by + 3), fill=(40, 40, 52))
         dr.rectangle((x0 + 10, by, x0 + 10 + int((w - 20) * frac), by + 3),
@@ -9702,11 +11601,16 @@ class App:
                 dr.rectangle((x0 + 3, yy - 1, x0 + w - 3, yy + 12), fill=(40, 60, 100))
             if what == "dev":
                 mark = "\u2713 " if d["connected"] else ("\u2605 " if d["paired"] else "\u00b7 ")
-                lab = fit(mark + (d["name"] or "(no name)"), F10B if d["connected"] else F10, w - 80)
+                f = F10B if d["connected"] else F10
+                if top + r == i:
+                    mw = dr.textlength(mark, font=f) + 1
+                    lab = mark + self.mq_fit("bt", (i, d["mac"]), dr, d["name"] or "(no name)", f, w - 108 - mw)
+                else:
+                    lab = fit(mark + (d["name"] or "(no name)"), f, w - 108)
                 mac = d["mac"][-14:]
                 dr.text((x0 + 10, yy), lab, font=F10B if d["connected"] else F10,
                         fill=PLAY_COL if d["connected"] else TXT if d["paired"] else DIM)
-                dr.text((x0 + w - 8 - dr.textlength(mac, font=F9), yy + 1), mac, font=F9, fill=CUE_COL)
+                dr.text((x0 + w - 9 - dr.textlength(mac, font=F9), yy + 1), mac, font=F9, fill=CUE_COL)
             else:
                 dr.text((x0 + 10, yy), "Scan again" if what == "again" else "Back", font=F10, fill=TXT)
         yy = y0 + 30 + vis * 15
@@ -9714,7 +11618,7 @@ class App:
               b["status"].get("note") or (f"{len(b['devs'])} devices: enter to use one" if scanning else
                                            "pick a speaker, then Connect")
         dr.text((x0 + 10, yy), fit(msg, F9, w - 20), font=F9, fill=TXT)
-        dr.text((x0 + 10, yy + 12), "up/down select  enter use  c connect  z disconnect  esc back",
+        dr.text((x0 + 10, yy + 12), "f/x pick  enter use  c/z con/disc  esc back",
                 font=F9, fill=DIM)
 
     def draw_help(self, dr):
@@ -9727,7 +11631,7 @@ class App:
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
         lcd(4, 3, title, DECK_COL[0], len(title))
-        lcd(10 + len(title) * 6, 3, "keys", DIM, 4)
+        lcd(10 + len(title) * 6, 3, "Keys", DIM, 4)
         pos = f"{self.help_i + 1}/{len(HELP)}"
         lcd(W - 3 - len(pos) * 6, 3, pos, DIM, len(pos))
         shown, rh, y0, n = 8, 16, 16, len(rows)
@@ -9751,13 +11655,15 @@ class App:
             dr.polygon(((W - 9, yb - 6), (W - 5, yb - 2), (W - 1, yb - 6)), fill=DIM)
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
-        lcd(4, y + 2, "up/down select  left/right page  esc back", TXT, 52)
-        lcd(4, y + 13, "pairs like q / p are deck A / deck B", DIM, 52)
+        lcd(4, y + 2, "F/X select  Z/C page  ESC back", TXT, 52)
+        lcd(4, y + 13, "Pairs like Q / P are deck A / deck B", DIM, 52)
 
     def draw_lib(self):
         _meta_dl[0] = time.monotonic() + 0.004            # 0.3.51: metadata read budget for this frame
+        self.mq_begin()
         img = Image.new("RGB", (W, H), BG)
         dr = FastDraw(img)
+        dr.lcd = True                              # 0.3.114: LCD strips, as in the menu
         self.dz = self.cover_last = None
         if DIRTY and HIRES and hd_lib() is not None:
             dr.log = []
@@ -9785,13 +11691,13 @@ class App:
 
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
         if rb_on:
-            dr.rectangle((3, 1, 22, 12), fill=(150, 230, 160))   # little RB badge
-            dr.text((6, 0), "RB", font=F9B, fill=(10, 10, 10))
+            dr.rectangle((3, 2, 22, 12), fill=(150, 230, 160))   # little RB badge
+            dr.text((7, 2), "RB", font=F9B, fill=(10, 10, 10))
             dr.text((26, 0), "LIBRARY", font=F12B, fill=(150, 230, 160))
         else:
             dr.text((4, 0), "LIBRARY", font=F12B, fill=DECK_COL[0])
-        relx = 98 if rb_on else 54
-        rel = fit(rel, F10, W - relx - 76)
+        relx = 74 if rb_on else 52
+        rel = self.mq_fit("head", 0, dr, rel, F10, W - relx - 76)
         dr.text((relx, 1), rel, font=F10, fill=DIM)
         st = (MODES[self.browse_mode] if self.browse_mode else
               "BPM \u2191" if self.sort_bpm else "A-Z")
@@ -9823,38 +11729,55 @@ class App:
         elif not n:
             dr.text((10, 40), "No music yet.", font=F14B, fill=TXT)
             dr.text((10, 60), "Copy mp3 / flac / wav / m4a files to", font=F11, fill=DIM)
-            dr.text((10, 76), fit(MUSIC, F12B, W - 20), font=F12B, fill=TXT)
+            dr.text((10, 76), self.mq_fit("music", 0, dr, MUSIC, F12B, W - 20), font=F12B, fill=TXT)
+        mounts = self.usb_mounts()
         for r in range(rows):
             i = self.top + r
             if i >= n:
                 break
             name, isdir = self.entries[i]
             y = y0 + r * rh
+
+            def name_fit(t, font, maxw, i=i, name=name):          # 0.3.133: the selected row scrolls
+                if i != self.sel:
+                    return fit(t, font, maxw)
+                return self.mq_fit("row", (self.net_path, self.dir, i, name), dr, t, font, maxw)
+
+            it = self.tag_item(i, mounts)
+            tx0 = 4 if it is None else 17              # 0.3.114: room for the check box
             e = self.flat_rows[i] if (self.browse_mode and i < len(self.flat_rows)) else None
             p = e.path if (e is not None and e.source != "NAS") else self.path_of(name)
             if i == self.sel:
                 dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
             if isdir == "group":
                 dr.rectangle((0, y, W - 1, y + rh - 1), fill=(28, 40, 64))
-                dr.text((4, y), fit(name.upper(), F9B, W - 8), font=F9B, fill=(150, 230, 160))
+                dr.text((4, y + 2), name_fit(name.upper(), F9B, W - 8), font=F9B, fill=(150, 230, 160))
                 continue
             if isdir == "net":
                 lab = f"\u25b8 NAS  {self.net['host']}/{self.net['share']}" if self.net_ready() else \
                     "\u25b8 NAS  (set up: esc > Network)"
-                dr.text((4, y), fit(lab, F12B, W - 8), font=F12B, fill=(120, 200, 255))
+                dr.text((4, y), name_fit(lab, F12B, W - 8), font=F12B, fill=(120, 200, 255))
                 continue
             if isdir == "usb":
                 u = next((x for x in self.usb if x[0] == name), (name, name, "", ""))
                 sw = dr.textlength(u[2], font=F10)
-                lab = fit(f"\u25b8 USB  {u[1]}", F12B, W - 16 - sw)
+                lab = name_fit(f"\u25b8 USB  {u[1]}", F12B, W - 16 - sw)
                 dr.text((4, y), lab, font=F12B, fill=(150, 230, 160))
-                dr.text((W - 4 - sw, y + 2), u[2], font=F10, fill=DIM)
+                dr.text((W - 4 - sw, y + 1), u[2], font=F10, fill=DIM)
                 continue
             if isdir == "rec":
-                dr.text((4, y), fit("\u25b8 " + REC_LABEL, F12B, W - 8), font=F12B, fill=(150, 230, 160))
+                dr.text((4, y), name_fit("\u25b8 " + REC_LABEL, F12B, W - 8), font=F12B, fill=(150, 230, 160))
                 continue
+            if it is not None:
+                st = self.tag_state(it["key"])
+                dr.rectangle((4, y + 3, 12, y + 11), fill=DM_BG,
+                             outline=CUE_COL if st == 2 else (110, 120, 150))
+                if st:
+                    dr.rectangle((6, y + 5, 10, y + 9), fill=CUE_COL if st == 2 else (110, 120, 150))
+                if dr.log is not None:
+                    dr.log.append(("tick", y, st))
             if isdir:
-                dr.text((4, y), fit("\u25b8 " + name, F12B, W - 8), font=F12B, fill=(240, 210, 120))
+                dr.text((tx0, y), name_fit("\u25b8 " + name, F12B, W - 4 - tx0), font=F12B, fill=(240, 210, 120))
                 continue
             meta = (e.title, e.artist, e.bpm, e.seconds) if e and (e.title or e.bpm) else None
             if meta is None:
@@ -9864,7 +11787,7 @@ class App:
                 meta = None
             for d in self.decks:
                 if d.path == p:
-                    dr.rectangle((W - 12 - 12 * (1 - d.idx), y + 1, W - 3 - 12 * (1 - d.idx), y + rh - 2),
+                    dr.rectangle((W - 14 - 12 * (1 - d.idx), y + 1, W - 5 - 12 * (1 - d.idx), y + rh - 2),
                                  fill=DECK_COL[d.idx])
             if self.jobs.cur and self.jobs.cur[0] == p:
                 dr.rectangle((0, y + rh - 2, int(W * self.jobs.prog), y + rh - 1), fill=CUE_COL)
@@ -9879,25 +11802,37 @@ class App:
                     if any(abs(bpm * k / tb - 1) < 0.06 for k in (0.5, 1, 2)):
                         bc = PLAY_COL
                 dr.text((W - 100, y), f"{bpm:5.1f}", font=F12B, fill=bc)
-                dr.text((W - 58, y), mmss(meta[3]) if meta[3] else "--:--", font=F11, fill=DIM)
+                dr.text((W - 58, y + 1), mmss(meta[3]) if meta[3] else "--:--", font=F11, fill=DIM)
             elif self.net_path is not None:
                 sz = self.net_info.get(name, (0, 0))[0]
-                dr.text((W - 100, y), f"{sz / 1e6:5.1f} MB", font=F10, fill=DIM)
+                dr.text((W - 100, y + 1), f"{sz / 1e6:5.1f} MB", font=F10, fill=DIM)
             elif waiting:
                 dr.text((W - 100, y), "\u2026", font=F12B, fill=DIM)
             elif self.jobs.pending(p):
                 dr.text((W - 100, y), "\u2026", font=F12B, fill=CUE_COL)
             else:
                 dr.text((W - 100, y), "-", font=F12B, fill=DIM)   # no BPM known, never a false zero
-            dr.text((4, y), fit(title, F11, W - 108), font=F11, fill=TXT)
+            dr.text((tx0, y + 1), name_fit(title, F11, W - 104 - tx0), font=F11, fill=TXT)
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
         self.deck_line(dr, y)
-        hint = ("z/c load A/B  n rename  space video  esc up  tab mix" if self.rec_view else
-                "z/c load A/B  left/right page  enter open  b view  a analyse  esc local  tab mix" if rb_on else
-                "z/c load A/B  left/right page  enter open  b view  esc up  tab mix" if self.net_path is not None else
-                "z/c load A/B  left/right page  enter open  b view  a analyse  tab mix")
-        dr.text((4, y + 12), hint, font=F9, fill=DIM)
+        hcol = DIM
+        if self.rec_view:
+            hint = "z/c load  n rename  space video  esc up  tab mix"
+        elif self.card_copy is not None:
+            hint, hcol = self.copy_status(), CUE_COL
+        elif self.tags:
+            hint, hcol = f"{len(self.tags)} ticked  s copy to card  shift+space clear", CUE_COL
+        elif self.net_path is not None or U.root_of(self.dir, mounts):
+            hint = "space tick  r/v page  z/c load  b view  tab mix"
+        else:
+            hint = "z/c load r/v page ok open b view a analyse tab mix"
+        c = self.card_copy
+        if c is not None and c.total:
+            dr.rectangle((0, y + 22, int((W - 1) * min(1.0, c.bytes / c.total)), y + 23), fill=CUE_COL)
+            if dr.log is not None:
+                dr.log.append(("copybar", int((W - 1) * c.bytes / c.total)))
+        dr.text((4, y + 12), hint[:52], font=F9, fill=hcol)
         self.draw_toast(dr)
         if dr.log is None:
             return dr.frame()
@@ -10006,6 +11941,9 @@ class App:
                     self.scroll_lanes()
                     self.scroll_jogs()
                     self.panel_titles()
+                    panel = getattr(self.screen, "panel", self.screen)
+                    if isinstance(panel, FbScreen):
+                        panel.still = self.mode != "mix"
                     self.screen.show(fr)
                 else:
                     t1 = time.monotonic()
@@ -10024,6 +11962,7 @@ class App:
                 self.held(now - last)
                 last = now
                 self.poll_fetch()
+                self.poll_copy()
                 if self.mode == "lib" and self.net_path is None and now - self.usb_t > 2.0 and self.at_top():
                     self.usb_scan()
                 if self._reselect and not self.net_busy:
@@ -10053,9 +11992,16 @@ class App:
                     for d in self.decks:
                         if d.loaded:
                             self.prefetch(d)
+                            for x in d.hot:
+                                if x is not None:
+                                    self.prefetch(d, x, 4)
                 if getattr(self.keys, "quit", False):
                     break
         finally:
+            try:
+                self.ind_close()
+            except Exception:
+                pass
             try:
                 if self.rec_arm is not None:
                     self.rec_arm_cancel()           # armed but not started: leave no files on quit
@@ -10076,6 +12022,9 @@ class App:
             self.save_cfg()
             self.jobs.run = False
             self.jobs.bulk_stop()
+            if self.card_copy is not None:
+                self.card_copy.cancel()
+                self.card_copy.thread.join(3)        # the part file is removed
             self.drops.gap_max = max(self.drops.gap_max, float(self.eng.m.gap))
             self.drops.write("quit  " + self.drops.summary())
             self.eng.close()
@@ -10111,6 +12060,7 @@ def main():
     log = crash_log()
     app = App()
     log.write("jog prewarm %.0f ms\n" % getattr(Skin, "warm_ms", 0))
+    app.splash(0.75)
     if HIRES:                                      # 0.3.57: the HDMI 7-segment twins (about 20 ms each on the CM0)
         t0 = time.monotonic()
         for h, cols, chars in ((11, (SEG_ON,), "0123456789+-.% "), (9, (SEG_ON, SEG_RED), "0123456789:- ")):
@@ -10128,6 +12078,7 @@ def main():
     for name in ("SIGTERM", "SIGINT", "SIGHUP"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *a: setattr(app, "run", False))
+    app.splash(1.0)
     app.main()
     log.write(time.strftime("%H:%M:%S quit\n"))
 

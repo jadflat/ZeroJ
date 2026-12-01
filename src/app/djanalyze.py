@@ -1,4 +1,4 @@
-"""CZ DJ track analysis: decode a track with ffmpeg to raw PCM and work out its waveform, BPM and beat grid.
+"""ZeroJ track analysis: decode a track with ffmpeg to raw PCM and work out its waveform, BPM and beat grid.
 
     python3 djanalyze.py <track> [cache_dir]      -> prints "P <0..1>" progress lines, then "OK <npz path>"
 

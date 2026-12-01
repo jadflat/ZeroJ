@@ -1,6 +1,6 @@
 """rbcue.py -- read Rekordbox export cue points, read-only, standard library only.
 
-This module never writes to the drive it reads. It is meant for CZ DJ 0.3.27:
+This module never writes to the drive it reads. It is meant for ZeroJ 0.3.27:
 the app only needs ONE cue per track, in seconds. The caller chooses the source
 with mode="memory" (default), "hotA" or "both"; loops, hot cues B/C/D and beat
 grids are never used, so no multi-hot-cue UI is reintroduced.

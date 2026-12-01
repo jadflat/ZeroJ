@@ -1,4 +1,4 @@
-/* 0.3.57 native HDMI (NATIVE 1080): CZ DJ draws its 320x170 frame as usual; the text and the 7-segment
+/* 0.3.57 native HDMI (NATIVE 1080): ZeroJ draws its 320x170 frame as usual; the text and the 7-segment
    numbers are kept aside as full-resolution overlays. This library scales the text-free low-res base by s
    (nearest) into the RGB565 framebuffer, only in the dirty cells, then blends the overlays over it, again
    only inside dirty cells. Everything is clipped to the w*s x h*s frame (and to cw x chh) placed at (ox, oy) in fb.
@@ -22,6 +22,8 @@
 #endif
 
 static inline uint16_t pk(int r, int g, int b) { return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)); }
+
+static uint8_t loop_col[3] = {255, 190, 0};
 
 EXPORT int hd_version(void) { return 11; }    /* 11: hd_pjog_set / hd_ptext_set / hd_jog_run2; 10: hd_jog_set / hd_jog_run; 9: hd_scroll_draw2 / hd_scroll_run2 (panel lanes); 8: hd_scroll_*; 7: hd_frame_r / hd_copy_rects / hd_565 */
 
@@ -702,6 +704,8 @@ static double sc_pos(lane_t *l, double now)
     return p;
 }
 
+EXPORT void hd_loop_col(int r, int g, int b) { loop_col[0] = (uint8_t)r; loop_col[1] = (uint8_t)g; loop_col[2] = (uint8_t)b; }
+
 static inline uint16_t sc_blend(uint16_t v, int r, int g, int b, double k)
 {
     int vr = (v >> 11) << 3, vg = ((v >> 5) & 63) << 2, vb = (v & 31) << 3;
@@ -745,7 +749,7 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
                 for (int j = 0; j < 3; j++) {
                     int q = src[j];
                     if (m & 1) { q -= q >> 2; q -= q >> 3; }
-                    if (m & 2) q = (int)(q * 0.55 + (j == 0 ? 255 : j == 1 ? 180 : 0) * 0.3);
+                    if (m & 2) q = (int)(q * 0.5 + loop_col[j] * 0.45);
                     rgb[j] = q;
                 }
                 pal[c][m] = pk(rgb[0], rgb[1], rgb[2]);
@@ -773,6 +777,9 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
                     *q = sc_blend(*q, 120, 120, 120, 0.5);
             }
     }
+    for (int i = 0; i < w; i++)                   /* the loop's solid edges */
+        if (lp[i] && (X0 + i < xa + 2 * s || X0 + i >= xb - 2 * s))
+            for (int Y = 0; Y < H; Y++) out[(size_t)Y * w + i] = pk(loop_col[0], loop_col[1], loop_col[2]);
     {
         int x = (int)(llround(l->cue * l->pps * s) - P + CX - X0);
         const uint8_t *c = l->cue_col;

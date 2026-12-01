@@ -1,4 +1,4 @@
-/* czmix.c - C pixel renderer for CZ DJ draw_mix hot paths.
+/* czmix.c - C pixel renderer for ZeroJ draw_mix hot paths.
  * Plain C99, no deps. Draws into numpy RGB uint8 buffer (H*W*3) in place.
  * 0.3.70: constants and formulas match the current Python draw_mix exactly
  * (LOOP_COL 255,180,0; CUE_LIGHT 30,125,255; float glow colours).
@@ -16,6 +16,9 @@
 EXPORT int cmix_version(void) { return 3; }   /* 3: cmix_wave_x / cmix_ovx / cmix_box (0.3.75) */
 
 static inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static uint8_t loop_col[3] = {255, 190, 0};
+EXPORT void cmix_loop_col(int r, int g, int b) { loop_col[0] = (uint8_t)r; loop_col[1] = (uint8_t)g; loop_col[2] = (uint8_t)b; }
 
 EXPORT void cmix_copy(uint8_t *dst, const uint8_t *src, int n) {
     memcpy(dst, src, (size_t)n);
@@ -39,7 +42,7 @@ EXPORT void cmix_overview(uint8_t *fr, int W, int H, int y0, int oh,
                           const uint8_t *img, const uint8_t *dim,
                           int pos_x, int loop_a, int loop_b, int cue_x,
                           int flash) {
-    static const uint8_t loop_col[3] = {255, 180, 0}, cue_col[3] = {30, 125, 255};
+    static const uint8_t cue_col[3] = {30, 125, 255};
     if (y0 < 0 || y0 + oh > H) return;
     for (int y = 0; y < oh; y++) {
         uint8_t *d = fr + ((size_t)(y0 + y) * W) * 3;
@@ -53,7 +56,7 @@ EXPORT void cmix_overview(uint8_t *fr, int W, int H, int y0, int oh,
         if (lb > la) {
             uint8_t *p = d + la * 3;
             for (int x = la; x < lb; x++, p += 3)
-                for (int k = 0; k < 3; k++) p[k] = (uint8_t)((p[k] + loop_col[k]) / 2);
+                for (int k = 0; k < 3; k++) p[k] = (uint8_t)((p[k] + loop_col[k] * 3) / 4);
         }
         if (cue_x >= 0 && cue_x < W && y < 3) {
             uint8_t *p = d + cue_x * 3;
@@ -79,7 +82,7 @@ EXPORT void cmix_wave(uint8_t *fr, int W, int H, int y0, int wh,
                       int beat_k0, int beat_k1, double beat_spb, double beat_grid0, int beat_c0, int beat_pps,
                       int cue_x, int play_cx,
                       double beat_phase, int playing) {
-    static const uint8_t loop_col[3] = {255, 180, 0}, cue_col[3] = {30, 125, 255};
+    static const uint8_t cue_col[3] = {30, 125, 255};
     if (y0 < 0 || y0 + wh > H) return;
     memcpy(fr + (size_t)y0 * W * 3, bg, (size_t)wh * W * 3);
     double half = (wh - 2) / 2.0;
@@ -115,7 +118,7 @@ EXPORT void cmix_wave(uint8_t *fr, int W, int H, int y0, int wh,
         for (int y = 0; y < wh; y++) {
             uint8_t *p = fr + ((size_t)(y0 + y) * W + la) * 3;
             for (int x = la; x < lb; x++, p += 3)
-                for (int k = 0; k < 3; k++) p[k] = (uint8_t)(p[k] * 0.55f + loop_col[k] * 0.3f);
+                for (int k = 0; k < 3; k++) p[k] = (uint8_t)(p[k] * 0.5f + loop_col[k] * 0.45f);
         }
     }
     if (beat_k1 - beat_k0 < 200) {
@@ -134,6 +137,10 @@ EXPORT void cmix_wave(uint8_t *fr, int W, int H, int y0, int wh,
             for (int y = wh-ln; y < wh; y++) { uint8_t *p = fr + ((size_t)(y0+y)*W+x)*3; p[0]=cr;p[1]=cg;p[2]=cb; }
         }
     }
+    if (lb > la)                                  /* the loop's solid edges */
+        for (int x = la; x < lb; x++)
+            if ((x < la + 2 && la > 0) || (x >= lb - 2 && lb < W))
+                for (int y = 0; y < wh; y++) memcpy(fr + ((size_t)(y0 + y) * W + x) * 3, loop_col, 3);
     if (cue_x >= 0 && cue_x < W) {
         for (int y = 0; y < wh; y++) {
             uint8_t *p = fr + ((size_t)(y0+y)*W+cue_x)*3;
@@ -325,11 +332,11 @@ EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh
     if (la < 0) la = 0;
     if (lb > w) lb = w;
     if (lb > la) {
-        const double add[3] = {255 * 0.3, 180 * 0.3, 0 * 0.3};
+        const double add[3] = {loop_col[0] * 0.45, loop_col[1] * 0.45, loop_col[2] * 0.45};
         for (int y = 0; y < wh; y++) {
             uint8_t *p = PX(la, y);
             for (int x = la; x < lb; x++, p += 3)
-                for (int k = 0; k < 3; k++) p[k] = (uint8_t)((double)(float)(p[k] * 0.55f) + add[k]);
+                for (int k = 0; k < 3; k++) p[k] = (uint8_t)((double)(float)(p[k] * 0.5f) + add[k]);
         }
     }
     if ((long long)k1 - k0 < 200)
@@ -346,6 +353,10 @@ EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh
             for (int y = 0; y < ln; y++) rgb3(PX(x, y), cr, cg, cb);
             for (int y = wh - ln; y < wh; y++) rgb3(PX(x, y), cr, cg, cb);
         }
+    if (lb > la)                                  /* the loop's solid edges */
+        for (int x = la; x < lb; x++)
+            if ((x < la + 2 && la > 0) || (x >= lb - 2 && lb < w))
+                for (int y = 0; y < wh; y++) memcpy(PX(x, y), loop_col, 3);
     if (cue_x >= 0 && cue_x < w) {
         for (int y = 0; y < wh; y++) memcpy(PX(cue_x, y), cue_col, 3);
         for (int y = 0; y < 4; y++)
@@ -369,7 +380,7 @@ EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh
 /* App.overview for the strip [x0, x0 + w); img, dim: 8 x w x 3. pos: 0..w; [la, lb): the loop. */
 EXPORT void cmix_ovx(uint8_t *fr, int W, int H, int x0, int w, int y0, const uint8_t *img, const uint8_t *dim,
                      int pos, int la, int lb, int cue_x, int flash) {
-    static const uint8_t loop_col[3] = {255, 180, 0}, cue_col[3] = {30, 125, 255};
+    static const uint8_t cue_col[3] = {30, 125, 255};
     if (x0 < 0 || w <= 0 || x0 + w > W || y0 < 0 || y0 + 8 > H) return;
     int x = iclamp(pos, 0, w), a = iclamp(la, 0, w), b = iclamp(lb, 0, w);
     for (int y = 0; y < 8; y++) {
@@ -378,7 +389,7 @@ EXPORT void cmix_ovx(uint8_t *fr, int W, int H, int x0, int w, int y0, const uin
         memcpy(d, dim + o, (size_t)x * 3);
         memcpy(d + x * 3, img + o + x * 3, (size_t)(w - x) * 3);
         for (int i = a; i < b; i++)
-            for (int k = 0; k < 3; k++) d[i * 3 + k] = (uint8_t)((d[i * 3 + k] + loop_col[k]) / 2);
+            for (int k = 0; k < 3; k++) d[i * 3 + k] = (uint8_t)((d[i * 3 + k] + loop_col[k] * 3) / 4);
         if (y < 3 && cue_x >= 0 && cue_x < w) memcpy(d + cue_x * 3, cue_col, 3);
         memset(d + (x < w - 1 ? x : w - 1) * 3, 255, 3);
         if (flash && (y == 0 || y == 7))

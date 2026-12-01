@@ -307,7 +307,7 @@ class Keys:
         self.dev.close()
 
     def describe(self):
-        """One-line identity for a toast/status line (which keyboard is driving CZ DJ)."""
+        """One-line identity for a toast/status line (which keyboard is driving ZeroJ)."""
         return self.device_info["description"]
 
 

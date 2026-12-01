@@ -1,6 +1,6 @@
 """rbmeta.py -- read-only metadata for Rekordbox USB exports (stdlib only).
 
-What is established from the real stick (CZ DJ 0.3.27, export dated 2022):
+What is established from the real stick (ZeroJ 0.3.27, export dated 2022):
 
 * ``PIONEER/rekordbox/export.pdb`` is a DeviceSQL file: 4096-byte pages, a
   table directory at 0x1C, linked data pages, and rows in a page heap.  The

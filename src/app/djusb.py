@@ -1,10 +1,10 @@
-"""CZ DJ USB drives: find USB partitions (lsblk) and mount them read-only (udisksctl, which the app's
+"""ZeroJ USB drives: find USB partitions (lsblk) and mount them read-only (udisksctl, which the app's
 session may do without a password), so a USB stick or disk browses like a music folder and is never written.
 
 The desktop's gvfs auto-mounts a drive the moment it is plugged in. We never unmount an already-mounted
 drive: the read-only remount needs polkit, which the app's session may not have, and a failed remount left
 the stick unmounted and unopenable. An unmounted drive is mounted read-only with udisksctl if that is
-allowed, otherwise through gvfs (`gio mount -d`), which the session can do without polkit. CZ DJ itself
+allowed, otherwise through gvfs (`gio mount -d`), which the session can do without polkit. ZeroJ itself
 never writes to a USB drive. Decks play the decoded audio from the
 card's cache, so pulling the drive does not stop a playing track (a read-only mount can be pulled any time).
 CZDJ_USB_FAKE=<json file> (PC tests): [{"path", "label", "size", "dir"}] stand in for the drives."""

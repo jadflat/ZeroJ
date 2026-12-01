@@ -1,4 +1,4 @@
-"""CZ DJ Bluetooth audio: short-lived, low-priority busctl / bluetoothctl / pactl calls (stdlib only).
+"""ZeroJ Bluetooth audio: short-lived, low-priority busctl / bluetoothctl / pactl calls (stdlib only).
 
 Every command runs under `nice -n 15 timeout <n>` (on Linux) with a hard kill deadline, and is called
 from a daemon thread by czdj.py. No files are written except by BlueZ and the sound server themselves;
@@ -47,7 +47,7 @@ def configure(adapter=None, speaker=None):
 
 
 def _env():
-    """CZ DJ runs outside a login session: point commands at this user's own bus"""
+    """ZeroJ runs outside a login session: point commands at this user's own bus"""
     env = os.environ.copy()
     if sys.platform == "linux":
         run = env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())

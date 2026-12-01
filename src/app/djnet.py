@@ -1,4 +1,4 @@
-"""CZ DJ network music: browse an SMB share (a NAS) with smbclient and copy tracks to the card to play.
+"""ZeroJ network music: browse an SMB share (a NAS) with smbclient and copy tracks to the card to play.
 
 Settings in the cfg under "net": host, share, user. The password is kept apart in an smbclient auth file
 (~/.config/cardputerzero/czdj-nas.auth, mode 600), never in the cfg.
