@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.4"
+VERSION = "0.6.5"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -4938,6 +4938,9 @@ class EvKeys:
         path = self._path(dev)
         try:
             for e in dev.read():
+                if e.type == getattr(self.ev.ecodes, "EV_SYN", 0) and e.code == getattr(self.ev.ecodes, "SYN_DROPPED", 3):
+                    yield from self._resync(dev, path)
+                    continue
                 if e.type != self.ev.ecodes.EV_KEY:
                     continue
                 n = self.ev.ecodes.KEY.get(e.code, "")
@@ -4972,6 +4975,30 @@ class EvKeys:
             return
         except (OSError, ValueError):     # an extra keyboard went away
             yield from self._drop(dev)
+
+    def _resync(self, dev, path):
+        """events were dropped: a release may be lost, so let go of keys the device does not hold"""
+        try:
+            live = set()
+            for c in dev.active_keys():
+                n = self.ev.ecodes.KEY.get(c, "")
+                if isinstance(n, (list, tuple)):
+                    n = n[0]
+                n = n.removeprefix("KEY_").lower()
+                live.add(self.MAP.get(n, n) if dev is not self.k.dev else n)
+        except (AttributeError, OSError, ValueError):
+            return
+        for n in list(self.down.get(path, ())):
+            if n in live:
+                continue
+            self.down[path].discard(n)
+            owners = self.held.get(n)
+            if owners is not None:
+                owners.discard(path)
+                if not owners:
+                    self.held.pop(n, None)
+            if not owners:
+                yield n, 0
 
     def close(self):
         for d in list(self.extra.values()):
@@ -7655,7 +7682,8 @@ class App:
         else:
             k = self.phys.get(k, k)
         if v == 1:
-            self.down[k] = time.monotonic()
+            if self.popup is None and self.quit_ask is None and not (self.edit is not None and self.edit[0] == "MixName"):
+                self.down[k] = time.monotonic()
         elif v == 0:
             t0 = self.down.pop(k, None)
             if k in ("up", "down", "f", "x"):
