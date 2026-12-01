@@ -116,6 +116,15 @@ Menu **Performance**:
 
 Your settings, `~/djmusic` and `~/djmix` stay.
 
+## Screenshots
+
+![Mixer](listing/screenshots/1-mix.png)
+![Twin CDJ view](listing/screenshots/2-twin-view.png)
+![Library](listing/screenshots/3-library.png)
+![Equaliser](listing/screenshots/4-equaliser.png)
+![Menu](listing/screenshots/5-menu.png)
+![Bluetooth](listing/screenshots/6-bluetooth.png)
+
 ## Building
 
     python3 -B build_deb.py --zig PATH_TO_ZIG
