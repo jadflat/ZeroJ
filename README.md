@@ -104,7 +104,9 @@ up/down choose, left/right change page, esc goes back.
 
 ## Keys on the mix screen
 
-<img src="docs/keyboard.png" alt="Keyboard map of the mix screen">
+<img src="docs/keyboard.png" alt="Keyboard map of the mix screen, on the unit">
+
+<img src="docs/keyboard-grid.png" alt="Keyboard map of the mix screen">
 
 Pairs like **q / p** are deck A / deck B.
 
