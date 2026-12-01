@@ -90,6 +90,8 @@ def bluez():
     """({object path: {interface: {property: value}}}, error): one GetManagedObjects call"""
     out, err, rc = _run(["busctl", "--json=short", "--system", "--timeout=5", "call", "org.bluez", "/",
                          "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"], 6)
+    if rc and "json" in (err or "").lower():
+        return _bluez_each()                   # 0.6.13: one device busctl cannot print must not hide the rest
     if rc:
         return {}, (err or "Bluetooth service not answering")[:100]
     try:
@@ -98,6 +100,28 @@ def bluez():
                  for p, ifs in data.items()}, "")
     except (ValueError, LookupError, TypeError, AttributeError):
         return {}, "bad answer from the Bluetooth service"
+
+
+def _bluez_each():
+    """the same answer as bluez(), asked one adapter and device at a time; an object busctl cannot print is left out"""
+    tree, err, rc = _run(["busctl", "--system", "--timeout=5", "tree", "org.bluez", "--list"], 6)
+    if rc:
+        return {}, (err or "Bluetooth service not answering")[:100]
+    out = {}
+    for path in tree.split():
+        if not re.fullmatch(r"/org/bluez/hci\d+(/dev_[0-9A-F_]+)?", path):
+            continue
+        iface = DEVICE_IF if "/dev_" in path else ADAPTER_IF
+        o, e, r = _run(["busctl", "--json=short", "--system", "--timeout=5", "call", "org.bluez", path,
+                        "org.freedesktop.DBus.Properties", "GetAll", "s", iface], 6)
+        if r:
+            continue
+        try:
+            props = json.loads(o)["data"][0]
+            out[path] = {iface: {k: v.get("data") for k, v in props.items()}}
+        except (ValueError, LookupError, TypeError, AttributeError):
+            continue
+    return out, ""
 
 
 def _fail(err, rc):
