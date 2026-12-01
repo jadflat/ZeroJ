@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.11"
+VERSION = "0.6.12"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -9483,7 +9483,7 @@ class App:
                     self.bt_job("connect")
                 else:
                     self.bt_close_ui()
-                    self.toast("Selected " + (d["name"] or d["mac"]), 1.0)
+                    self.bt_job("disconnect" if d.get("connected") else "connect")   # 0.3.163: Enter = pair + connect
 
     def bt_devices_key(self, k):
         b = self.bt
@@ -9550,7 +9550,13 @@ class App:
 
         def work():
             if what == "connect":
-                d = next((d for d in BT.devices()[0] if d["mac"] == mac), None)
+                ok, err = True, ""
+                known = next((d for d in b["devs"] if d["mac"] == mac), None)
+                if known is not None and not known.get("paired"):
+                    b["msg"] = "Pairing…"
+                    ok, err = BT.trust_pair(mac)       # 0.3.163: one step: pair, then connect
+                if ok:
+                    d = next((d for d in BT.devices()[0] if d["mac"] == mac), None)
                 ok, err = BT.trust_pair(mac) if d and not d["paired"] else (True, "")
                 if ok:                                  # a new speaker is paired first
                     ok, err = BT.connect(mac)
