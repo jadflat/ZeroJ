@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.8"
+VERSION = "0.6.9"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5259,7 +5259,7 @@ GROUPS = {
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Back"],
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
-    "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "BT adaptor", "Reset devices",
+    "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Reset devices",
                   "Back"],
     "Display": ["View", "Colours", "Waveform colours", "Pop ups", "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
@@ -5274,7 +5274,7 @@ def menu_group(menu):
     """the name of the group this menu is, else None"""
     return next((n for n, g in GROUPS.items() if g is menu), None)
 # 0.3.62 esc > Audio outputs: the master and the phones on any PipeWire output, each output with a nickname
-AUDMENU = ["Master", "Master adaptor", "Phones", "Phones adaptor", "Rename", "Refresh", "Back"]
+AUDMENU = ["Master", "Phones", "Rename", "Refresh", "Back"]
 # 0.3.154: which radio a Bluetooth output uses; "auto": whichever it connects on
 PLACES = ("auto", "adaptor", "builtin")
 PLACE_LABELS = {"auto": "Auto", "adaptor": "USB", "builtin": "Internal"}
@@ -5661,6 +5661,7 @@ class App:
         self.keys.app = self
         self.splash(0.3)                 # 0.3.136
         self.down = {}                   # key -> press time
+        self.cfg["bt_radio"] = {}        # 0.3.161: old per-output radio choices are dropped
         self.search = {}                 # 0.3.75: held search key -> [press time, next step, dt not yet applied]
         self.used = set()                # held keys that took a -/+ (so their release is not a tap)
         self.loop_last = 0               # 0.3.120: the deck Del / 0 size when both loops run
@@ -9006,8 +9007,7 @@ class App:
             bt_place(name, "auto", run, connect=False)
 
     def place_of(self, f):
-        v = self.cfg.get("bt_radio", {}).get(f, "auto")
-        return v if v in PLACES else "auto"
+        return "auto"                   # 0.3.161: one radio setting less; a speaker stays on whichever it connects on
 
     def place_wants(self):
         """[(device name, radio)] to enforce; one speaker chosen twice follows Master"""

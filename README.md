@@ -1,4 +1,4 @@
-# ZeroJ 0.6.8
+# ZeroJ 0.6.9
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -40,16 +40,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.6.8_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.6.9_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.6.8_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.6.9_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.6.8_arm64.deb
+   sudo apt install ./cz-dj_0.6.9_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -170,11 +170,6 @@ scroll; the second picture shows the end.
 The built-in speaker and the jack cannot play at the same time (a plug in the jack cuts the speaker
 off).
 
-**Two Bluetooth radios.** With a USB Bluetooth adaptor plugged in, **Audio outputs** has
-**Master adaptor** and **Phones adaptor** (Auto, USB, Internal). **Enter** pairs on the chosen one when
-needed. Two Bluetooth outputs at once dropped often in testing: use one Bluetooth output and one
-wired.
-
 <table>
 <tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td><td align="center"><img src="docs/headphones.png" alt="Headphones > Split cue" width="420"><br><sub>Headphones > Split cue</sub></td></tr>
 </table>
@@ -238,8 +233,7 @@ Menu **Performance**:
 
 ## Known issues
 
-- Two Bluetooth outputs at once (speaker and headphones) dropped often in testing, also on separate
-  radios. Use one Bluetooth output and one wired.
+- Two Bluetooth outputs at once (speaker and headphones) dropped often in testing. Use one Bluetooth output and one wired.
 - On some systems a USB drive may not mount for the app; see above.
 
 ## Building from source
