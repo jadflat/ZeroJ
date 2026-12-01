@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.10"
+VERSION = "0.6.11"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -8359,6 +8359,8 @@ class App:
             elif m == "Bluetooth audio":
                 self.menu, self.menu_i = BTMENU, 0
                 self.bt_status_start(True)
+                if self.bt_on:
+                    self.bt_scan_start()        # 0.3.162: look for speakers as soon as the page opens
             elif m == "HDMI output":
                 self.menu, self.menu_i = HDMI_MENU, HDMI_MODES.index(self.hdmi_mode)
             elif m == "Audio outputs":
