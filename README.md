@@ -233,7 +233,9 @@ Menu **Performance**:
 
 ## Known issues
 
-- Two Bluetooth outputs at once (speaker and headphones) dropped often in testing. Use one Bluetooth output and one wired.
+- Two Bluetooth outputs at once (speaker and headphones) dropped often in testing. Two Bluetooth adapters
+  (internal and USB) are not used at once: the app uses one at a time, the USB one if it is plugged in. Use one
+  Bluetooth output and one wired.
 - On some systems a USB drive may not mount for the app; see above.
 
 ## Building from source
