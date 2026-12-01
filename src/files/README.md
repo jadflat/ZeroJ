@@ -30,20 +30,52 @@ levels, equaliser, pitch step, view) are saved.
 - Optional: USB headphones or a USB sound card (headphone cue), an HDMI monitor, a USB drive or a
   NAS with your music.
 
-## Install
+## Install on your Cardputer Zero
 
-Copy `cz-dj_0.6.5_arm64.deb` to the device, then in a terminal:
+1. **Download** `cz-dj_0.6.5_arm64.deb` from the Releases page of the ZeroJ repository on GitHub.
+2. **Copy it to the device**, either way:
+   - From a PC on the same network: `scp cz-dj_0.6.5_arm64.deb USER@DEVICE:~/`
+     (your login name and the device's name or address).
+   - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
+     folder.
+3. **Install** in a terminal on the device, in the folder that holds the file:
 
-```
-sudo apt install ./cz-dj_0.6.5_arm64.deb
-```
+   ```
+   sudo apt install ./cz-dj_0.6.5_arm64.deb
+   ```
 
-Open **ZeroJ** from the launcher.
+   Use `apt`, not `dpkg`: apt also installs anything the package needs.
+4. **Open ZeroJ** from the launcher.
 
 On the first start the app writes `~/.config/wireplumber/wireplumber.conf.d/60-cz-dj.conf` and
 restarts your sound session once. It lets Bluetooth audio work outside a login session and stops the
 sound system moving streams between outputs by itself. These two settings apply to all your sound,
 not only ZeroJ.
+
+**Update:** install the newer `.deb` the same way (step 3). Your settings stay.
+
+**Remove:**
+
+1. Take the sound settings out again (deletes the WirePlumber file and restarts the sound session):
+
+   ```
+   cz-dj --remove-settings
+   ```
+
+   If ZeroJ is already removed, do it by hand:
+
+   ```
+   rm ~/.config/wireplumber/wireplumber.conf.d/60-cz-dj.conf
+   systemctl --user restart wireplumber
+   ```
+2. Remove the app:
+
+   ```
+   sudo apt remove cz-dj
+   ```
+
+Your settings (`~/.config/cardputerzero/czdj.json`), `~/djmusic` and `~/djmix` stay; delete them
+yourself if you want them gone.
 
 ## Quick start
 
@@ -178,15 +210,6 @@ Menu **Performance**:
 - Two Bluetooth outputs at once (speaker and headphones) dropped often in testing, also on separate
   radios. Use one Bluetooth output and one wired.
 - Many systems refuse to mount a USB drive for the app; see above.
-
-## Removing
-
-```
-cz-dj --remove-settings
-sudo apt remove cz-dj
-```
-
-Your settings, `~/djmusic` and `~/djmix` stay.
 
 ## Licence
 
