@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.5"
+VERSION = "0.6.6"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -2671,7 +2671,7 @@ class Engine:
         self.buf = C.create_string_buffer(BLOCK * 4)
         self.rec = rec                        # PC loop only; the device taps djeng.c's C ring
         self.cards, self.builtin = (), None
-        self.master_sink = None                 # explicit pw-cat --target; None = PipeWire default
+        self._msink = None                      # explicit pw-cat --target; None = PipeWire default
         self.phones, self.phones_name, self.phones_msg, self.phones_busy = None, None, "", False
         self.split_want = 0
         self.route, self.spk_on = None, False    # 0.3.151: set by Audio outputs
@@ -2794,10 +2794,25 @@ class Engine:
     def split(self):
         return self.split_want
 
+    @property
+    def master_sink(self):
+        return self._msink
+
+    @master_sink.setter
+    def master_sink(self, v):
+        self._msink = v
+        if hasattr(self, "m") and hasattr(self, "split_want"):
+            self.split = self.split_want            # the split follows where the master goes
+
+    @property
+    def master_bt(self):
+        """a Bluetooth master: split cue has no use there (the speaker mixes both sides to one)"""
+        return "bluez" in str(self._msink or "").lower()
+
     @split.setter
     def split(self, v):
         self.split_want = int(v)                    # SPLIT_LABELS; djeng: 1 L cue / R master, 2 L master / R cue
-        self.m.split = min(self.split_eff, 2) if self.phones is None else 0     # USB headphones: master stays stereo
+        self.m.split = min(self.split_eff, 2) if self.phones is None and not self.master_bt else 0   # USB headphones, Bluetooth master: stereo
 
     @property
     def split_eff(self):
@@ -8369,7 +8384,10 @@ class App:
                 self.cfg["popups"] = not self.cfg.get("popups", True)
                 self.toast_msg = ""
             elif m == "Split cue":
-                self.eng.split = (self.eng.split + 1) % len(SPLIT_LABELS)
+                if self.eng.master_bt:
+                    self.toast("Split cue is for headphones on the jack: off with a Bluetooth master", 3.0)
+                else:
+                    self.eng.split = (self.eng.split + 1) % len(SPLIT_LABELS)
             elif m == "Quantize":
                 self.quant = not self.quant
             elif m == "Recording":
@@ -10128,6 +10146,8 @@ class App:
             return RB_PRIORITY_LABELS[self.rb_priority]
         if m == "Split cue" and self.eng.phones is not None:
             return "USB phones"
+        if m == "Split cue" and self.eng.master_bt:
+            return "Off (Bluetooth)"
         if m == "Phones cue":
             return self.cue_label()
         if m == "Phones volume":

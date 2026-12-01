@@ -1,4 +1,4 @@
-# ZeroJ 0.6.5
+# ZeroJ 0.6.6
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -41,16 +41,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.6.5_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.6.6_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.6.5_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.6.6_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.6.5_arm64.deb
+   sudo apt install ./cz-dj_0.6.6_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -163,7 +163,7 @@ scroll; the second picture shows the end.
 |---|---|
 | Bluetooth speaker | Pairing mode on the speaker, then menu **Bluetooth > Bluetooth audio**: **On/Off** to on, **Scan**, choose the speaker, **Connect** |
 | USB headphones or sound card | Plug it in. It gets the cue (keys 1, 2, 3) |
-| One pair of headphones, no USB card | Headphones in the jack, menu **Headphones > Split cue**: **L cue / R master** or **L master / R cue** (each ear in mono) |
+| One pair of headphones, no USB card | Headphones in the jack, menu **Headphones > Split cue**: **L cue / R master** or **L master / R cue** (each ear in mono); stays off while the master is on Bluetooth |
 | Bluetooth master, jack cue | Menu **Outputs > Audio outputs**: set **Phones** to **Line Out**. Bluetooth is heard later than the jack |
 
 The built-in speaker and the jack cannot play at the same time (a plug in the jack cuts the speaker
