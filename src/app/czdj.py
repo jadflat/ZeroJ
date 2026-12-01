@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -3063,6 +3063,24 @@ def recording_files(d):
         e[ext[1:]] = p
         e["mtime"] = max(e["mtime"], mt)
     return out
+
+
+def rec_info(r):
+    """(tag, seconds, megabytes) of a recording row: WAV (audio, loads to a deck) or WAV+VID"""
+    import wave
+    wav, mp4 = r.get("wav"), r.get("mp4")
+    tag = "WAV+VID" if wav and mp4 else ("WAV" if wav else "VIDEO")
+    secs = 0
+    try:
+        with wave.open(wav, "rb") as w:
+            secs = int(w.getnframes() / max(1, w.getframerate()))
+    except Exception:
+        pass
+    try:
+        mb = sum(os.path.getsize(p) for p in (wav, mp4) if p) / 1e6
+    except OSError:
+        mb = 0.0
+    return tag, secs, mb
 
 
 def valid_mix_name(t):
@@ -12415,6 +12433,17 @@ class App:
             if isdir:
                 dr.text((tx0, y), name_fit("\u25b8 " + name, F12B, W - 4 - tx0), font=F12B, fill=(240, 210, 120))
                 continue
+            if self.rec_view and not isdir:
+                ri = rec_info(self.rec_map.get(name) or {})
+                for d in self.decks:
+                    if d.path == p:
+                        dr.rectangle((W - 14 - 12 * (1 - d.idx), y + 1, W - 5 - 12 * (1 - d.idx), y + rh - 2),
+                                     fill=DECK_COL[d.idx])
+                dr.text((tx0, y + 1), name_fit(name, F11, W - 150 - tx0), font=F11, fill=TXT)
+                dr.text((W - 146, y + 1), ri[0], font=F10, fill=PLAY_COL if ri[0] == "WAV+VID" else CUE_COL)
+                dr.text((W - 98, y + 1), mmss(ri[1]) if ri[1] else "--:--", font=F11, fill=DIM)
+                dr.text((W - 52, y + 1), f"{ri[2]:.0f} MB", font=F10, fill=DIM)
+                continue
             meta = (e.title, e.artist, e.bpm, e.seconds) if e and (e.title or e.bpm) else None
             if meta is None:
                 meta = track_meta(p, lazy=True)
@@ -12454,7 +12483,7 @@ class App:
         self.deck_line(dr, y)
         hcol = DIM
         if self.rec_view:
-            hint = "z/c load  n rename  space video  esc up  tab mix"
+            hint = "z/c load audio  n rename  space video  esc up"
         elif self.card_copy is not None:
             hint, hcol = self.copy_status(), CUE_COL
         elif self.tags:
