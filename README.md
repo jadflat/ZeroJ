@@ -238,7 +238,7 @@ Menu **Performance**:
 
 - Two Bluetooth outputs at once (speaker and headphones) dropped often in testing, also on separate
   radios. Use one Bluetooth output and one wired.
-- Many systems refuse to mount a USB drive for the app; see above.
+- On some systems a USB drive may not mount for the app; see above.
 
 ## Building from source
 
