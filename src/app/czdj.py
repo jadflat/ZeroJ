@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.7"
+VERSION = "0.6.8"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -12450,6 +12450,10 @@ class App:
             waiting = meta is _PENDING
             if waiting:
                 meta = None
+            fmt = os.path.splitext(p)[1][1:].upper()[:4]
+            if fmt:
+                dr.text((W - 4 - dr.textlength(fmt, font=F9), y + 2), fmt, font=F9,
+                        fill=(150, 230, 160) if fmt in ("WAV", "FLAC", "AIF", "AIFF") else DIM)
             for d in self.decks:
                 if d.path == p:
                     dr.rectangle((W - 14 - 12 * (1 - d.idx), y + 1, W - 5 - 12 * (1 - d.idx), y + rh - 2),
