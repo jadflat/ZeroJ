@@ -2,7 +2,7 @@
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
-<p align="center"><img src="docs/mix.png" alt="ZeroJ mix screen: two decks, waveforms and the mixer"><br><sub>Controller view during an auto mix</sub></p>
+<p align="center"><img src="docs/twin-view.png" alt="ZeroJ Twin CDJ view: two decks, waveforms and the mixer"><br><sub>Twin CDJ view, the main view: two decks side by side during an auto mix</sub></p>
 
 > **Status: pre-release (store edition).** This package has been tested on a PC and on a Cardputer Zero.
 
@@ -27,8 +27,10 @@ levels, equaliser, pitch step, view) are saved.
 ## Screenshots
 
 <table>
-<tr><td align="center"><img src="docs/twin-view.png" alt="Twin CDJ view (the other mix view)" width="420"><br><sub>Twin CDJ view (the other mix view)</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
-<tr><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td></tr>
+<tr><td align="center"><img src="docs/twin-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td><td align="center"><img src="docs/mix-cues.png" alt="Controller view with loops and hot cues" width="420"><br><sub>Controller view with loops and hot cues</sub></td></tr>
+<tr><td align="center"><img src="docs/mix.png" alt="Controller view during an auto mix" width="420"><br><sub>Controller view during an auto mix</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
+<tr><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td></tr>
+<tr><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
 </table>
 
 ## You need
@@ -171,7 +173,7 @@ The built-in speaker and the jack cannot play at the same time (a plug in the ja
 off).
 
 <table>
-<tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td><td align="center"><img src="docs/headphones.png" alt="Headphones > Split cue" width="420"><br><sub>Headphones > Split cue</sub></td></tr>
+<tr><td align="center"><img src="docs/headphones.png" alt="Headphones > Split cue" width="420"><br><sub>Headphones > Split cue</sub></td></tr>
 </table>
 
 ## Recording
