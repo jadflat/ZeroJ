@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.15"
+VERSION = "0.6.16"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -9387,7 +9387,13 @@ class App:
                     self.bt_route_check()
                 elif b["routed"]:
                     self.bt_unroute()                 # speaker went away: put the master back
-        threading.Thread(target=job, daemon=True).start()
+
+        def guarded():
+            try:
+                job()
+            finally:
+                b["busy"] = False             # 0.3.165: never stuck busy after an error
+        threading.Thread(target=guarded, daemon=True).start()
 
     def bt_devices_refresh(self, keep_msg=False):
         b = self.bt
@@ -9409,8 +9415,13 @@ class App:
             b["i"] = min(b["i"], max(0, len(ds) - 1))
             if not keep_msg or not b["msg"]:
                 b["msg"] = err or (f"{len(ds)} devices" if ds else "no devices: scan first")
-            b["devbusy"] = False
-        threading.Thread(target=job, daemon=True).start()
+
+        def guarded():
+            try:
+                job()
+            finally:
+                b["devbusy"] = False
+        threading.Thread(target=guarded, daemon=True).start()
 
     def bt_scan_start(self):
         """bounded 8 s bluetoothctl scan on, in a daemon thread"""

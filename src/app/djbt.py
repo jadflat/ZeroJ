@@ -92,7 +92,7 @@ def bluez():
     """({object path: {interface: {property: value}}}, error): one GetManagedObjects call"""
     out, err, rc = _run(["busctl", "--json=short", "--system", "--timeout=5", "call", "org.bluez", "/",
                          "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"], 6)
-    if rc and "json" in (err or "").lower():
+    if rc and "json" in (err or "").lower() or (not rc and not out.strip().startswith("{")):
         return _bluez_each()                   # 0.6.13: one device busctl cannot print must not hide the rest
     if rc:
         return {}, (err or "Bluetooth service not answering")[:100]
@@ -101,7 +101,8 @@ def bluez():
         return ({p: {i: {k: v.get("data") for k, v in props.items()} for i, props in ifs.items()}
                  for p, ifs in data.items()}, "")
     except (ValueError, LookupError, TypeError, AttributeError):
-        return {}, "bad answer from the Bluetooth service"
+        r = _bluez_each()                      # 0.6.16: a reply that will not parse is asked again piece by piece
+        return r if r[0] else ({}, "bad answer from the Bluetooth service")
 
 
 def _bluez_each():
@@ -110,7 +111,10 @@ def _bluez_each():
     if rc:
         return {}, (err or "Bluetooth service not answering")[:100]
     out = {}
+    end = time.monotonic() + 25
     for path in tree.split():
+        if time.monotonic() > end:
+            break                              # 0.6.16: never hold a job for minutes
         if not re.fullmatch(r"/org/bluez/hci\d+(/dev_[0-9A-F_]+)?", path):
             continue
         iface = DEVICE_IF if "/dev_" in path else ADAPTER_IF
@@ -324,7 +328,8 @@ class _Session:
         try:
             self.p = subprocess.Popen(_cmd(["bluetoothctl", "--agent", "NoInputNoOutput"], secs),
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, env=_env())
+                                      stderr=subprocess.STDOUT, env=_env(),
+                                      start_new_session=(sys.platform == "linux"))
         except OSError:
             return
         threading.Thread(target=self._read, daemon=True).start()
@@ -367,7 +372,21 @@ class _Session:
         try:
             self.p.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            self.p.kill()
+            try:
+                if sys.platform == "linux":
+                    os.killpg(self.p.pid, 9)       # 0.6.16: the wrapper and bluetoothctl together
+                else:
+                    self.p.kill()
+            except OSError:
+                self.p.kill()
+            try:
+                self.p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            self.p.stdout.close()
+        except (OSError, ValueError):
+            pass
 
 
 def scan(secs=8):
@@ -517,7 +536,7 @@ def trust_pair(mac):
     if not ok:
         return False, msg
     ok, err = trust(mac)
-    return (True, msg) if ok else (False, err)
+    return (True, msg)                         # 0.6.16: paired is paired; a failed trust only loses auto reconnect
 
 
 def switch(key, mac="", say=None):
