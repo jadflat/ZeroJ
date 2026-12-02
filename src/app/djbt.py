@@ -256,8 +256,12 @@ def _here(mac):
     if not a:
         return None, None, [], err or "no Bluetooth adaptor found"
     mine = [d for d in _entries(objs) if d["mac"] == mac.upper()]
-    return (a, next((d for d in mine if d["adapter"] == a["path"]), None),
-            [d for d in mine if d["adapter"] != a["path"]], "")
+    d = next((d for d in mine if d["adapter"] == a["path"]), None)
+    if d is None and mine:
+        # 0.6.19: a device that only the other radio can see (the USB dongle often finds nothing) is used there
+        d = sorted(mine, key=lambda x: (not x["connected"], not x["paired"], not (x["seen"] or x["new"])))[0]
+        a = next((x for x in adapters(objs) if x["path"] == d["adapter"]), a)
+    return (a, d, [x for x in mine if x is not d], "")
 
 
 def _missing(others):
@@ -305,6 +309,11 @@ def devices():
     if not a:
         return [], err or "no Bluetooth adaptor found"
     ds = [d for d in _entries(objs) if d["adapter"] == a["path"]]
+    have = {d["mac"] for d in ds}
+    for d in _entries(objs):                   # 0.6.19: what the other radio found in a scan is listed too
+        if d["mac"] not in have and (d["seen"] or d["new"] or d["paired"] or d["connected"]):
+            have.add(d["mac"])
+            ds.append(d)
     ds.sort(key=lambda d: (not d["connected"], not d["paired"], not d["audio"],
                            d["name"].replace("-", ":").upper() == d["mac"], d["name"].lower(), d["mac"]))
     return ds[:MAX_DEVS], err
@@ -396,33 +405,51 @@ def scan(secs=8):
     a = current(objs)
     if not a:
         return [], err or "no Bluetooth adaptor found"
-    ok, perr = _power(a)
-    if not ok:
-        if _other(a):
-            return scan(secs)
+    ads = adapters(objs)
+    live, perr = [], ""
+    for x in [a] + [x for x in ads if x["path"] != a["path"]]:     # 0.6.19: every radio looks, the chosen one first
+        ok, e = _power(x)
+        if ok:
+            live.append(x)
+        else:
+            perr = e
+            if x is a:
+                _BAD[a["path"]] = time.monotonic()
+    if not live:
         return [], "adaptor will not power on: " + perr
     s = _Session(secs + 15)
     if not s.p:
         return [], "bluetoothctl did not start"
     try:
         s.wait("Agent registered", 3)
-        s.send("select " + a["address"])
-        time.sleep(0.3)
-        s.send("scan on")
+        for x in live:
+            s.send("select " + x["address"])
+            time.sleep(0.3)
+            s.send("scan on")
+            time.sleep(0.3)
         time.sleep(secs)
         objs, err = bluez()                    # read before discovery stops: new devices are temporary
-        s.send("scan off")
+        for x in live:
+            s.send("select " + x["address"])
+            time.sleep(0.2)
+            s.send("scan off")
         time.sleep(0.2)
     finally:
         s.close()
     time.sleep(0.3)
-    if _get(a["path"], ADAPTER_IF, "Discovering"):          # 0.6.14: never leave a discovery running
-        _call(a["path"], ADAPTER_IF, "StopDiscovery", 5)
-    if "Failed to start discovery" in s.text:
-        why = s.text.split("Failed to start discovery", 1)[1].split("\n", 1)[0]
-        err = "scan failed: " + why.strip(": \r")[:60]
-    return (sorted((d["mac"], d["name"]) for d in _entries(objs)
-                   if d["adapter"] == a["path"] and (d["seen"] or d["new"])), err)
+    for x in live:
+        if _get(x["path"], ADAPTER_IF, "Discovering"):      # never leave a discovery running
+            _call(x["path"], ADAPTER_IF, "StopDiscovery", 5)
+    paths = {x["path"] for x in live}
+    found = {}
+    for d in _entries(objs):
+        if d["adapter"] in paths and (d["seen"] or d["new"]):
+            if d["mac"] not in found or found[d["mac"]].replace("-", ":").upper() == d["mac"]:
+                found[d["mac"]] = d["name"]
+    if not found and "Failed to start discovery" in s.text:
+        why = s.text.split("Failed to start discovery", 1)[1].split(chr(10), 1)[0]
+        err = "scan failed: " + why.strip(": " + chr(13))[:60]
+    return sorted(found.items()), err
 
 
 def trust(mac):
