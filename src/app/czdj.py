@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.20"
+VERSION = "0.6.21"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -2326,7 +2326,7 @@ def bt_reconnect(names, run=subprocess.run, held=(), stop=lambda: False):
     done = []
     try:
         r = bus("--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
-        objs = json.loads(r.stdout)["data"][0]
+        objs = bt_objs_json(r.stdout)
         val = lambda p, i, k: p.get(i, {}).get(k, {}).get("data")
         cur, bad = bt_policy(objs)
         for name in names:
@@ -2373,11 +2373,20 @@ def _usb_radio(hci):
     return os.path.realpath("/sys/class/bluetooth/" + hci).find("/usb") >= 0
 
 
+def bt_objs_json(text):
+    """GetManagedObjects as busctl's JSON; when it cannot print it, rebuilt from djbt's one-by-one read"""
+    try:
+        return json.loads(text)["data"][0]
+    except (ValueError, LookupError, TypeError):
+        return {p: {i: {k: {"data": v} for k, v in pr.items()} for i, pr in ifs.items()}
+                for p, ifs in BT.bluez()[0].items()}
+
+
 def bt_look(name, want, run, usb=_usb_radio, mac=None):
     """(wanted adapter path or None, its address, {device path: properties} of this name on any adapter)"""
     r = _bus(run, "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
              "GetManagedObjects")
-    objs = json.loads(r.stdout)["data"][0]
+    objs = bt_objs_json(r.stdout)
     val = lambda p, i, k: p.get(i, {}).get(k, {}).get("data")
     if want == "auto":                                  # 0.3.166: djbt's choice, not "the first non-USB one"
         ad = bt_policy(objs)[0] or None
@@ -9450,9 +9459,14 @@ class App:
         self.bt["scan"], self.bt["ui"], self.bt["msg"] = sc, "scan", "Scanning for speakers\u2026"
 
         def run_job():
+            sc = self.bt["scan"]
             try:
                 job()
+            except Exception as e:             # 0.3.170: a scan that raises must not stay "scanning"
+                sc["err"] = str(e)[:60]
+                self.bt["msg"] = "Scan error: " + sc["err"]
             finally:
+                sc["done"] = True
                 self.scan_busy = False
 
         def job():
@@ -9613,8 +9627,11 @@ class App:
             b["msg"] = (f"{what.title()} OK" if ok else (err or f"{what} failed"))
             if freed:
                 b["msg"] += ": adaptor set to Auto"
-            self.bt_devices_refresh(keep_msg=True)
-            self.bt_status_start(True)              # a new connection may bring up an A2DP sink
+            try:
+                self.bt_devices_refresh(keep_msg=True)
+                self.bt_status_start(True)          # a new connection may bring up an A2DP sink
+            except Exception:
+                pass                                # 0.3.170: the job itself succeeded
 
         def guarded():
             try:

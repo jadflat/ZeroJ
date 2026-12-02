@@ -139,9 +139,9 @@ def _text_props(path, iface):
     if r:
         return {}
     props = {}
-    for k, t, v in re.findall(r'"(\w+)" (s|o|b|n|q|i|u) ("[^"]*"|\S+)', o):
+    for k, t, v in re.findall(r'"(\w+)" (s|o|b|n|q|i|u) ("(?:[^"\\]|\\.)*"|\S+)', o):
         if t in ("s", "o"):
-            props[k] = v.strip('"')
+            props[k] = v[1:-1].replace('\\"', '"').replace("\\\\", "\\") if v.startswith('"') else v
         elif t == "b":
             props[k] = (v == "true")
         else:
@@ -468,7 +468,7 @@ def scan(secs=8):
     paths = {x["path"] for x in live}
     found = {}
     for d in _entries(objs):
-        if d["adapter"] in paths and (d["seen"] or d["new"]):
+        if d["adapter"] in paths and d["seen"]:
             if d["mac"] not in found or found[d["mac"]].replace("-", ":").upper() == d["mac"]:
                 found[d["mac"]] = d["name"]
     if not found and "Failed to start discovery" in s.text:
@@ -487,7 +487,7 @@ def trust(mac):
     return ok, (err or "trusted")
 
 
-def pair(mac):
+def pair(mac, _retry=False):
     """pair on the chosen adapter, with a NoInputNoOutput agent so nothing waits for a PIN"""
     if not MAC_RE.fullmatch(mac or ""):
         return False, "bad MAC address"
@@ -498,8 +498,8 @@ def pair(mac):
         return True, "already paired"
     ok, err = _power(a)
     if not ok:
-        if _other(a):
-            return pair(mac)
+        if not _retry and _other(a):
+            return pair(mac, _retry=True)
         return False, "adaptor will not power on: " + err
     if d["blocked"]:                           # a block left by an earlier _release would refuse the pairing
         _set(d["path"], DEVICE_IF, "Blocked", False)
@@ -529,7 +529,7 @@ def pair(mac):
     return True, "paired"
 
 
-def connect(mac, tries=2):
+def connect(mac, tries=2, _retry=False):
     if not MAC_RE.fullmatch(mac or ""):
         return False, "bad MAC address"
     a, d, others, err = _here(mac)
@@ -537,8 +537,8 @@ def connect(mac, tries=2):
         return False, err or _missing(others)
     ok, err = _power(a)
     if not ok:
-        if _other(a):
-            return connect(mac, tries)
+        if not _retry and _other(a):
+            return connect(mac, tries, _retry=True)
         return False, "adaptor will not power on: " + err
     released = _release(others) if d["audio"] else []
     if d["blocked"]:
