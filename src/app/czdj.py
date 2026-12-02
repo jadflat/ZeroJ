@@ -45,6 +45,7 @@ from PIL import Image, ImageDraw, ImageFont
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)          # the modules (and cz.py) beside this file win over any other copy
 import djanalyze as A
+A.EXTS = tuple(e for e in A.EXTS if e != ".mp4")      # 0.3.174: video files are not music
 import djnet as N
 import djusb as U
 import djbt as BT
@@ -56,7 +57,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.25"
+VERSION = "0.6.26"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5830,6 +5831,8 @@ class App:
         for d in self.decks:
             p = d.path or getattr(d, "pending", None)
             last.append(p if isinstance(p, str) and p else None)
+        if os.environ.get("CZDJ_NULL"):                  # 0.3.174: a silent test never replaces the user's last tracks
+            last = self.cfg.get("last_tracks", last)
         self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, col0=self.cols[0], col1=self.cols[1], dir=self.dir,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
