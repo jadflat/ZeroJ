@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.22"
+VERSION = "0.6.24"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -6190,6 +6190,8 @@ class App:
                 self.list_dir()
 
     def video_play_selected(self, name):
+        self.toast("Video playback is off for now", 2.5)      # 0.3.172
+        return
         e = self.rec_map.get(name) or {}
         mp4 = e.get("mp4")
         if not mp4:
@@ -8151,12 +8153,9 @@ class App:
                     self.list_dir()
                 return
             if self.rec_view and not isdir:
-                if k == "n":
-                    self.rename_from = name
-                    self.edit = ["MixName", name]
-                elif k == "space":
-                    self.video_play_selected(name)
-                return
+                if not (self.rec_map.get(name) or {}).get("wav"):
+                    self.toast("No audio file for this mix", 2.5)
+                    return                              # 0.3.171: Z / C / OK load the WAV (they did nothing)
             if isdir == "group":
                 return                                  # header row, not a track or a folder
             if isdir:
@@ -8170,7 +8169,7 @@ class App:
                         self.first_item()
                         self.list_dir()
                 return
-            if self.browse_mode and self.flat_entries:
+            if self.browse_mode and self.flat_entries and not self.rec_view:
                 e = self.flat_rows[self.sel] if self.sel < len(self.flat_rows) else None
                 if e is None:
                     e = self.flat_by_key.get(name)
@@ -12548,7 +12547,7 @@ class App:
         self.deck_line(dr, y)
         hcol = DIM
         if self.rec_view:
-            hint = "z/c load audio  n rename  space video  esc up"
+            hint = "z/c load audio  n rename  esc up"
         elif self.card_copy is not None:
             hint, hcol = self.copy_status(), CUE_COL
         elif self.tags:
