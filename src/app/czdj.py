@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.17"
+VERSION = "0.6.18"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5704,7 +5704,8 @@ class App:
             self.toast("No real-time priority: buffer " + self.cfg["buffer"], 4.0)
         self.confirm = None
         self.ask = None                  # 0.3.97 the Reset devices dialog: None, else 0 = NO, 1 = YES chosen
-        self.reset_t = 0.0               # when a reset was asked for, until the service takes it
+        self.reset_t = 0.0               # when a reset was asked for, until the service has finished it
+        self.reset_seen = 0.0            # when the service took the request
         self.head_t = 0.0                # 0.3.111 sound-fault watch: headset mode since,
         self.fix_last, self.fix_quiet = -1e9, 0.0      # last own reset, no action before
         self.key_last = 0.0
