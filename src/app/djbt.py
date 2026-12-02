@@ -120,14 +120,39 @@ def _bluez_each():
         iface = DEVICE_IF if "/dev_" in path else ADAPTER_IF
         o, e, r = _run(["busctl", "--json=short", "--system", "--timeout=5", "call", "org.bluez", path,
                         "org.freedesktop.DBus.Properties", "GetAll", "s", iface], 6)
-        if r:
-            continue
         try:
+            if r:
+                raise ValueError("json")
             props = json.loads(o)["data"][0]
             out[path] = {iface: {k: v.get("data") for k, v in props.items()}}
         except (ValueError, LookupError, TypeError, AttributeError):
-            continue
+            props = _text_props(path, iface)       # 0.3.169: busctl cannot print some adverts as JSON
+            if props:
+                out[path] = {iface: props}
     return out, ""
+
+
+def _text_props(path, iface):
+    """the plain properties of one object read from busctl's text output (used when its JSON printer fails)"""
+    o, e, r = _run(["busctl", "--system", "--timeout=5", "call", "org.bluez", path,
+                    "org.freedesktop.DBus.Properties", "GetAll", "s", iface], 6)
+    if r:
+        return {}
+    props = {}
+    for k, t, v in re.findall(r'"(\w+)" (s|o|b|n|q|i|u) ("[^"]*"|\S+)', o):
+        if t in ("s", "o"):
+            props[k] = v.strip('"')
+        elif t == "b":
+            props[k] = (v == "true")
+        else:
+            try:
+                props[k] = int(v)
+            except ValueError:
+                pass
+    m = re.search(r'"UUIDs" as (\d+)((?: "[^"]*")*)', o)
+    if m:
+        props["UUIDs"] = re.findall(r'"([^"]*)"', m.group(2))
+    return props if props.get("Address") or iface == ADAPTER_IF else {}
 
 
 def _fail(err, rc):

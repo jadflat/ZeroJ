@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.19"
+VERSION = "0.6.20"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -10120,7 +10120,7 @@ class App:
             b = self.bt
             sel = next((d for d in b["devs"] if d["mac"] == b["sel"]), None)
             short = (sel["name"] if sel else "")[:None if full else 14] or (b["sel"][:17] if b["sel"] else "pick one")
-            mac = b["sel"][:17] if b["sel"] else ""
+            mac = short if b["sel"] else ""
             return {"On/Off": "On" if self.bt_on else "Off",
                     "Scan": (f"{len(b['scan']['found'])} found" if b["scan"] and b["scan"]["done"] else
                              "scanning\u2026" if b["scan"] else f"{BT_SCAN_SEC} s scan"),
