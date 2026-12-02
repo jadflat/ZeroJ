@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.16"
+VERSION = "0.6.17"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -2303,9 +2303,21 @@ def usb_cards():
         return ()
 
 
+def bt_policy(objs):
+    """0.3.166: djbt's adapter choice for raw BlueZ objects: (path of BT.current(), {paths it marked bad}); ("", set()) if unknown"""
+    try:
+        raw = {p: {i: {k: v.get("data") for k, v in props.items()} for i, props in ifs.items()}
+               for p, ifs in objs.items()}
+        cur = BT.current(raw)
+        bad = {p for p, t in BT._BAD.items() if time.monotonic() - t <= BT.BAD_SECS}
+        return (cur["path"] if cur else ""), bad
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.SubprocessError):
+        return "", set()
+
+
 def bt_reconnect(names, run=subprocess.run, held=(), stop=lambda: False):
     """0.3.82: connect each named speaker that is paired, not blocked and not connected, on whichever
-    radio allows it (the USB dongle before the built-in one). Not a device whose address is in held (looked
+    radio allows it (djbt's chosen adaptor first, then the others). Not a device whose address is in held (looked
     at again after the connect, which can take 20 s: then it is disconnected again); stop() ends it likewise.
     Returns the names it connected"""
     def bus(*a, secs=8):
@@ -2316,6 +2328,7 @@ def bt_reconnect(names, run=subprocess.run, held=(), stop=lambda: False):
         r = bus("--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
         objs = json.loads(r.stdout)["data"][0]
         val = lambda p, i, k: p.get(i, {}).get(k, {}).get("data")
+        cur, bad = bt_policy(objs)
         for name in names:
             addrs = bt_addrs(objs, name)
             dev = [(path, p) for path, p in objs.items()
@@ -2330,10 +2343,9 @@ def bt_reconnect(names, run=subprocess.run, held=(), stop=lambda: False):
                 a = objs.get(val(p, "org.bluez.Device1", "Adapter"), {})
                 if (val(p, "org.bluez.Device1", "Paired") and not val(p, "org.bluez.Device1", "Blocked")
                         and val(a, "org.bluez.Adapter1", "Powered")):
-                    # the built-in radio hangs off a UART, the dongle off USB
-                    uart = os.path.realpath("/sys/class/bluetooth/" + path.split("/")[3]).find("/usb") < 0
-                    ok.append((uart, path))
-            for _, path in sorted(ok):
+                    ap = val(p, "org.bluez.Device1", "Adapter")      # djbt's policy: chosen adaptor, then not-bad ones
+                    ok.append((ap != cur, ap in bad, path))
+            for *_, path in sorted(ok):
                 if unwanted():
                     break
                 if bus("call", "org.bluez", path, "org.bluez.Device1", "Connect", secs=20).returncode == 0:
@@ -2367,8 +2379,11 @@ def bt_look(name, want, run, usb=_usb_radio, mac=None):
              "GetManagedObjects")
     objs = json.loads(r.stdout)["data"][0]
     val = lambda p, i, k: p.get(i, {}).get(k, {}).get("data")
-    ad = next((path for path, p in sorted(objs.items()) if "org.bluez.Adapter1" in p
-               and usb(path.split("/")[-1]) == (want == "adaptor")), None)
+    if want == "auto":                                  # 0.3.166: djbt's choice, not "the first non-USB one"
+        ad = bt_policy(objs)[0] or None
+    else:
+        ad = next((path for path, p in sorted(objs.items()) if "org.bluez.Adapter1" in p
+                   and usb(path.split("/")[-1]) == (want == "adaptor")), None)
     addr = val(objs.get(ad, {}), "org.bluez.Adapter1", "Address")
     extra = [mac] if isinstance(mac, str) else mac or ()
     addrs = bt_addrs(objs, name) | {str(m).upper() for m in extra}
