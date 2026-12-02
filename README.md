@@ -2,6 +2,8 @@
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
+<p align="center"><img src="docs/zeroj-photo.jpg" alt="ZeroJ running on a Cardputer Zero, with DJ headphones"></p>
+
 <p align="center"><img src="docs/twin-view.png" alt="ZeroJ Twin CDJ view: two decks, waveforms and the mixer"><br><sub>Twin CDJ view, the main view: two decks side by side during an auto mix</sub></p>
 
 > **Status: pre-release (store edition).** This package has been tested on a PC and on a Cardputer Zero.
