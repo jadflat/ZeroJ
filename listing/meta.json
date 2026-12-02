@@ -27,5 +27,6 @@
   "share_code": "ZERJ",
   "author": {
     "display_name": "ZeroJ"
-  }
+  },
+  "source_repo": "https://github.com/jadflat/ZeroJ"
 }
