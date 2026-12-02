@@ -151,7 +151,7 @@ def _text_props(path, iface):
                 pass
     m = re.search(r'"UUIDs" as (\d+)((?: "[^"]*")*)', o)
     if m:
-        props["UUIDs"] = re.findall(r'"([^"]*)"', m.group(2))
+        props["UUIDs"] = re.findall(r'"([^"]*)"', m.group(2))[:int(m.group(1))]   # only the counted ones
     return props if props.get("Address") or iface == ADAPTER_IF else {}
 
 
