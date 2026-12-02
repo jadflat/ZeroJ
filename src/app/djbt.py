@@ -36,6 +36,8 @@ ADAPTER_IF, DEVICE_IF = "org.bluez.Adapter1", "org.bluez.Device1"
 
 ADAPTER = ""      # the adapter chosen in the app ("internal", "usb", "usb2"); "" = pick one
 SPEAKER = ""      # the speaker chosen in the app (its address)
+_BAD = {}         # adapter path -> time it would not power on: skipped for a while (0.6.14)
+BAD_SECS = 120
 
 
 def configure(adapter=None, speaker=None):
@@ -143,6 +145,12 @@ def _set(path, iface, prop, on):
     return (True, "") if not rc else (False, _fail(err, rc))
 
 
+def _get(path, iface, prop):
+    """a boolean property of an org.bluez object; False when it cannot be read"""
+    out, err, rc = _run(["busctl", "--system", "--timeout=5", "get-property", "org.bluez", path, iface, prop], 6)
+    return (not rc) and out.split()[-1:] == ["true"]
+
+
 def _bus(name):
     """the bus an adapter sits on, from sysfs: "usb", "serial", "sdio"..."""
     p = os.path.join(SYS, name, "device", "subsystem")
@@ -225,13 +233,16 @@ def current(objs=None, ads=None):
     if a:
         return a
     mine = [d for d in _entries(objs) if d["mac"] == SPEAKER] if SPEAKER else []
+    if not mine:                               # 0.6.14: no chosen speaker: wherever an audio device is connected / paired
+        mine = [d for d in _entries(objs) if d["audio"] and (d["connected"] or d["paired"])]
     for test in (lambda d: d["connected"], lambda d: d["paired"] and not d["blocked"], lambda d: d["paired"]):
         for d in mine:
             if test(d):
                 a = next((a for a in ads if a["path"] == d["adapter"]), None)
                 if a:
                     return a
-    return next((a for a in ads if a["bus"] == "usb"), ads[0])   # 0.6.10: an external adapter beats the internal one
+    good = [a for a in ads if time.monotonic() - _BAD.get(a["path"], -1e9) > BAD_SECS] or ads
+    return next((a for a in good if a["bus"] == "usb"), good[0])   # 0.6.10: an external adapter beats the internal one
 
 
 def _here(mac):
@@ -268,7 +279,17 @@ def _restore(done):
 
 
 def _power(a):
-    return (True, "") if a["powered"] else _set(a["path"], ADAPTER_IF, "Powered", True)
+    ok, err = (True, "") if a["powered"] else _set(a["path"], ADAPTER_IF, "Powered", True)
+    if ok:
+        _BAD.pop(a["path"], None)
+    return ok, err
+
+
+def _other(a):
+    """a would not power on: remember that and say whether another adapter can take over (0.6.14)"""
+    _BAD[a["path"]] = time.monotonic()
+    cur = current()
+    return bool(cur) and cur["path"] != a["path"]
 
 
 def devices():
@@ -358,6 +379,8 @@ def scan(secs=8):
         return [], err or "no Bluetooth adaptor found"
     ok, perr = _power(a)
     if not ok:
+        if _other(a):
+            return scan(secs)
         return [], "adaptor will not power on: " + perr
     s = _Session(secs + 15)
     if not s.p:
@@ -373,6 +396,9 @@ def scan(secs=8):
         time.sleep(0.2)
     finally:
         s.close()
+    time.sleep(0.3)
+    if _get(a["path"], ADAPTER_IF, "Discovering"):          # 0.6.14: never leave a discovery running
+        _call(a["path"], ADAPTER_IF, "StopDiscovery", 5)
     if "Failed to start discovery" in s.text:
         why = s.text.split("Failed to start discovery", 1)[1].split("\n", 1)[0]
         err = "scan failed: " + why.strip(": \r")[:60]
@@ -401,7 +427,11 @@ def pair(mac):
         return True, "already paired"
     ok, err = _power(a)
     if not ok:
+        if _other(a):
+            return pair(mac)
         return False, "adaptor will not power on: " + err
+    if d["blocked"]:                           # a block left by an earlier _release would refuse the pairing
+        _set(d["path"], DEVICE_IF, "Blocked", False)
     released = _release(others) if d["audio"] else []
     s = _Session(45)
     result = [(False, "pairing failed")]
@@ -436,6 +466,8 @@ def connect(mac, tries=2):
         return False, err or _missing(others)
     ok, err = _power(a)
     if not ok:
+        if _other(a):
+            return connect(mac, tries)
         return False, "adaptor will not power on: " + err
     released = _release(others) if d["audio"] else []
     if d["blocked"]:

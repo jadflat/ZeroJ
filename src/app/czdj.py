@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.13"
+VERSION = "0.6.15"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -8359,8 +8359,8 @@ class App:
             elif m == "Bluetooth audio":
                 self.menu, self.menu_i = BTMENU, 0
                 self.bt_status_start(True)
-                if self.bt_on:
-                    self.bt_scan_start()        # 0.3.162: look for speakers as soon as the page opens
+                if self.bt_on and not (self.bt["status"] or {}).get("sink") and not self.bt["routed"]:
+                    self.bt_scan_start()        # 0.3.162: look for speakers as soon as the page opens (not beside a playing speaker)
             elif m == "HDMI output":
                 self.menu, self.menu_i = HDMI_MENU, HDMI_MODES.index(self.hdmi_mode)
             elif m == "Audio outputs":
@@ -9414,7 +9414,8 @@ class App:
 
     def bt_scan_start(self):
         """bounded 8 s bluetoothctl scan on, in a daemon thread"""
-        if self.place_busy or self.reset_busy or self.scan_busy:
+        job_now = self.bt["job"]
+        if self.place_busy or self.reset_busy or self.scan_busy or (job_now and not job_now["done"]):
             self.bt["msg"] = "Bluetooth busy\u2026"
             return
         self.scan_busy = True
@@ -9534,7 +9535,7 @@ class App:
 
     def bt_job(self, what):
         b = self.bt
-        if (b["job"] and not b["job"]["done"]) or self.place_busy or self.reset_busy:
+        if (b["job"] and not b["job"]["done"]) or self.place_busy or self.reset_busy or self.scan_busy:
             b["msg"] = "Bluetooth busy\u2026"
             return
         mac = b["sel"]
@@ -9588,7 +9589,15 @@ class App:
             self.bt_devices_refresh(keep_msg=True)
             self.bt_status_start(True)              # a new connection may bring up an A2DP sink
 
-        threading.Thread(target=work, daemon=True).start()
+        def guarded():
+            try:
+                work()
+            except Exception as e:             # 0.3.164: a failed job must never stay "busy"
+                job["ok"], job["err"] = False, str(e)[:60]
+                b["msg"] = "Bluetooth error: " + job["err"]
+            finally:
+                job["done"] = True
+        threading.Thread(target=guarded, daemon=True).start()
 
     def bt_route_check(self):
         """master-only: move the ZeroJ master sink-input, never the phones/cue stream"""
