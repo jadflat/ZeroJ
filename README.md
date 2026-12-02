@@ -30,7 +30,8 @@ levels, equaliser, pitch step, view) are saved.
 <tr><td align="center"><img src="docs/twin-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td><td align="center"><img src="docs/mix-cues.png" alt="Controller view with loops and hot cues" width="420"><br><sub>Controller view with loops and hot cues</sub></td></tr>
 <tr><td align="center"><img src="docs/mix.png" alt="Controller view during an auto mix" width="420"><br><sub>Controller view during an auto mix</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
 <tr><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td></tr>
-<tr><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
+<tr><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td><td align="center"><img src="docs/compressor.png" alt="Compressor on the Punchy preset" width="420"><br><sub>Compressor on the Punchy preset</sub></td></tr>
+<tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
 </table>
 
 ## You need
