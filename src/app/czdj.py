@@ -57,7 +57,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.26"
+VERSION = "0.6.27"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5590,7 +5590,7 @@ class App:
         self.eng.split = 2 if sp == 3 else sp if sp in (0, 1, 2) else 0    # 3: the removed speaker split
         self.spk = None
         if not self.eng.test:
-            self.spk = SpeakerKeep(lambda: self.eng.spk_on)
+            self.spk = SpeakerKeep(lambda: self.eng.spk_on or jack_in())   # 0.3.175: the jack needs the switch on too
             self.spk.start()
         self.quant = bool(self.cfg.get("quant", True))
         self.pstep_i = int(self.cfg.get("pstep", 0)) % len(PITCH_STEPS)
