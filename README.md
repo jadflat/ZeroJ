@@ -185,7 +185,7 @@ off).
 | **Recording > Record start** | Start now, on play, or after a delay |
 
 Saved files are in `~/djmix`, shown as **Recordings** in the library (**n** renames; **z** / **c** load
-the WAV to a deck). Video playback is off for now.
+the WAV to a deck).
 
 ## If a USB drive is refused
 
