@@ -201,10 +201,6 @@ Menu **Performance**:
 
 ## Known issues
 
-- **Video playback is off.** A 1080p clip over HDMI once froze the device, so recordings' video cannot be played
-  in the app for now. Copy the MP4 to a PC to watch it.
-- **Two Bluetooth outputs at once** (speaker and headphones) dropped often in testing. Use one Bluetooth output
-  and one wired. Two Bluetooth adapters (internal and USB) are not used at once.
 - **A USB drive may not mount for the app** on some systems; see above.
 
 ## Licence
