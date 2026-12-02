@@ -235,12 +235,16 @@ Menu **Performance**:
 
 ## Known issues
 
-- Two Bluetooth outputs at once (speaker and headphones) dropped often in testing. Two Bluetooth adapters
-  (internal and USB) are not used at once: the app uses one at a time, the USB one if it is plugged in. Use one
-  Bluetooth output and one wired.
-- On some systems a USB drive may not mount for the app; see above.
-- Recording video at 1080p over HDMI is heavy: the sound may gap. Playing a 1080p clip once froze the device, so
-  video playback is off for now.
+- **Video playback is off.** Playing a recording's video in the app is disabled: a 1080p clip over HDMI once
+  froze the device (cause not found). Copy the MP4 to a PC to watch it. Recording is unchanged.
+- **Record video at 1080p over HDMI is heavy.** The sound may gap. If it does, record only the mix (**Record mix**, WAV).
+- **Two Bluetooth outputs at once** (speaker and headphones) dropped often in testing. Two Bluetooth adapters
+  (internal and USB) are not used at once: the app uses one at a time, the USB one if it is plugged in. Use
+  one Bluetooth output and one wired.
+- **Bluetooth is heard later than the jack.** Keep that in mind when the master is on Bluetooth and the cue on the jack.
+- **A USB drive may not mount for the app** on some systems; see above.
+- **Sound settings are system-wide.** The first start writes a WirePlumber file that applies to all your sound
+  (see Install; `cz-dj --remove-settings` undoes it).
 
 ## Building from source
 
