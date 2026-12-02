@@ -56,7 +56,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.24"
+VERSION = "0.6.25"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -3090,10 +3090,10 @@ def recording_files(d):
 
 
 def rec_info(r):
-    """(tag, seconds, megabytes) of a recording row: WAV (audio, loads to a deck) or WAV+VID"""
+    """(tag, seconds, megabytes) of a recording row: WAV (audio, loads to a deck) or WAV+MP4"""
     import wave
     wav, mp4 = r.get("wav"), r.get("mp4")
-    tag = "WAV+VID" if wav and mp4 else ("WAV" if wav else "VIDEO")
+    tag = "WAV+MP4" if wav and mp4 else ("WAV" if wav else "VIDEO")
     secs = 0
     try:
         with wave.open(wav, "rb") as w:
@@ -5478,9 +5478,7 @@ HELP = [
         ("N", "After a save: rename   OK: close"),
         ("Recordings", "Library folder of the saved mixes"),
         ("N", "There: rename the mix"),
-        ("SPACE", "There: play its video, decks stopped"),
-        ("SPACE", "Video: pause / play"),
-        ("ESC", "Video: stop")]),
+        ("Z / C", "There: load the WAV to a deck")]),
     ("MENU  (ESC)", [
         ("F / X", "Choose"),
         ("Z / C", "Change a value"),
@@ -8132,6 +8130,9 @@ class App:
                     self.video_play_selected(name)
         elif n and k in ("enter", "z", "c"):
             name, isdir = self.entries[self.sel]
+            if self.rec_view and not isdir and not (self.rec_map.get(name) or {}).get("wav"):
+                self.toast("No audio to load", 2.0)           # 0.3.173: a video-only recording
+                return
             p = self.path_of(name)
             if isdir == "net":
                 if k == "enter":
@@ -12500,7 +12501,7 @@ class App:
                         dr.rectangle((W - 14 - 12 * (1 - d.idx), y + 1, W - 5 - 12 * (1 - d.idx), y + rh - 2),
                                      fill=DECK_COL[d.idx])
                 dr.text((tx0, y + 1), name_fit(name, F11, W - 150 - tx0), font=F11, fill=TXT)
-                dr.text((W - 146, y + 1), ri[0], font=F10, fill=PLAY_COL if ri[0] == "WAV+VID" else CUE_COL)
+                dr.text((W - 146, y + 1), ri[0], font=F10, fill=PLAY_COL if ri[0] == "WAV+MP4" else CUE_COL)
                 dr.text((W - 98, y + 1), mmss(ri[1]) if ri[1] else "--:--", font=F11, fill=DIM)
                 dr.text((W - 52, y + 1), f"{ri[2]:.0f} MB", font=F10, fill=DIM)
                 continue

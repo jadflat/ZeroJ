@@ -1,4 +1,4 @@
-# ZeroJ 0.6.24
+# ZeroJ 0.6.25
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -40,16 +40,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.6.24_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.6.25_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.6.24_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.6.25_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.6.24_arm64.deb
+   sudo apt install ./cz-dj_0.6.25_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -237,6 +237,8 @@ Menu **Performance**:
   (internal and USB) are not used at once: the app uses one at a time, the USB one if it is plugged in. Use one
   Bluetooth output and one wired.
 - On some systems a USB drive may not mount for the app; see above.
+- Recording video at 1080p over HDMI is heavy: the sound may gap. Playing a 1080p clip once froze the device, so
+  video playback is off for now.
 
 ## Building from source
 
