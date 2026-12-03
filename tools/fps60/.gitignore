@@ -1,0 +1,6 @@
+# Throw-away per-run cache copies and local scratch runs.
+baseline/*/cache/
+baseline/*/*/cache/
+runs/
+__pycache__/
+*.pyc
