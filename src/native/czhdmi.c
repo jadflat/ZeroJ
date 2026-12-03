@@ -27,23 +27,38 @@ static uint8_t loop_col[3] = {255, 190, 0};
 
 EXPORT int hd_version(void) { return 11; }    /* 11: hd_pjog_set / hd_ptext_set / hd_jog_run2; 10: hd_jog_set / hd_jog_run; 9: hd_scroll_draw2 / hd_scroll_run2 (panel lanes); 8: hd_scroll_*; 7: hd_frame_r / hd_copy_rects / hd_565 */
 
+/* compare nbytes of one row, 8 bytes at a time (the frame's rows are 8-byte aligned): mark a cell for
+   every byte that differs and leave prev byte-for-byte equal to base. cm maps a byte of a row to its cell. */
+static inline void diff_row(const uint8_t *a, uint8_t *b, const uint8_t *cm, uint8_t *dr, int nbytes)
+{
+    if (!(((uintptr_t)a | (uintptr_t)b) & 7)) {
+        const uint64_t *pa = (const uint64_t *)a;
+        uint64_t *pb = (uint64_t *)b;
+        int nq = nbytes >> 3;
+        for (int i = 0; i < nq; i++) {
+            uint64_t va = pa[i], d = va ^ pb[i];
+            if (!d) continue;
+            pb[i] = va;
+            for (int k = 0; k < 8; k++)
+                if ((d >> (k << 3)) & 0xff) dr[cm[(i << 3) + k]] = 1;
+        }
+        for (int x = nq << 3; x < nbytes; x++)
+            if (a[x] != b[x]) { b[x] = a[x]; dr[cm[x]] = 1; }
+    } else
+        for (int x = 0; x < nbytes; x++)
+            if (a[x] != b[x]) { b[x] = a[x]; dr[cm[x]] = 1; }
+}
+
 /* dirty[gh x gw] = cell of base (h x w x 3) differs from prev; prev becomes base. Returns the dirty count. */
 EXPORT int hd_diff(const uint8_t *base, uint8_t *prev, int w, int h, int cell, uint8_t *dirty)
 {
     int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell, n = 0;
+    uint8_t cm[4096];
     memset(dirty, 0, (size_t)gw * gh);
-    for (int y = 0; y < h; y++) {
-        const uint8_t *a = base + (size_t)y * w * 3;
-        uint8_t *b = prev + (size_t)y * w * 3;
-        uint8_t *dr = dirty + (y / cell) * gw;
-        for (int cx = 0; cx < gw; cx++) {
-            int x0 = cx * cell * 3, x1 = (cx + 1) * cell * 3 < w * 3 ? (cx + 1) * cell * 3 : w * 3;
-            if (memcmp(a + x0, b + x0, (size_t)(x1 - x0))) {
-                dr[cx] = 1;
-                memcpy(b + x0, a + x0, (size_t)(x1 - x0));
-            }
-        }
-    }
+    if (w * 3 > (int)sizeof cm) return 0;
+    for (int x = 0; x < w; x++) cm[x * 3] = cm[x * 3 + 1] = cm[x * 3 + 2] = (uint8_t)(x / cell);
+    for (int y = 0; y < h; y++)
+        diff_row(base + (size_t)y * w * 3, prev + (size_t)y * w * 3, cm, dirty + (y / cell) * gw, w * 3);
     for (int i = 0; i < gw * gh; i++) n += dirty[i];
     return n;
 }
@@ -88,10 +103,14 @@ EXPORT void hd_blit(const uint8_t *base, int w, int h, const uint8_t *dirty, int
             if (x0 * s + n > cw) n = cw - x0 * s;
             for (int y = y0; y < y1 && y * s < chh; y++) {
                 const uint8_t *p = base + ((size_t)y * w + x0) * 3;
-                uint16_t *q = row;
-                for (int x = x0; x < x1; x++, p += 3) {
-                    uint16_t v = pk(p[0], p[1], p[2]);
-                    for (int k = 0; k < s; k++) *q++ = v;
+                int nx = x1 - x0;
+                for (int x = 0; x < nx; x++, p += 3) {
+                    uint32_t v = pk(p[0], p[1], p[2]);
+                    uint32_t vv = v | (v << 16);         /* two scaled pixels per store */
+                    uint16_t *r = row + x * s;
+                    int k = 0;
+                    for (; k < s - 1; k += 2) memcpy(r + k, &vv, 4);
+                    if (k < s) { uint16_t v16 = (uint16_t)v; memcpy(r + k, &v16, 2); }
                 }
                 uint16_t *d = fb + (size_t)(oy + y * s) * stride + ox + x0 * s;
                 for (int k = 0; k < s && y * s + k < chh; k++, d += stride)
@@ -141,7 +160,23 @@ static inline __attribute__((always_inline)) void over_rows(
                 const uint8_t *bp = brow + x * 3;
                 for (; X < e; X++) {
                     const uint8_t *mp = mrow + (size_t)X * ch;
-                    int a = ch == 4 ? mp[3] : mp[0];
+                    int a;
+                    /* transparent runs are the common case for glyph masks: test 8/2 pixels at once */
+                    if (ch == 4) {
+                        if (X + 1 < e) {
+                            uint64_t w4;
+                            memcpy(&w4, mp, 8);                 /* alpha of pixel 0 and 1: bytes 3 and 7 */
+                            if (!(w4 & 0xff000000ff000000ull)) { X++; continue; }
+                        }
+                        a = mp[3];
+                    } else {
+                        if (X + 7 < e) {
+                            uint64_t w1;
+                            memcpy(&w1, mp, 8);
+                            if (!w1) { X += 7; continue; }
+                        }
+                        a = mp[0];
+                    }
                     if (!a) continue;
                     int cr = ch == 4 ? mp[0] : r, cg = ch == 4 ? mp[1] : g, cb = ch == 4 ? mp[2] : b;
                     if (a < 255) {
@@ -255,26 +290,21 @@ EXPORT int hd_frame_r(uint8_t *base, uint8_t *prev, int w, int h, int cell, int 
                       uint16_t *fb, int stride, int ox, int oy, int cw, int chh)
 {
     int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell, n = 0;
+    uint8_t cm[4096];
     memset(dirty, first ? 1 : 0, (size_t)gw * gh);
     if (first)
         memcpy(prev, base, (size_t)w * h * 3);
-    else
+    else if (w * 3 <= (int)sizeof cm) {
+        for (int x = 0; x < w; x++) cm[x * 3] = cm[x * 3 + 1] = cm[x * 3 + 2] = (uint8_t)(x / cell);
         for (int k = 0; k < nr; k++) {
             const int32_t *r = rects + k * 4;
             for (int y = r[1]; y < r[3]; y++) {
-                const uint8_t *a = base + (size_t)y * w * 3;
-                uint8_t *b = prev + (size_t)y * w * 3;
-                uint8_t *dr = dirty + (y / cell) * gw;
-                for (int cx = r[0] / cell; cx * cell < r[2]; cx++) {
-                    int x0 = cx * cell > r[0] ? cx * cell : r[0];
-                    int x1 = (cx + 1) * cell < r[2] ? (cx + 1) * cell : r[2];
-                    if (memcmp(a + x0 * 3, b + x0 * 3, (size_t)(x1 - x0) * 3)) {
-                        dr[cx] = 1;
-                        memcpy(b + x0 * 3, a + x0 * 3, (size_t)(x1 - x0) * 3);
-                    }
-                }
+                const uint8_t *a = base + (size_t)y * w * 3 + r[0] * 3;
+                uint8_t *b = prev + (size_t)y * w * 3 + r[0] * 3;
+                diff_row(a, b, cm + r[0] * 3, dirty + (y / cell) * gw, (r[2] - r[0]) * 3);
             }
         }
+    }
     for (int k = 0; k < nm; k++)
         hd_mark(dirty, w, h, cell, mk[k * 4], mk[k * 4 + 1], mk[k * 4 + 2], mk[k * 4 + 3]);
     for (int i = 0; i < gw * gh; i++) n += dirty[i];
@@ -536,35 +566,52 @@ EXPORT void hd_jog565(uint16_t *out, uint8_t *b, const uint16_t *pre565, const u
 /* 0.3.94: the waveform lanes the scroller owns (hi-res frame boxes x0, y0, x1, y1): hd_present leaves them out */
 static volatile int own[8][4];     /* 6, 7: the jog wheels (0.3.108) */
 
-static void put_span(const uint16_t *src, uint16_t *fb, int stride, int ox, int oy, int cw, int y, int a, int b, int k)
+/* one row of one dirty span, minus the boxes the waveform/jog/title threads own. Flat loop in box order:
+   identical to the old recursion, but no call per box and no recursion. */
+static inline void present_row(const uint16_t *src, uint16_t *fb, int stride, int ox, int oy, int cw,
+                               int y, int a, int b)
 {
-    for (; k < 8; k++) {
+    const uint16_t *s = src + (size_t)y * cw;
+    uint16_t *q = fb + (size_t)(oy + y) * stride + ox;
+    int cur = a;
+    for (int k = 0; k < 8; k++) {
         int x0 = own[k][0], x1 = own[k][2];
-        if (y < own[k][1] || y >= own[k][3] || x1 <= a || x0 >= b) continue;
-        if (a < x0) put_span(src, fb, stride, ox, oy, cw, y, a, x0, k + 1);
-        a = x1;
-        if (a >= b) return;
+        if (y < own[k][1] || y >= own[k][3] || x1 <= cur || x0 >= b) continue;
+        if (x0 > cur) { memcpy(q + cur, s + cur, (size_t)(x0 - cur) * 2); cur = x0; }
+        cur = x1;
+        if (cur >= b) return;
     }
-    memcpy(fb + (size_t)(oy + y) * stride + ox + a, src + (size_t)y * cw + a, (size_t)(b - a) * 2);
+    if (cur < b) memcpy(q + cur, s + cur, (size_t)(b - cur) * 2);
 }
 
 /* 0.3.87: the dirty cells of a composed off-screen frame (cw x chh, RGB565) to the framebuffer at (ox, oy).
-   Writing base and overlays straight into the visible buffer showed text-less cells for a moment (flicker). */
+   Writing base and overlays straight into the visible buffer showed text-less cells for a moment (flicker).
+   0.3.178: when no owned box crosses a whole dirty span, copy all its rows with one memcpy (the HDMI
+   framebuffer's stride is normally exactly cw, so the span's rows are contiguous on both sides). */
 EXPORT void hd_present(const uint16_t *src, uint16_t *fb, int stride, int ox, int oy, int cw, int chh,
                        const uint8_t *dirty, int w, int h, int cell, int s)
 {
     int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell, cs = cell * s;
     for (int cy = 0; cy < gh && cy * cs < chh; cy++) {
         const uint8_t *dr = dirty + cy * gw;
-        int y1 = (cy + 1) * cs < chh ? (cy + 1) * cs : chh;
+        int y0 = cy * cs, y1 = (cy + 1) * cs < chh ? (cy + 1) * cs : chh;
         for (int c0 = 0; c0 < gw; ) {
             if (!dr[c0]) { c0++; continue; }
             int c1 = c0;
             while (c1 < gw && dr[c1]) c1++;
             int a = c0 * cs, b = c1 * cs < cw ? c1 * cs : cw;
             c0 = c1;
-            for (int y = cy * cs; y < y1 && a < b; y++)
-                put_span(src, fb, stride, ox, oy, cw, y, a, b, 0);
+            if (a >= b) continue;
+            int whole = stride == cw && a == 0 && b == cw;   /* only a full-width span is contiguous */
+            if (whole)
+                for (int k = 0; k < 8; k++)
+                    if (y0 < own[k][3] && own[k][1] < y1 && own[k][2] > a && own[k][0] < b) { whole = 0; break; }
+            if (whole)
+                memcpy(fb + (size_t)(oy + y0) * stride + ox + a, src + (size_t)y0 * cw + a,
+                       (size_t)(y1 - y0) * (size_t)(b - a) * 2);
+            else
+                for (int y = y0; y < y1; y++)
+                    present_row(src, fb, stride, ox, oy, cw, y, a, b);
         }
     }
 }
@@ -719,7 +766,7 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
     int X0 = l->xa * s, CX = l->cx * s;
     long long P = llround(p * l->pps * s);
     static float tl[SC_W], tm[SC_W], th[SC_W];
-    static uint8_t lp[SC_W];
+    static uint8_t lp[SC_W], sc_mode[SC_W];
     double half = (h - 2) / 2.0, mid = (h - 1) / 2.0;
     float kl = (float)(half / 255), km = kl * 0.8f, kh = kl * 0.55f;
     double xa = l->la * l->pps * s - P + CX, xb = l->lb * l->pps * s - P + CX;
@@ -738,6 +785,8 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
     }
     int cut = CX - X0;                            /* the heard part, left of the playhead, is dimmed */
     int dim_to = cut < 0 ? 0 : cut > w ? w : cut;
+    for (int x = 0; x < w; x++)                   /* dim / in the loop never changes within a draw */
+        sc_mode[x] = (uint8_t)((x < dim_to) | (lp[x] << 1));
     for (int Y = 0; Y < H; Y++) {
         int ly = Y / s;
         float yy = (float)fabs((Y + 0.5) / s - 0.5 - mid);
@@ -758,7 +807,7 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
         uint16_t *q = out + (size_t)Y * w;
         for (int x = 0; x < w; x++) {
             int c = yy <= th[x] ? 3 : yy <= tm[x] ? 2 : yy <= tl[x] ? 1 : 0;
-            q[x] = pal[c][(x < dim_to) | (lp[x] << 1)];
+            q[x] = pal[c][sc_mode[x]];
         }
     }
     int lw = s > 1 ? s / 2 : 1;                   /* beat grid and cue lines */
@@ -792,6 +841,9 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
     double beat = (p - l->grid0) / spb, r = 1 - (beat - floor(beat));
     double glow = 0.22 + (l->speed != 0 ? 0.5 * r * r * r : 0.0);
     static const double wt[8] = {0.35, 0.7, 1.0, 1.0, 1.0, 1.0, 0.7, 0.35};
+    double kglow[64];                             /* s <= 8 on the device; wider s uses the old path */
+    if (s <= 8)
+        for (int j = -4 * s; j < 4 * s; j++) kglow[j + 4 * s] = glow * wt[(j + 4 * s) / s];
     for (int Y = 0; Y < H; Y++) {                 /* the playhead: glow, line, triangles top and bottom */
         uint16_t *q = out + (size_t)Y * w;
         int e = Y < H - 1 - Y ? Y : H - 1 - Y;    /* rows from the nearer edge */
@@ -802,7 +854,7 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
             if ((off >= -s && off < s) || (e < 2 * s && off >= -hw && off < hw))
                 q[i] = 0xFFFF;
             else
-                q[i] = sc_blend(q[i], 255, 255, 255, glow * wt[(off + 4 * s) / s]);
+                q[i] = sc_blend(q[i], 255, 255, 255, s <= 8 ? kglow[off + 4 * s] : glow * wt[(off + 4 * s) / s]);
         }
     }
 }
