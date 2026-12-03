@@ -13,9 +13,15 @@
 #define EXPORT __attribute__((visibility("default")))
 #endif
 
-EXPORT int cmix_version(void) { return 3; }   /* 3: cmix_wave_x / cmix_ovx / cmix_box (0.3.75) */
+EXPORT int cmix_version(void) { return 4; }   /* 4: cmix_rgba / cmix_mask, the panel's numpy canvas (0.7.8) */
 
 static inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* PIL's paste blend: (m * c + (255 - m) * d) / 255, rounded (the same as (x + 127) / 255). */
+static inline uint8_t mix255(int d, int c, int a) {
+    int t = d * (255 - a) + c * a + 128;
+    return (uint8_t)((t + (t >> 8)) >> 8);
+}
 
 static uint8_t loop_col[3] = {255, 190, 0};
 EXPORT void cmix_loop_col(int r, int g, int b) { loop_col[0] = (uint8_t)r; loop_col[1] = (uint8_t)g; loop_col[2] = (uint8_t)b; }
@@ -402,11 +408,6 @@ EXPORT void cmix_ovx(uint8_t *fr, int W, int H, int x0, int w, int y0, const uin
    kind 1: p = w x h mask with the colour r g b; kind 4: p = w x h RGBA, its own mask. */
 typedef struct { int32_t kind, x, y, w, h, r, g, b; uint64_t p; } cmix_ov;
 
-static inline uint8_t mix255(int d, int c, int a) {
-    int t = d * (255 - a) + c * a + 128;
-    return (uint8_t)((t + (t >> 8)) >> 8);
-}
-
 EXPORT void cmix_box(uint8_t *dst, const uint8_t *src, int W, int x0, int y0, int x1, int y1,
                      const uint8_t *rows, int n) {
     for (int y = y0; y < y1; y++) {
@@ -437,6 +438,100 @@ EXPORT void cmix_box(uint8_t *dst, const uint8_t *src, int W, int x0, int y0, in
                     d[0] = mix255(d[0], s[0], a); d[1] = mix255(d[1], s[1], a); d[2] = mix255(d[2], s[2], a);
                 }
             }
+        }
+    }
+}
+
+/* ---- v4: the panel's own canvas (0.7.8): the frame is a numpy array, so the text and the LCD
+   strips are pasted into it without a PIL image in between ---- */
+
+/* Blit an RGBA patch (sw x sh, 4 bytes a pixel) over the frame at (x0, y0), clipped to the frame.
+   blend 0: the patch's colour replaces the frame (PIL's paste of an RGBA image without a mask).
+   blend 1: the patch's alpha blends it over the frame, as PIL's masked paste does. */
+EXPORT void cmix_rgba(uint8_t *fr, int W, int H, int x0, int y0,
+                      const uint8_t *src, int sw, int sh, int blend) {
+    if (sw <= 0 || sh <= 0) return;
+    for (int y = 0; y < sh; y++) {
+        int dy = y0 + y;
+        if (dy < 0 || dy >= H) continue;
+        const uint8_t *s = src + (size_t)y * sw * 4;
+        uint8_t *d = fr + ((size_t)dy * W) * 3;
+        for (int x = 0; x < sw; x++) {
+            int dx = x0 + x;
+            if (dx < 0 || dx >= W) continue;
+            const uint8_t *p = s + (size_t)x * 4;
+            uint8_t *q = d + (size_t)dx * 3;
+            if (!blend) {
+                q[0] = p[0]; q[1] = p[1]; q[2] = p[2];
+            } else {
+                int a = p[3];
+                if (a == 255) { q[0] = p[0]; q[1] = p[1]; q[2] = p[2]; }
+                else if (a) {
+                    q[0] = mix255(q[0], p[0], a);
+                    q[1] = mix255(q[1], p[1], a);
+                    q[2] = mix255(q[2], p[2], a);
+                }
+            }
+        }
+    }
+}
+
+/* PIL's rectangle: the box filled, then a 1 px outline on the box's own edges (a box one pixel high
+   also gets the edge pixels one row lower, as PIL does). */
+EXPORT void cmix_rect(uint8_t *fr, int W, int H, int x0, int y0, int x1, int y1,
+                      int has_fill, int r, int g, int b,
+                      int has_out, int orr, int og, int ob) {
+    int fx0 = x0 < 0 ? 0 : x0, fx1 = x1 >= W ? W - 1 : x1;
+    int fy0 = y0 < 0 ? 0 : y0, fy1 = y1 >= H ? H - 1 : y1;
+    if (has_fill && fx0 <= fx1 && fy0 <= fy1) {
+        for (int y = fy0; y <= fy1; y++) {
+            uint8_t *p = fr + ((size_t)y * W + fx0) * 3;
+            for (int x = fx0; x <= fx1; x++, p += 3) { p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b; }
+        }
+    }
+    if (!has_out) return;
+    int ey1 = (y1 > y0) ? y1 : y1 + 1;
+    if (ey1 > H - 1) ey1 = H - 1;
+    if (y0 >= 0 && y0 < H && fx0 <= fx1) {
+        uint8_t *p = fr + ((size_t)y0 * W + fx0) * 3;
+        for (int x = fx0; x <= fx1; x++, p += 3) { p[0] = (uint8_t)orr; p[1] = (uint8_t)og; p[2] = (uint8_t)ob; }
+    }
+    if (y1 >= 0 && y1 < H && fx0 <= fx1) {
+        uint8_t *p = fr + ((size_t)y1 * W + fx0) * 3;
+        for (int x = fx0; x <= fx1; x++, p += 3) { p[0] = (uint8_t)orr; p[1] = (uint8_t)og; p[2] = (uint8_t)ob; }
+    }
+    if (x0 >= 0 && x0 < W && fy0 <= fy1) {
+        for (int y = fy0; y <= ey1; y++) {
+            uint8_t *p = fr + ((size_t)y * W + x0) * 3;
+            p[0] = (uint8_t)orr; p[1] = (uint8_t)og; p[2] = (uint8_t)ob;
+        }
+    }
+    if (x1 >= 0 && x1 < W && fy0 <= fy1) {
+        for (int y = fy0; y <= ey1; y++) {
+            uint8_t *p = fr + ((size_t)y * W + x1) * 3;
+            p[0] = (uint8_t)orr; p[1] = (uint8_t)og; p[2] = (uint8_t)ob;
+        }
+    }
+}
+
+/* Blit a text mask (mw x mh, one byte a pixel) over the frame at (x0, y0) in one colour, clipped. */
+EXPORT void cmix_mask(uint8_t *fr, int W, int H, int x0, int y0,
+                      const uint8_t *m, int mw, int mh, int r, int g, int b) {
+    if (mw <= 0 || mh <= 0) return;
+    for (int y = 0; y < mh; y++) {
+        int dy = y0 + y;
+        if (dy < 0 || dy >= H) continue;
+        const uint8_t *s = m + (size_t)y * mw;
+        uint8_t *d = fr + ((size_t)dy * W) * 3;
+        for (int x = 0; x < mw; x++) {
+            int dx = x0 + x;
+            if (dx < 0 || dx >= W) continue;
+            int a = s[x];
+            if (!a) continue;
+            uint8_t *q = d + (size_t)dx * 3;
+            q[0] = mix255(q[0], r, a);
+            q[1] = mix255(q[1], g, a);
+            q[2] = mix255(q[2], b, a);
         }
     }
 }

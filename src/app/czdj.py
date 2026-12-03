@@ -330,6 +330,9 @@ class FastDraw(ImageDraw.ImageDraw):
     dropped, with any earlier overlay under it), so a menu still covers the text.
     Each overlay is [low-res box, key, X, Y, pixels, channels, rgb, (pos, paste source, paste mask),
     hd_frame row (ch, w, h, X, Y, r, g, b as int32 bytes), pixels' address].
+    0.7.8: on the panel (no HDMI) the canvas is the numpy frame itself: no PIL image is made, so the
+    frame is not copied into PIL and back every frame. The few shapes numpy cannot do exactly
+    (rounded rectangles, ellipses, arcs, polygons) turn the canvas into a PIL image for the rest of it.
     """
     masks, lens = {}, {}
     cur = None                # native HDMI: the latest frame's drawer, taken by the screen
@@ -343,12 +346,122 @@ class FastDraw(ImageDraw.ImageDraw):
     bakes = 0
 
     def __init__(self, img):
+        if isinstance(img, np.ndarray):
+            # 0.7.8: the panel's canvas: the frame is a numpy array, drawn in place
+            self._np = img
+            self._npp = img.ctypes.data
+            self._pil = None
+            self.img = img
+            self.ov = self.fr = self.basearr = None
+            self.palette = None
+            self._image = None
+            self.im = None
+            self.draw = None
+            self.mode = "RGB"
+            self.ink = 0
+            self.fill = False
+            self.fontmode = "L"
+            return
         super().__init__(img)
         self.img = img
         self.ov = self.fr = self.basearr = None
+        self._np = None
+        self._npp = None
+        self._pil = img
         if HIRES:
             self.ov = []
             FastDraw.cur = self
+
+    def _to_pil(self):
+        """0.7.8: a shape the numpy canvas cannot do: the frame becomes a PIL image for the rest of it"""
+        if self._np is None:
+            return
+        self._pil = Image.fromarray(self._np)
+        self._np = None
+        self.img = self._pil
+        self._image = self._pil
+        self.im = self._pil.im
+        self.draw = Image.core.draw(self.im, 0)
+        self.ink = self.draw.draw_ink(-1)
+        self.palette = self._pil.palette
+
+    def _np_shape(self, name, xy, a, kw):
+        """0.7.8: the shapes the numpy canvas does exactly like PIL; the rest goes to PIL"""
+        d = dict(zip(_NP_SHAPE_ARGS[name], a))
+        d.update(kw)
+        if name == "rectangle" and d.get("width", 1) == 1:
+            fill, outline = d.get("fill"), d.get("outline")
+            if (fill is None or isinstance(fill, tuple)) and (outline is None or isinstance(outline, tuple)) \
+                    and not (xy[0] > xy[2] or xy[1] > xy[3]):
+                return self._np_rect(xy, fill, outline)
+        if name == "line" and d.get("width", 1) == 1:
+            p = xy
+            if len(p) == 4 and all(isinstance(v, int) for v in p):   # PIL's (x0, y0, x1, y1)
+                p = ((p[0], p[1]), (p[2], p[3]))
+            if len(p) == 2 and all(isinstance(v, int) for pt in p for v in pt):
+                if p[0][1] == p[1][1]:
+                    return self._np_hline(p, d.get("fill"))
+                if p[0][0] == p[1][0]:
+                    return self._np_vline(p, d.get("fill"))
+        self._to_pil()
+        return getattr(ImageDraw.ImageDraw, name)(self, xy, *a, **kw)
+
+    def _np_rect(self, xy, fill, outline):
+        """PIL's rectangle: the whole box filled, then a 1 px outline over its own edges"""
+        x0, y0, x1, y1 = (int(v) for v in xy)
+        hf = 0 if fill is None else 1
+        ho = 0 if (outline is None or outline == fill) else 1
+        CMIX.cmix_rect(self._npp, W, H, x0, y0, x1, y1, hf,
+                       fill[0] if hf else 0, fill[1] if hf else 0, fill[2] if hf else 0,
+                       ho, outline[0] if ho else 0, outline[1] if ho else 0, outline[2] if ho else 0)
+
+    def _np_hline(self, p, fill):
+        """PIL's 1 px horizontal line"""
+        if fill is None:
+            return
+        fr = self._np
+        h, w = fr.shape[:2]
+        y = p[0][1]
+        if y < 0 or y >= h:
+            return
+        x0, x1 = p[0][0], p[1][0]
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if x1 < 0 or x0 >= w:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 >= w:
+            x1 = w - 1
+        fr[y, x0:x1 + 1] = fill
+
+    def _np_vline(self, p, fill):
+        """PIL's 1 px vertical line"""
+        if fill is None:
+            return
+        fr = self._np
+        h, w = fr.shape[:2]
+        x = p[0][0]
+        if x < 0 or x >= w:
+            return
+        y0, y1 = p[0][1], p[1][1]
+        if y1 < y0:
+            y0, y1 = y1, y0
+        if y1 < 0 or y0 >= h:
+            return
+        if y0 < 0:
+            y0 = 0
+        if y1 >= h:
+            y1 = h - 1
+        fr[y0:y1 + 1, x] = fill
+
+    def dm_paste(self, lo, arr, ptr, pos, clear):
+        """0.7.8: an LCD strip over the frame: PIL's paste (the alpha blends it) or the numpy canvas"""
+        if self._np is None:
+            self.img.paste(lo, pos, lo if clear else None)
+            return
+        CMIX.cmix_rgba(self._npp, W, H, pos[0], pos[1], ptr, arr.shape[1], arr.shape[0],
+                       1 if clear else 0)
 
     def textlength(self, s, font=None, **kw):
         if dm_able(s):
@@ -364,9 +477,9 @@ class FastDraw(ImageDraw.ImageDraw):
     def text(self, xy, s, fill=None, font=None, **kw):
         if dm_able(s) and isinstance(fill, (tuple, list)):     # 0.3.114: the dot-matrix font
             if s.strip():
+                rgb, clear = _fill_rgb(fill, self.lcd)            # 0.7.8: the colour is cached
                 dm_text(self, int(round(xy[0])), int(round(xy[1])) + dm_dy(font), s, len(s),
-                        tuple(int(v) for v in fill[:3]),
-                        clear=not self.lcd or max(fill[:3]) < 64)    # dark text sits on a coloured box
+                        rgb, clear=clear)
             return
         if self.log is not None:
             self.log.append((xy, s, id(font), fill, kw))
@@ -385,10 +498,19 @@ class FastDraw(ImageDraw.ImageDraw):
             l, t, r, b = font.getbbox(s)
             mk = Image.new("L", (max(1, r - l), max(1, b - t)))
             ImageDraw.Draw(mk).text((-l, -t), s, font=font, fill=255)
-            m = self.masks[k] = (mk, l, t)
-        mk, l, t = m
+            marr = np.asarray(mk)
+            m = self.masks[k] = (mk, l, t, marr, marr.ctypes.data)
+        mk, l, t, marr, mptr = m
         pos = (int(round(xy[0])) + l, int(round(xy[1])) + t)
         if self.ov is None:
+            if self._np is not None:               # 0.7.8: the text over the numpy frame
+                if isinstance(fill, (tuple, list)) and len(fill) >= 3:
+                    CMIX.cmix_mask(self._npp, W, H, pos[0], pos[1], mptr, marr.shape[1],
+                                   marr.shape[0], int(fill[0]), int(fill[1]), int(fill[2]))
+                    return
+                self._to_pil()                     # a colour numpy cannot use
+                self.img.paste(fill, pos, mk)
+                return
             self.img.paste(fill, pos, mk)
             return
         if not s.strip():
@@ -522,6 +644,8 @@ class FastDraw(ImageDraw.ImageDraw):
 
     def frame(self):
         """the finished frame (an array); in HIRES also keeps basearr, the frame without the waiting overlays"""
+        if self._np is not None:                   # 0.7.8: the numpy canvas is the frame
+            return self._np
         if self.ov is None:
             return np.asarray(self.img)
         self.basearr = np.asarray(self.img)
@@ -600,6 +724,12 @@ def _jog_col(c, red):
     return v
 
 
+_NP_SHAPE_ARGS = {"rectangle": ("fill", "outline", "width"), "line": ("fill", "width"),
+                  "rounded_rectangle": ("radius", "fill", "outline", "width"),
+                  "ellipse": ("fill", "outline", "width"), "polygon": ("fill", "outline"),
+                  "arc": ("start", "end", "fill", "width"), "point": ("fill",)}
+
+
 def _fd_shape(name):
     plain = getattr(ImageDraw.ImageDraw, name)
 
@@ -608,6 +738,8 @@ def _fd_shape(name):
             self.log.append((name, xy, a, kw))
         if self.ov:
             self._bake(xy, kw.get("width", a[1] if name == "line" and len(a) > 1 else 1))
+        if self._np is not None:                   # 0.7.8: the numpy canvas
+            return self._np_shape(name, xy, a, kw)
         return plain(self, xy, *a, **kw)
     f.__name__ = name
     return f
@@ -893,6 +1025,34 @@ def _dm_cell(g, col):
     return t
 
 
+_FILL_RGB = {}
+
+
+def _fill_rgb(fill, lcd):
+    """0.7.8: a text's colour as a tuple and the dot-matrix clear flag (cached)"""
+    k = (fill if type(fill) is tuple else tuple(fill), lcd)
+    v = _FILL_RGB.get(k)
+    if v is None:
+        if len(_FILL_RGB) > 500:
+            _FILL_RGB.clear()
+        rgb = tuple(int(c) for c in fill[:3])
+        v = _FILL_RGB[k] = (rgb, (not lcd) or max(fill[:3]) < 64)   # dark text sits on a coloured box
+    return v
+
+
+_DM_ARR = {}
+
+
+def _dm_arr(lo):
+    """0.7.8: an LCD strip's pixels as an array (the PIL image it was made from)"""
+    a = _DM_ARR.get(id(lo))
+    if a is None:
+        if len(_DM_ARR) > 400:
+            _DM_ARR.clear()
+        a = _DM_ARR[id(lo)] = np.ascontiguousarray(np.asarray(lo))
+    return a
+
+
 def dm_able(s):
     """can every character of s be shown in the dot-matrix font? (else the TrueType font is used)"""
     v = DM_ABLE.get(s)
@@ -952,7 +1112,7 @@ def dm_strip(text, cols, col=SEG_ON, clear=False):
             for i in range(len(txt)):
                 a = (lit[i].repeat(S, 0).repeat(S, 1) * dot).astype(np.uint8)
                 hi[S:8 * S, i * 6 * S:(i * 6 + 5) * S, 3] = a
-    v = (Image.fromarray(lo, "RGBA"), hi)
+    v = (Image.fromarray(lo, "RGBA"), hi, lo, lo.ctypes.data)   # 0.7.8: the array too, for the canvas
     while len(DM_CACHE) >= DM_KEEP:
         del DM_CACHE[next(iter(DM_CACHE))]
     DM_CACHE[k] = v
@@ -963,14 +1123,14 @@ def dm_text(dr, x, y, text, cols, col=SEG_ON, clear=False):
     """an LCD strip at (x, y) (top-left, low res): the panel pastes it, NATIVE 1080 overlays its twin"""
     if cols <= 0:
         return
-    lo, hi = dm_strip(text, cols, col, clear)
+    lo, hi, arr, ptr = dm_strip(text, cols, col, clear)
     pos = (int(x), int(y))
     if getattr(dr, "log", None) is not None:
         dr.log.append(("dm", pos, text, cols, col, clear))
     if getattr(dr, "ov", None) is not None and hi is not None:
         dr.dm_patch((text, cols, col, clear), lo, hi, pos)
     else:
-        dr.img.paste(lo, pos, lo if clear else None)
+        dr.dm_paste(lo, arr, ptr, pos, clear)   # 0.7.8: the numpy canvas pastes it itself
 
 
 # ------------------------------------------------------------------------------------- Pioneer skin
@@ -1830,6 +1990,22 @@ if os.environ.get("CZDJ_CMIX", "1") == "1":
     except Exception as _e:
         print("cmix load failed:", _e, file=sys.stderr, flush=True)
         CMIX = None
+
+# 0.7.8: czmix v4 blends the panel's text and LCD strips into the numpy frame itself, so the frame
+# never goes through a PIL image (no copy in, no copy out). The panel only: the HDMI keeps its overlays.
+NPANEL = False
+if CMIX is not None:
+    try:
+        if CMIX.cmix_version() >= 4:
+            # 0.7.8: PYFUNCTYPE keeps the GIL: a CDLL call drops it, and with the app's background
+            # threads that costs more than the drawing itself (a ctypes call was 1700 us, not 5 us)
+            _P = C.PYFUNCTYPE
+            CMIX.cmix_rgba = _P(None, _vp, _i, _i, _i, _i, _vp, _i, _i, _i)(("cmix_rgba", CMIX))
+            CMIX.cmix_mask = _P(None, _vp, _i, _i, _i, _i, _vp, _i, _i, _i, _i, _i, _i)(("cmix_mask", CMIX))
+            CMIX.cmix_rect = _P(None, _vp, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i)(("cmix_rect", CMIX))
+            NPANEL = not HIRES
+    except Exception as _e:
+        print("czmix v4:", _e, file=sys.stderr, flush=True)
 
 # 0.3.75: czmix v3 draws both waveforms and overviews (Classic and Twin) and the dirty boxes' composite, the
 # jog calls skip numpy, and a full-screen menu / help page no longer draws the mix under it.
@@ -12905,8 +13081,7 @@ class App:
                     b = d.beat(d.heard())
                     f = (1 - (b - math.floor(b))) ** 2
                     fr[ys, xs] = np.minimum(255, col * (1 + 0.35 * f) + 45 * f).astype(np.uint8)
-        img = Image.fromarray(fr)
-        dr = FastDraw(img)
+        dr = FastDraw(Image.fromarray(fr))              # 0.7.8: the Classic screen keeps the PIL canvas
         for p, xy in self.hisp:                          # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
             if type(p) is tuple:
                 dr.live(p[:-1], p[-1], xy)
@@ -13404,8 +13579,7 @@ class App:
                                                     MVOL_LIT if on else RING_OFF, False, on, uni=True),
                     self.bg_twin)
         self.put_hi(fr, 155, 81, Skin.mst_phones(2 if ac and ac[1] == "pvol" else bool(MIX.cue_mst)), self.bg_twin)
-        img = Image.fromarray(fr)
-        dr = FastDraw(img)
+        dr = FastDraw(fr) if NPANEL else FastDraw(Image.fromarray(fr))   # 0.7.8: the numpy canvas
         for p, xy in self.hisp:                          # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
             if type(p) is tuple:
                 dr.live(p[:-1], p[-1], xy)
@@ -13550,7 +13724,7 @@ class App:
             base, ov = np.array(dd.base, copy=True), list(dd.ov)
         else:
             base, ov = np.array(fr, copy=True), []
-        dr = FastDraw(Image.fromarray(base))
+        dr = FastDraw(Image.fromarray(base))            # 0.7.8: the overlays keep the PIL canvas
         dr.ov = ov if HIRES else None
         FastDraw.cur, FastDraw.dirty = dr, None
         if self.vid.saving:
