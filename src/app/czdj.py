@@ -82,6 +82,12 @@ IDLE_FPS = max(1, int(os.environ.get("CZDJ_IDLE_FPS") or 25))
 IDLE_FPS = min(FPS or IDLE_FPS, IDLE_FPS)
 SMOOTH = (not FPS or FPS > 25) and os.environ.get("CZDJ_SMOOTH", "1") != "0"  # playhead on the clock (Deck.vis_step)
 SEARCH_STEP = 1.0 / 25                        # held search: jumps at most this often at any frame rate
+# 0.8.1: the panel's fbdev is deferred-IO (the stock driver sends 50 ms after a write): fsync() runs that
+# work now, so a frame reaches the glass on the next refresh instead of up to 50 ms late. CZDJ_FSYNC=0 for A/B.
+FSYNC = os.environ.get("CZDJ_FSYNC", "1") != "0"
+# 0.8.1: on the panel, send only the rows that changed (the SPI link is 50 MHz: a full 320x170 frame
+# is 17.6 ms, so full frames cannot reach 60). CZDJ_PDIFF=0 keeps the old full-frame behaviour.
+PDIFF = os.environ.get("CZDJ_PDIFF", "1") != "0"
 MUSIC =os.path.expanduser(os.environ.get("CZDJ_MUSIC", "~/djmusic"))
 CACHE = os.path.expanduser(os.environ.get("CZDJ_CACHE", A.CACHE))
 CFG = os.path.expanduser(os.environ.get("CZDJ_CFG", "~/.config/cardputerzero/czdj.json"))
@@ -4532,7 +4538,11 @@ class FbScreen:
                 self.view = np.frombuffer(s.mm, dtype=np.uint16)
                 rects = None
             if not self.still:
-                self.shadow = None
+                if PDIFF and rects is None:            # panel-only: send only changed rows
+                    rects = None if self.shadow is None else changed_rects(self.shadow, fr)
+                    self.shadow = fr.copy()
+                else:
+                    self.shadow = None
             else:
                 rects = None if self.shadow is None else changed_rects(self.shadow, fr)
                 self.shadow = fr.copy()
@@ -4544,6 +4554,11 @@ class FbScreen:
                 ra = rect_array(rects)
                 self.L.hd_565(fr.ctypes.data, W, self.view.ctypes.data, s.stride // 2, len(rects),
                               ra.buffer_info()[0])
+            if FSYNC:                                  # also flushes the scroller's lane writes
+                try:
+                    os.fsync(s.f.fileno())
+                except OSError:
+                    pass
             return
         a = fr.astype(np.uint16)
         px = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
@@ -4554,6 +4569,11 @@ class FbScreen:
         else:
             for y in range(H):
                 s.mm[y * s.stride:y * s.stride + W * 2] = b[y].tobytes()
+        if FSYNC:
+            try:
+                os.fsync(s.f.fileno())
+            except OSError:
+                pass
 
     def close(self):
         if self.motion is not None:
