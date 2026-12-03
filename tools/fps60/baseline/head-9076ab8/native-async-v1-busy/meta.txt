@@ -1,0 +1,15 @@
+label native-async-v1-busy
+started 2026-12-03T13:18:47Z
+repo /tmp/opencode/zj-wt-intcheck
+app /tmp/opencode/zj-wt-intcheck/src/app/czdj.py
+git 9076ab8
+python 3.12.10
+hires 1
+view 1
+inline 0
+fps 60
+scale 6
+keys /tmp/opencode/zj-wt-intcheck/tools/fps60/keys/busy.keys
+music C:/Users/djcli/AppData/Local/Temp/opencode/mixc/music
+cache_src C:/Users/djcli/AppData/Local/Temp/opencode/mixc/cache
+app_rc=0
