@@ -415,8 +415,9 @@ typedef struct {
     double step_inc;                      /* steps per output frame */
     float phase, dt;                      /* oscillator phase, increment */
     float freq, target;                   /* Hz, glided together for a slide */
-    float env, acc;                       /* amp envelope, accent envelope */
-    float env_k, acc_k, glide_k;          /* per-sample decay/glide coefficients */
+    float env, fenv, acc;                 /* amp envelope, filter envelope, accent */
+    float acc_mem;                        /* accent capacitor memory: repeated accents climb */
+    float env_k, fenv_k, acc_k, accmem_k, glide_k;  /* per-sample decay/glide coefficients */
     float flt[4], G;                      /* the ladder's four integrators */
     float gate_left;
     int gate, step, running, wait, was_play, live_note, beat_ok;
@@ -448,6 +449,7 @@ static void syn_note(DjMix *m, Syn *s, int note, int accent, int slide) {
     s->target = hz;
     if (!slide || !s->gate) {
         s->env = 1.0f;                      /* the oscillator runs free: no phase reset, no click */
+        s->fenv = 1.0f;
         s->freq = hz;
         s->gate = 1;
         s->gate_left = (float)s->step_frames * (m->syn_gate < 0.05f ? 0.05f : m->syn_gate);
@@ -455,7 +457,10 @@ static void syn_note(DjMix *m, Syn *s, int note, int accent, int slide) {
         s->gate = 1;                       /* slide: the envelope carries over, only the pitch glides */
         s->gate_left = (float)s->step_frames;
     }
-    if (accent) s->acc = 1.0f;
+    if (accent) {
+        s->acc_mem = s->acc_mem + 0.35f > 1.6f ? 1.6f : s->acc_mem + 0.35f;
+        s->acc = 1.0f + 0.25f * s->acc_mem;
+    }
 }
 
 static void syn_step(DjMix *m, Syn *s, int i) {
@@ -489,12 +494,14 @@ static void synth(DjMix *m, float *x, int n) {
     s->step_frames = OSR * 60.0 / (bpm * 4.0);
     s->step_inc = 1.0 / s->step_frames;
     float dec = m->syn_decay < 0 ? 0 : m->syn_decay > 1 ? 1 : m->syn_decay;
-    float tau = 0.012f + 1.6f * powf(dec, 2.0f);
-    s->env_k = 1.0f - expf(-1.0f / (tau * OSR));
+    s->env_k = 1.0f - expf(-1.0f / (0.55f * OSR));             /* fixed VCA decay */
+    float tau_f = 0.012f + 1.6f * powf(dec, 2.0f);
+    s->fenv_k = 1.0f - expf(-1.0f / (tau_f * OSR));            /* Decay controls the filter */
     float tau_a = 0.02f + 0.18f * dec;
     s->acc_k = 1.0f - expf(-1.0f / (tau_a * OSR));
+    s->accmem_k = 1.0f - expf(-1.0f / (0.35f * OSR));
     float sl = m->syn_slide < 0 ? 0 : m->syn_slide > 1 ? 1 : m->syn_slide;
-    float tau_s = 0.004f + 0.12f * sl * sl;
+    float tau_s = 0.022f + 0.10f * sl * sl;                    /* source-like 22 ms glide */
     s->glide_k = 1.0f - expf(-1.0f / (tau_s * OSR));
 
     /* transport: a new play starts on the next beat when synced to a playing master */
@@ -504,7 +511,9 @@ static void synth(DjMix *m, float *x, int n) {
         s->step_phase = 0.0;
         s->gate = 0;
         s->env = 0;
+        s->fenv = 0;
         s->acc = 0;
+        s->acc_mem = 0;
         s->wait = sync_ok;
         s->running = 0;
         s->beat_ok = 0;
@@ -526,7 +535,9 @@ static void synth(DjMix *m, float *x, int n) {
         s->running = s->wait = 0;
         s->gate = 0;
         s->env = 0;
+        s->fenv = 0;
         s->acc = 0;
+        s->acc_mem = 0;
     }
     s->was_play = play;
     if (s->wait) {
@@ -584,10 +595,12 @@ static void synth(DjMix *m, float *x, int n) {
         }
         if (s->gate && --s->gate_left <= 0) s->gate = 0;
         s->env -= s->env * s->env_k;
+        s->fenv -= s->fenv * s->fenv_k;
         s->acc -= s->acc * s->acc_k;
-        /* cutoff: base + envelope + accent, exponential (the acid sweep) */
+        s->acc_mem -= s->acc_mem * s->accmem_k;
+        /* cutoff: base + filter envelope + accent, exponential (the acid sweep) */
         if ((i & 7) == 0) {
-            float oct = cutoff * 6.4f + s->env * envmod * 4.2f + s->acc * accent * 2.4f;
+            float oct = cutoff * 6.4f + s->fenv * envmod * 4.2f + s->acc * accent * 2.4f;
             float fc = 38.0f * exp2f(oct);
             if (fc > 12000.0f) fc = 12000.0f;
             if (fc < 20.0f) fc = 20.0f;

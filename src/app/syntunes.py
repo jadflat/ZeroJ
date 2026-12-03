@@ -4,20 +4,47 @@ Kept separate from the UI so the bank can be auditioned and edited on its own.
 Accent and slide indexes are 0-based inside each 16-step phrase.
 """
 BASE = dict(cutoff=.62, res=.66, env=.68, decay=.45, accent=.60, slide=.30, gate=.85, wave=0)
+MASKS = ("xxxxxxxxxxxxxxxx", "x-xxx-xxx-xxx-xx", "xxxxxxx-xxxxxxx-",
+         "x--x--x-x--x--x-", "x-xx-xx-x-xx-xx-", "xxxx-xxx-xxxx-xx",
+         "x-xxxx-xx-xxxx-x")
 
 
 def _t(name, a, b, acc_a=(), acc_b=(), slides_a=(), slides_b=(), **sound):
-    snd = dict(BASE)
-    snd.update(sound)
+    """A 64-step lead tune: A and B are written phrases; C is the breakdown, D the return/fill."""
+    snd = dict(BASE); snd.update(sound)
+    seed = sum((i + 1) * ord(c) for i, c in enumerate(name))
+    # 0.8.0 round 1: never leave the same four-downbeat accent map on every tune.
+    def vary(acc):
+        if tuple(acc) == (0, 4, 8, 12):
+            return ((0, 3, 7, 11), (0, 5, 9, 13), (0, 2, 7, 12), (0, 6, 9, 14))[seed % 4]
+        return tuple(acc)
+    aa, ab = vary(acc_a), vary(acc_b)
+    ma, mb = MASKS[seed % len(MASKS)], MASKS[(seed + 2) % len(MASKS)]
+    ga = [1 if ch == "x" else 0 for ch in ma]
+    gb = [1 if ch == "x" else 0 for ch in mb]
+    c = [max(24, x - 5) for x in a]
+    cg = [1] * 16
+    for i in (3, 7, 11, 15):
+        cg[i] = 0
+    ca = [0] * 16; ca[0] = ca[6] = 1
+    cs = [0] * 16; cs[7] = cs[15] = 1
+    d = list(b)
+    root = b[0]
+    d[-4:] = [max(24, min(84, x)) for x in (root + 12, root + 7, root + 3, root)]
+    da = [0] * 16
+    for i in (0, 4, 8, 12):
+        da[i] = 1
+    ds = [0] * 16; ds[3] = ds[11] = 1
     return {
         "name": name,
-        "notes": list(a) + list(b),
-        "gates": [1] * 32,
-        "acc": [int(i in acc_a) for i in range(16)] + [int(i in acc_b) for i in range(16)],
-        "slides": [int(i in slides_a) for i in range(16)] + [int(i in slides_b) for i in range(16)],
+        "notes": list(a) + list(b) + c + d,
+        "gates": ga + gb + cg + [1] * 16,
+        "acc": [int(i in aa) for i in range(16)] + [int(i in ab) for i in range(16)]
+                + ca + da,
+        "slides": [int(i in slides_a) for i in range(16)] + [int(i in slides_b) for i in range(16)]
+                   + cs + ds,
         "sound": snd,
     }
-
 
 TUNES = (
     _t("Crimson Lead",
