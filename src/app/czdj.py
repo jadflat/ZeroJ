@@ -84,7 +84,7 @@ SMOOTH = (not FPS or FPS > 25) and os.environ.get("CZDJ_SMOOTH", "1") != "0"  # 
 SEARCH_STEP = 1.0 / 25                        # held search: jumps at most this often at any frame rate
 # 0.8.1: the panel's fbdev is deferred-IO (the stock driver sends 50 ms after a write): fsync() runs that
 # work now, so a frame reaches the glass on the next refresh instead of up to 50 ms late. CZDJ_FSYNC=0 for A/B.
-FSYNC = os.environ.get("CZDJ_FSYNC", "0") != "0"
+FSYNC = os.environ.get("CZDJ_FSYNC", "1") != "0"
 # 0.8.1: on the panel, send only the rows that changed (the SPI link is 50 MHz: a full 320x170 frame
 # is 17.6 ms, so full frames cannot reach 60). CZDJ_PDIFF=0 keeps the old full-frame behaviour.
 PDIFF = os.environ.get("CZDJ_PDIFF", "0") != "0"
