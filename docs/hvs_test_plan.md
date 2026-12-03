@@ -8,11 +8,28 @@ restore the cfg, `kill -CONT` APPLaunch and restart the manual `fb_mirror` at th
 
 ```sh
 cd /home/pi/zjstage
-gcc -O2 -std=gnu99 -Wall -Wextra -o hvs_mirror src/native/hvs_mirror.c \
-    $(pkg-config --cflags --libs libdrm)
+gcc -O2 -std=gnu99 -Wall -Wextra -o hvs_mirror src/native/hvs_mirror.c -ldl
 ./hvs_mirror --help
 fuser /dev/dri/card0 || echo "no other DRM master"
 ```
+
+## dlopen instead of linking -ldrm (why the cross build works)
+
+The shipped binary is cross-built by `build_deb.py` (`zig cc -target aarch64-linux-gnu.2.36`),
+and the Windows build machine has no aarch64 libdrm, so `hvs_mirror.c` must not include
+`<xf86drm.h>`/`<xf86drmMode.h>` or link `-ldrm`. Instead it declares the small set of libdrm
+structs/constants it needs locally (copied from libdrm's MIT headers, layouts kept ABI-identical
+to the device's older libdrm: `drmModePlane` has no `src_*`, no `DRM_MODE_CONNECTOR_HDMIC/HDMID`,
+only `version`/`vblank_handler`/`page_flip_handler` of `drmEventContext` are used) and loads the
+library at startup:
+
+* `dlopen("libdrm.so.2")`, falling back to `dlopen("libdrm.so")`;
+* `dlsym()` for every libdrm symbol the file uses (one table, `DRM_FUNCS`);
+* if the library or any symbol is missing: `hvs_mirror: ...` on stderr and exit 1, with no DRM
+  state touched — the launcher treats exit 1 as "use fb_mirror".
+
+Behaviour, exit codes and restore paths are unchanged; `gcc -ldl` on the device builds the same
+source (glibc >= 2.34 does not even need `-ldl`, it is kept for older sysroots).
 
 ## A. MIRROR (panel fb 320x170 -> 1920x1020, 6x)
 
