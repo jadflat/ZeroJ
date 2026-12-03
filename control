@@ -9,8 +9,9 @@ Depends: libc6 (>= 2.36), python3 (>= 3.11), python3-numpy, python3-pil, python3
 Recommends: applaunch, network-manager, rfkill
 Description: two-deck DJ app for the M5Stack Cardputer Zero
  Two decks with waveforms, beat grids, sync, loops, hot cues, EQ and auto mix,
- headphone cue on USB audio, master output to a Bluetooth speaker, tracks from
- the card, a USB drive (Rekordbox cues are read) or a NAS, optional HDMI view
- and mix and video recording. All settings are made inside the app. Runs as
- the normal user: no services, no admin rules, no install scripts. Opening a
- USB drive may need an administrator (see the README).
+ a TB-303-style bass synth with a 16-step sequencer, headphone cue on USB audio,
+ master output to a Bluetooth speaker, tracks from the card, a USB drive
+ (Rekordbox cues are read) or a NAS, optional HDMI view and mix and video
+ recording. All settings are made inside the app. Runs as the normal user: no
+ services, no admin rules, no install scripts. Opening a USB drive may need an
+ administrator (see the README).

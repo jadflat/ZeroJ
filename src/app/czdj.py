@@ -57,7 +57,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.42"
+VERSION = "0.7.0"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -1768,7 +1768,14 @@ class DjMix(C.Structure):
          ("mlevel_l", C.c_float), ("mlevel_r", C.c_float)] + \
         [(k, C.c_float) for k in ("comp_thr", "comp_ratio", "comp_att", "comp_rel", "comp_mk", "comp_gr")] + \
         [(k, C.c_float) for k in ("spk_hp", "spk_lo", "spk_hi")] + [("deck_db", C.c_float * 2),
-        ("geq", C.c_float * 20)]
+        ("geq", C.c_float * 20)] + \
+        [("syn_on", C.c_int32), ("syn_play", C.c_int32), ("syn_sync", C.c_int32), ("syn_wave", C.c_int32),
+         ("syn_bpm", C.c_float), ("syn_level", C.c_float), ("syn_cutoff", C.c_float), ("syn_res", C.c_float),
+         ("syn_env", C.c_float), ("syn_decay", C.c_float), ("syn_accent", C.c_float), ("syn_slide", C.c_float),
+         ("syn_gate", C.c_float), ("syn_note", C.c_int32 * 16), ("syn_gate_s", C.c_int32 * 16),
+         ("syn_acc", C.c_int32 * 16), ("syn_slide_s", C.c_int32 * 16), ("syn_peak", C.c_float),
+         ("syn_cur", C.c_int32), ("syn_live_on", C.c_int32), ("syn_live_note", C.c_int32),
+         ("syn_live_acc", C.c_int32), ("syn_live_slide", C.c_int32)]
 
 
 def _lib():
@@ -5169,8 +5176,29 @@ RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
-MENU = ["Resume", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
+MENU = ["Resume", "303 Synth", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
         "Display", "Network", "Remap keys", "Keys help", "Quit"]
+# 0.7.0: the 303 synth page. Notes are MIDI numbers (36 = C2). The sequencer is 16 steps of one bar.
+SYN_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+SYN_PARAMS = (("Cutoff", "cutoff"), ("Resonance", "res"), ("Env mod", "env"), ("Decay", "decay"),
+              ("Accent", "accent"), ("Level", "level"), ("Tempo", "bpm"))
+SYN_DEFAULT = {
+    "on": False, "play": False, "sync": True, "wave": 0, "bpm": 128.0,
+    "level": 0.70, "cutoff": 0.50, "res": 0.65, "env": 0.70, "decay": 0.30,
+    "accent": 0.75, "slide": 0.25, "gate": 0.60,
+    "notes": [36, 36, 36, 43, 36, 36, 46, 36, 36, 48, 36, 43, 36, 36, 39, 36],
+    "gates": [1] * 16,
+    "acc": [1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0],
+    "slides": [0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],
+}
+# the live keys: a two-row piano layout, C3 upwards (the sequencer's own notes are usually lower)
+SYN_LIVE = (("a", 0), ("w", 1), ("s", 2), ("e", 3), ("d", 4), ("f", 5), ("t", 6), ("g", 7),
+            ("y", 8), ("h", 9), ("u", 10), ("j", 11), ("k", 12), ("o", 13), ("l", 14), ("p", 15))
+
+
+def syn_note_name(n):
+    n = max(0, min(127, int(n)))
+    return SYN_NAMES[n % 12] + str(n // 12 - 1)
 RADIOS = {"LAN while DJ": ("lan_off", False), "Wi-Fi while DJ": ("wifi_off", False),
           "Bluetooth while DJ": ("bt_off", False)}
 CFG_VER = 4
@@ -5518,6 +5546,18 @@ HELP = [
         ("Bluetooth", "Speaker, volume, codec, buffer"),
         ("Display", "View, colours, waves, pop ups"),
         ("Network", "NAS: find, user, password, share")]),
+    ("303 SYNTH", [
+        ("ESC > 303", "Open the synth page"),
+        ("SPACE", "Start / stop the sequencer"),
+        ("UP / DOWN", "Pick the steps or a knob"),
+        ("LEFT / RIGHT", "Pick a step / turn the knob"),
+        ("ENTER", "Note on/off; knob: reset"),
+        ("DEL / 0", "Nudge a note / change a knob"),
+        ("Z / X", "Note down / up an octave"),
+        ("1 / 2 / 3", "Accent, slide, saw/square"),
+        ("4 / 5", "Sync to master / mute"),
+        ("A W S E ...", "Live keys from C3 up"),
+        ("- / =", "Live keys down / up an octave")]),
     ("USB DRIVES", [
         ("Refused?", "some systems let only an"),
         ("", "administrator mount drives"),
@@ -6371,6 +6411,11 @@ class App:
         self.cfg["geq_on"] = bool(self.cfg.get("geq_on", True))
         self.geq_ui, self.geq_i, self.geq_flat_t = False, 0, 0.0
         self.geq_apply()
+        self.syn = self.syn_load()                    # 0.7.0: 303 synth settings and pattern
+        self.syn_row, self.syn_step = 0, 0             # page focus: 0 steps, 1..7 a parameter
+        self.syn_live, self.syn_live_key = {}, None
+        self.syn_live_oct = 48                         # live keys start at C3
+        self.syn_apply()
         am_migrate(self.cfg)                           # 0.3.134
         self.am_ui, self.am_i, self.am_step = None, 0, 0   # None, "list" or "edit"; preset and step shown
         self.am_del = (-1, 0.0)                        # d pressed once on this preset, at this time
@@ -6582,7 +6627,7 @@ class App:
         self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, col0=self.cols[0], col1=self.cols[1], dir=self.dir,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
-                        last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud,
+                        last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
                         loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
@@ -6615,6 +6660,8 @@ class App:
             if d.loaded:
                 b = d.beat(d.pos)
                 out.append(f"{d.name}: beat {b:8.3f} cue {d.beat(d.cue):8.3f} tempo {d.tempo:+.2f} trim {d.trim * 100:+.3f}% xf {self.eng.xf:.2f}")
+        out.append(f"syn on={MIX.syn_on} play={MIX.syn_play} sync={MIX.syn_sync} step={MIX.syn_cur} "
+                   f"peak={MIX.syn_peak:.3f} live={MIX.syn_live_on}:{MIX.syn_live_note}")
         rs = self.eng.ringstats()
         out.append(f"late {self.eng.m.late} worst {self.eng.worst * 1000:.0f} gap {self.eng.m.gap * 1000:.0f} "
                    f"ring {rs[0]}/{rs[1]} {rs[2]}/{rs[3]} pin {rs[4]}" +
@@ -8581,6 +8628,9 @@ class App:
             if v == 1 or (v == 2 and k in ("up", "down", "f", "x")):
                 self.help_key(k)
             return
+        if self.mode == "synth":
+            self.synth_key(k, v)
+            return
         if v == 2:
             return                                    # holds are handled per frame
         shift = "leftshift" in self.down or "rightshift" in self.down
@@ -9285,6 +9335,243 @@ class App:
         lcd(4, y + 2, "Press the new key" if self.km_wait else "f/x pick  enter change", TXT, 52)
         lcd(4, y + 13, "esc cancels" if self.km_wait else "keys swap places  esc back", DIM, 52)
 
+    # -- 0.7.0: 303 synth ----------------------------------------------------------------
+    def syn_load(self):
+        """the saved pattern and knobs, made safe; a saved play state never auto-starts"""
+        s = {k: (list(v) if isinstance(v, list) else v) for k, v in SYN_DEFAULT.items()}
+        d = self.cfg.get("synth")
+        if isinstance(d, dict):
+            for k in ("on", "sync"):
+                if isinstance(d.get(k), bool):
+                    s[k] = d[k]
+            if isinstance(d.get("wave"), int) and not isinstance(d.get("wave"), bool):
+                s["wave"] = 1 if d["wave"] else 0
+            for k in ("bpm",):
+                v = d.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    s[k] = float(max(40, min(300, v)))
+            for k in ("level", "cutoff", "res", "env", "decay", "accent", "slide", "gate"):
+                v = d.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    s[k] = float(max(0, min(1, v)))
+            for k in ("notes",):
+                v = d.get(k)
+                if isinstance(v, list) and len(v) == 16 and all(isinstance(x, int) and not isinstance(x, bool) for x in v):
+                    s[k] = [max(24, min(60, x)) for x in v]
+            for k in ("gates", "acc", "slides"):
+                v = d.get(k)
+                if isinstance(v, list) and len(v) == 16 and all(isinstance(x, int) and not isinstance(x, bool) for x in v):
+                    s[k] = [1 if x else 0 for x in v]
+        s["play"] = False
+        return s
+
+    def syn_apply(self):
+        """push the page's settings into the shared DjMix the audio thread reads"""
+        s, m = self.syn, MIX
+        m.syn_on = int(bool(s["on"]))
+        m.syn_play = int(bool(s["play"]))
+        m.syn_sync = int(bool(s["sync"]))
+        m.syn_wave = 1 if s["wave"] else 0
+        m.syn_bpm = float(s["bpm"])
+        m.syn_level = float(s["level"])
+        m.syn_cutoff = float(s["cutoff"])
+        m.syn_res = float(s["res"])
+        m.syn_env = float(s["env"])
+        m.syn_decay = float(s["decay"])
+        m.syn_accent = float(s["accent"])
+        m.syn_slide = float(s["slide"])
+        m.syn_gate = float(s["gate"])
+        for i in range(16):
+            m.syn_note[i] = int(s["notes"][i])
+            m.syn_gate_s[i] = int(bool(s["gates"][i]))
+            m.syn_acc[i] = int(bool(s["acc"][i]))
+            m.syn_slide_s[i] = int(bool(s["slides"][i]))
+
+    def syn_open(self):
+        self.mode = "synth"
+        self.syn_row, self.syn_step = 0, 0
+        self.syn_live, self.syn_live_key = {}, None
+        MIX.syn_live_on = 0
+
+    def syn_close(self):
+        self.syn_live, self.syn_live_key = {}, None
+        MIX.syn_live_on = 0
+        self.mode = "menu"                            # back to the row that opened the page
+
+    def syn_toggle(self):
+        s = self.syn
+        s["play"] = not s["play"]
+        if s["play"]:
+            s["on"] = True
+        self.syn_apply()
+        self.toast(("303 playing" + ("  sync" if s["sync"] else "")) if s["play"] else "303 stopped", 1.2)
+
+    def syn_adjust(self, field, delta):
+        s = self.syn
+        if field == "bpm":
+            s["bpm"] = round(float(max(40, min(300, s["bpm"] + delta))), 1)
+        else:
+            s[field] = round(float(max(0, min(1, s[field] + delta))), 2)
+        self.syn_apply()
+
+    def synth_key(self, k, v):
+        s = self.syn
+        if v == 0:
+            self.syn_release(k)
+            return
+        if k == "esc" and v:
+            self.syn_close()
+            return
+        if k == "space" and v == 1:
+            self.syn_toggle()
+            return
+        if k in ("up", "down") and v in (1, 2):
+            n = len(SYN_PARAMS) + 1
+            self.syn_row = (self.syn_row + (-1 if k == "up" else 1)) % n
+            return
+        if k in ("left", "right") and v in (1, 2):
+            if self.syn_row == 0:
+                self.syn_step = (self.syn_step + (-1 if k == "left" else 1)) % 16
+            else:
+                field = SYN_PARAMS[self.syn_row - 1][1]
+                step = 1 if field == "bpm" else 0.04
+                self.syn_adjust(field, -step if k == "left" else step)
+            return
+        if k in ("backspace", "0") and v in (1, 2):
+            d = 1 if k == "backspace" else -1
+            if self.syn_row == 0:
+                i = self.syn_step
+                s["notes"][i] = max(24, min(60, s["notes"][i] + d))
+                self.syn_apply()
+            else:
+                field = SYN_PARAMS[self.syn_row - 1][1]
+                self.syn_adjust(field, (1 if field == "bpm" else 0.05) * d)
+            return
+        if k in ("z", "x") and v in (1, 2):
+            i = self.syn_step
+            s["notes"][i] = max(24, min(60, s["notes"][i] + (-12 if k == "z" else 12)))
+            self.syn_apply()
+            return
+        if k in ("minus", "equal") and v in (1, 2):
+            self.syn_live_oct = max(24, min(72, self.syn_live_oct + (-12 if k == "minus" else 12)))
+            return
+        if v != 1:
+            return
+        i = self.syn_step
+        if k == "enter":
+            if self.syn_row == 0:
+                s["gates"][i] = 0 if s["gates"][i] else 1
+            else:
+                field = SYN_PARAMS[self.syn_row - 1][1]
+                s[field] = SYN_DEFAULT[field]
+            self.syn_apply()
+            return
+        if k == "1":
+            s["acc"][i] = 0 if s["acc"][i] else 1
+            self.syn_apply()
+        elif k == "2":
+            s["slides"][i] = 0 if s["slides"][i] else 1
+            self.syn_apply()
+        elif k == "3":
+            s["wave"] = 0 if s["wave"] else 1
+            self.syn_apply()
+            self.toast("303 wave: " + ("square" if s["wave"] else "saw"), 0.9)
+        elif k == "4":
+            s["sync"] = not s["sync"]
+            self.syn_apply()
+            self.toast("303 sync: " + ("master" if s["sync"] else "own tempo"), 0.9)
+        elif k == "5":
+            s["on"] = not s["on"]
+            self.syn_apply()
+            self.toast("303 " + ("on" if s["on"] else "muted"), 0.9)
+        elif k in dict(SYN_LIVE):
+            off = dict(SYN_LIVE)[k]
+            note = self.syn_live_oct + off
+            self.syn_live[k] = note
+            self.syn_live_key = k
+            if not s["on"]:
+                s["on"] = True
+            MIX.syn_on = 1
+            MIX.syn_live_note = note
+            MIX.syn_live_acc = 1 if ("leftshift" in self.down or "rightshift" in self.down) else 0
+            MIX.syn_live_slide = 0
+            MIX.syn_live_on = 1
+
+    def syn_release(self, k):
+        """a held live key let go; the page may already have closed"""
+        if k not in self.syn_live:
+            return
+        self.syn_live.pop(k, None)
+        if k != self.syn_live_key:
+            return
+        if self.syn_live:
+            self.syn_live_key = next(iter(self.syn_live))
+            MIX.syn_live_note = self.syn_live[self.syn_live_key]
+        else:
+            self.syn_live_key = None
+            MIX.syn_live_on = 0
+
+    def draw_synth(self, dr):
+        s, m = self.syn, MIX
+        dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
+        dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
+        dr.text((4, 2), "303 SYNTH", font=F10B, fill=CUE_COL)
+        md = self.decks[m.master & 1]
+        bpm = md.eff_bpm() if (s["sync"] and md.loaded and md.playing) else s["bpm"]
+        bpm_txt = ("SYNC " if s["sync"] and md.loaded and md.playing else "") + f"{bpm:5.1f} BPM"
+        dr.text((W - 4 - dr.textlength(bpm_txt, font=F9B), 3), bpm_txt, font=F9B,
+                fill=SYNC_COL if s["sync"] and md.loaded and md.playing else DIM)
+        st = "PLAY" if m.syn_play else "STOP"
+        dr.text((W - 8 - dr.textlength(bpm_txt, font=F9B) - dr.textlength(st, font=F9B), 3), st, font=F9B,
+                fill=PLAY_COL if m.syn_play else FAINT)
+        x0, y0, cw, ch = 3, 17, 19, 36
+        cur = m.syn_cur if m.syn_play else -1
+        for i in range(16):
+            x = x0 + i * cw
+            on = bool(s["gates"][i])
+            sel = i == self.syn_step
+            dr.rectangle((x, y0, x + cw - 2, y0 + ch - 1), fill=(26, 34, 52) if on else (15, 15, 22),
+                         outline=(255, 255, 255) if sel else (72, 86, 112))
+            if i == cur:
+                dr.rectangle((x + 1, y0 + 1, x + cw - 3, y0 + 3), fill=PLAY_COL)
+            dr.text((x + 2, y0 + 2), f"{i + 1:02d}", font=F7B, fill=DIM)
+            dr.text((x + 1, y0 + 13), syn_note_name(s["notes"][i]) if on else "--", font=F7B,
+                    fill=TXT if on else FAINT)
+            if s["acc"][i]:
+                dr.ellipse((x + 3, y0 + 29, x + 7, y0 + 33), fill=CUE_COL)
+            if s["slides"][i]:
+                dr.text((x + 11, y0 + 27), "~", font=F9B, fill=SYNC_COL)
+        y = 55
+        for r, (label, field) in enumerate(SYN_PARAMS):
+            yy = y + r * 10
+            sel = self.syn_row == r + 1
+            if sel:
+                dr.rectangle((0, yy - 1, W - 1, yy + 8), fill=(36, 52, 86))
+            dr.text((4, yy - 1), label, font=F8, fill=TXT if sel else DIM)
+            val = s[field]
+            frac = (val - 40) / 260 if field == "bpm" else val
+            bx, bw = 70, 180
+            dr.rectangle((bx, yy, bx + bw - 1, yy + 5), fill=(40, 40, 52))
+            n = int(round(bw * max(0.0, min(1.0, frac))))
+            if n:
+                dr.rectangle((bx, yy, bx + n - 1, yy + 5), fill=SYNC_COL if field == "bpm" else CUE_COL)
+            t = f"{val:3.0f} BPM" if field == "bpm" else f"{val * 100:3.0f}"
+            dr.text((W - 4 - dr.textlength(t, font=F8), yy - 1), t, font=F8, fill=TXT if sel else DIM)
+        ky = 127
+        dr.rectangle((3, ky, 306, ky + 18), fill=PANEL)
+        for i, (k, off) in enumerate(SYN_LIVE):
+            x = 3 + i * 19
+            note = self.syn_live_oct + off
+            held = bool(m.syn_live_on) and m.syn_live_note == note
+            dr.rectangle((x, ky, x + 17, ky + 17), fill=(30, 70, 45) if held else (18, 18, 26),
+                         outline=PLAY_COL if held else LINE)
+            dr.text((x + 2, ky + 1), k.upper(), font=F7B, fill=PLAY_COL if held else TXT)
+            dr.text((x + 2, ky + 9), SYN_NAMES[note % 12], font=F7B, fill=DIM)
+        dr.rectangle((0, 148, W - 1, H - 1), fill=PANEL)
+        dr.text((4, 149), f"KEYS {syn_note_name(self.syn_live_oct)}  1 accent  2 slide  3 wave  4 sync  5 mute",
+                font=F8, fill=DIM)
+        dr.text((4, 159), "space play  enter note  z/x octave  del/0 value  esc back", font=F8, fill=DIM)
+
     def menu_key(self, k):
         if self.cl is not None:
             self.cl_key(k)
@@ -9367,6 +9654,9 @@ class App:
             elif m == "Audio outputs":
                 self.menu, self.menu_i = AUDMENU, 0
                 self.aud_refresh()
+            elif m == "303 Synth":
+                if k in ("enter", "space", "right", "c"):
+                    self.syn_open()
             elif m == "Resume":
                 self.mode = "mix"
             elif m == "Controller sound":            # 0.3.190
@@ -11136,6 +11426,9 @@ class App:
                     "Devices": f"{len(b['devs'])} found",
                     "Trust/Pair": short, "Connect": mac, "Disconnect": mac,
                     "Forget": mac}.get(m, "")
+        if m == "303 Synth":
+            s = self.syn
+            return ("PLAY " if s["play"] else "On " if s["on"] else "Off ") + f"{s['bpm']:.0f}"
         if m == "Pop ups":
             return "On" if self.cfg.get("popups", True) else "Off"
         if m in AUDIO_ITEMS:
@@ -12377,9 +12670,12 @@ class App:
             self.meter_state()
         img = Image.new("RGB", (W, H))
         dr = FastDraw(img)
-        if DIRTY and HIRES and hd_lib() is not None:
+        self.cover_last = None
+        if DIRTY and HIRES and hd_lib() is not None and self.mode != "synth":
             dr.log = []
-        if self.mode == "menu":
+        if self.mode == "synth":
+            self.draw_synth(dr)
+        elif self.mode == "menu":
             self.draw_menu(dr)
         else:
             self.draw_help(dr)
@@ -12399,7 +12695,7 @@ class App:
         self.mq_begin()
         self.jog_c, self.jog_p, self.jparm = self.jog_free(), self.pjog_free(), [None, None]
         self.lib_last = None
-        if CDRAW and (self.mode == "help" or (self.mode == "menu" and not self.bt["ui"] and self.scan is None)):
+        if CDRAW and (self.mode in ("help", "synth") or (self.mode == "menu" and not self.bt["ui"] and self.scan is None)):
             return self.draw_cover()
         self.cover_last = None
         if self.view:                                   # 0.3.67: Twin CDJ; keys and audio are unchanged
@@ -12452,6 +12748,8 @@ class App:
             self.draw_bt_list(dr, self.bt["ui"] == "scan")
         elif self.mode == "menu":
             self.draw_menu(dr)
+        elif self.mode == "synth":
+            self.draw_synth(dr)
         elif self.mode == "help":
             self.draw_help(dr)
         self.draw_toast(dr)
@@ -12952,6 +13250,8 @@ class App:
             self.draw_bt_list(dr, self.bt["ui"] == "scan")
         elif self.mode == "menu":
             self.draw_menu(dr)
+        elif self.mode == "synth":
+            self.draw_synth(dr)
         elif self.mode == "help":
             self.draw_help(dr)
         self.draw_toast(dr)
@@ -13666,7 +13966,7 @@ class App:
         """0.3.75: something on the screen moves: draw at FPS, else at IDLE_FPS"""
         return (self.mode == "mix" and bool(self.down or self.auto or
                                            any(d.playing or d.preview for d in self.decks))) or \
-               self.rec_arm is not None
+               (self.mode == "synth" and self.syn["play"]) or self.rec_arm is not None
 
     def main(self):
         if self.aud_moved:

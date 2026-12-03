@@ -89,6 +89,13 @@ typedef struct {
     float spk_hp, spk_lo, spk_hi;              /* 0.3.86: low cut at 90 Hz (0 / 1), 120 Hz and 5 kHz shelves, dB */
     float deck_db[2];                           /* 0.3.86: each deck's manual gain, dB (-12..12) */
     float geq[20];                              /* 0.3.122: the master's graphic EQ, dB per band (-12..12) */
+    /* 0.7.0: TB-303-style monophonic bass synth with a 16-step sequencer */
+    int32_t syn_on, syn_play, syn_sync, syn_wave;
+    float syn_bpm, syn_level, syn_cutoff, syn_res, syn_env, syn_decay, syn_accent, syn_slide, syn_gate;
+    int32_t syn_note[16], syn_gate_s[16], syn_acc[16], syn_slide_s[16];
+    float syn_peak;                             /* written by the engine: the synth's peak this block */
+    int32_t syn_cur;                            /* written by the engine: the step heard (0..15) */
+    int32_t syn_live_on, syn_live_note, syn_live_acc, syn_live_slide;
 } DjMix;
 
 typedef struct { float b0, b1, b2, a1, a2; } Coef;
@@ -394,6 +401,203 @@ static double voice(const DjDeck *d, const Src *S, double p, double r, int n, fl
 static double beat(const DjDeck *d, double pos) { return (pos / SR - d->grid0) * d->bpm / 60.0; }
 
 static int waiting(const DjDeck *d) { return d->snap && d->snap_n == -2 && (d->playing || d->preview); }
+
+/* 0.7.0: the 303-style synth. One mono voice: polyBLEP saw/square through a saturating 4-pole
+   ladder, a decay-only amp/filter envelope, accent and slide, driven by a 16-step sequencer.
+   Sync follows the master deck's tempo and starts on its next beat. All state is static: the audio
+   thread never allocates or locks. */
+typedef struct {
+    double step_phase;                    /* 0..1 inside the current step */
+    double step_frames;                   /* output frames in a step */
+    double step_inc;                      /* steps per output frame */
+    float phase, dt;                      /* oscillator phase, increment */
+    float freq, target;                   /* Hz, glided together for a slide */
+    float env, acc;                       /* amp envelope, accent envelope */
+    float env_k, acc_k, glide_k;          /* per-sample decay/glide coefficients */
+    float flt[4], G;                      /* the ladder's four integrators */
+    float gate_left;
+    int gate, step, running, wait, was_play, live_note, beat_ok;
+    double beatf;
+    float peak;
+} Syn;
+static Syn syn;
+
+static inline float syn_sat(float x) {
+    if (x <= -1.0f) return -1.0f;
+    if (x >= 1.0f) return 1.0f;
+    return 1.5f * x - 0.5f * x * x * x;    /* soft clip, unity slope at 0, flat at ±1 */
+}
+
+static inline float syn_blep(float t, float dt) {
+    if (t < dt) { t /= dt; return t + t - t * t - 1.0f; }
+    if (t > 1.0f - dt) { t = (t - 1.0f) / dt; return t * t + t + t + 1.0f; }
+    return 0.0f;
+}
+
+static float syn_hz(int note) {
+    if (note < 12) note = 12;
+    if (note > 108) note = 108;
+    return 440.0f * powf(2.0f, (note - 69) / 12.0f);
+}
+
+static void syn_note(DjMix *m, Syn *s, int note, int accent, int slide) {
+    float hz = syn_hz(note);
+    s->target = hz;
+    if (!slide || !s->gate) {
+        s->env = 1.0f;                      /* the oscillator runs free: no phase reset, no click */
+        s->freq = hz;
+        s->gate = 1;
+        s->gate_left = (float)s->step_frames * (m->syn_gate < 0.05f ? 0.05f : m->syn_gate);
+    } else {
+        s->gate = 1;                       /* slide: the envelope carries over, only the pitch glides */
+        s->gate_left = (float)s->step_frames;
+    }
+    if (accent) s->acc = 1.0f;
+}
+
+static void syn_step(DjMix *m, Syn *s, int i) {
+    s->step = i & 15;
+    m->syn_cur = s->step;
+    if (!m->syn_gate_s[s->step]) { s->gate = 0; return; }
+    syn_note(m, s, m->syn_note[s->step], m->syn_acc[s->step] != 0, m->syn_slide_s[s->step] != 0);
+}
+
+static void synth(DjMix *m, float *x, int n) {
+    if (!m->syn_on || n <= 0) { m->syn_peak *= 0.8f; return; }
+    Syn *s = &syn;
+    /* tempo: the master deck's heard tempo while it plays, else the synth's own */
+    DjDeck *md = &m->d[m->master & 1];
+    int sync_ok = m->syn_sync && md->pcm && md->n > 0 && (md->playing || md->preview) && md->bpm > 0;
+    double bpm = sync_ok ? md->bpm * (1 + md->tempo / 100) : m->syn_bpm;
+    if (!(bpm >= 20)) bpm = 120;
+    if (bpm < 40) bpm = 40;
+    if (bpm > 300) bpm = 300;
+    s->step_frames = OSR * 60.0 / (bpm * 4.0);
+    s->step_inc = 1.0 / s->step_frames;
+    float dec = m->syn_decay < 0 ? 0 : m->syn_decay > 1 ? 1 : m->syn_decay;
+    float tau = 0.012f + 1.6f * powf(dec, 2.0f);
+    s->env_k = 1.0f - expf(-1.0f / (tau * OSR));
+    float tau_a = 0.02f + 0.18f * dec;
+    s->acc_k = 1.0f - expf(-1.0f / (tau_a * OSR));
+    float sl = m->syn_slide < 0 ? 0 : m->syn_slide > 1 ? 1 : m->syn_slide;
+    float tau_s = 0.004f + 0.12f * sl * sl;
+    s->glide_k = 1.0f - expf(-1.0f / (tau_s * OSR));
+
+    /* transport: a new play starts on the next beat when synced to a playing master */
+    int play = m->syn_play != 0;
+    if (play && !s->was_play) {
+        s->step = 0;
+        s->step_phase = 0.0;
+        s->gate = 0;
+        s->env = 0;
+        s->acc = 0;
+        s->wait = sync_ok;
+        s->running = 0;
+        s->beat_ok = 0;
+        if (!sync_ok) {
+            s->running = 1;
+            syn_note(m, s, m->syn_note[0], m->syn_acc[0] != 0, 0);
+            m->syn_cur = 0;
+        }
+    } else if (!play && s->was_play) {
+        s->running = s->wait = 0;
+        s->gate = 0;
+        s->env = 0;
+        s->acc = 0;
+    }
+    s->was_play = play;
+    if (s->wait) {
+        if (!sync_ok) {                      /* the master stopped: start at once */
+            s->wait = 0;
+            s->running = 1;
+            s->step = 0;
+            s->step_phase = 0.0;
+            syn_note(m, s, m->syn_note[0], m->syn_acc[0] != 0, 0);
+            m->syn_cur = 0;
+        } else {
+            double b = beat(md, md->pos), f = b - floor(b);
+            if (s->beat_ok && f < s->beatf) {     /* the beat just wrapped */
+                s->wait = 0;
+                s->running = 1;
+                s->step = 0;
+                s->step_phase = 0.0;
+                syn_note(m, s, m->syn_note[0], m->syn_acc[0] != 0, 0);
+                m->syn_cur = 0;
+            }
+            s->beatf = f;
+            s->beat_ok = 1;
+        }
+    }
+
+    /* live keys take over the one voice while a key is held */
+    if (m->syn_live_on) {
+        if (m->syn_live_note != s->live_note) {
+            s->live_note = m->syn_live_note;
+            syn_note(m, s, m->syn_live_note, m->syn_live_acc != 0, m->syn_live_slide != 0);
+        }
+    } else if (s->live_note >= 0) {
+        s->live_note = -1;
+        s->gate = 0;
+    }
+
+    float level = m->syn_level < 0 ? 0 : m->syn_level > 1 ? 1 : m->syn_level;
+    float amp = 0.55f * level * level;
+    if (amp <= 0) { m->syn_peak *= 0.8f; return; }
+    float cutoff = m->syn_cutoff < 0 ? 0 : m->syn_cutoff > 1 ? 1 : m->syn_cutoff;
+    float reso = m->syn_res < 0 ? 0 : m->syn_res > 1 ? 1 : m->syn_res;
+    float envmod = m->syn_env < 0 ? 0 : m->syn_env > 1 ? 1 : m->syn_env;
+    float accent = m->syn_accent < 0 ? 0 : m->syn_accent > 1 ? 1 : m->syn_accent;
+    float k = 3.7f * reso;
+    float peak = 0;
+    for (int i = 0; i < n; i++) {
+        if (s->running && !m->syn_live_on) {
+            s->step_phase += s->step_inc;
+            if (s->step_phase >= 1.0) {
+                s->step_phase -= 1.0;
+                syn_step(m, s, s->step + 1);
+            }
+        }
+        if (s->gate && --s->gate_left <= 0) s->gate = 0;
+        s->env -= s->env * s->env_k;
+        s->acc -= s->acc * s->acc_k;
+        /* cutoff: base + envelope + accent, exponential (the acid sweep) */
+        if ((i & 7) == 0) {
+            float oct = cutoff * 6.4f + s->env * envmod * 4.2f + s->acc * accent * 2.4f;
+            float fc = 38.0f * exp2f(oct);
+            if (fc > 12000.0f) fc = 12000.0f;
+            if (fc < 20.0f) fc = 20.0f;
+            float g = tanf((float)M_PI * fc / OSR);
+            s->G = g / (1.0f + g);
+        }
+        s->freq += (s->target - s->freq) * s->glide_k;
+        if (s->freq < 20.0f) s->freq = 20.0f;
+        if (s->freq > 12000.0f) s->freq = 12000.0f;
+        s->dt = s->freq / OSR;
+        s->phase += s->dt;
+        if (s->phase >= 1.0f) s->phase -= 1.0f;
+        float osc;
+        if (m->syn_wave) {
+            osc = (s->phase < 0.5f ? 1.0f : -1.0f) + syn_blep(s->phase, s->dt) -
+                  syn_blep(s->phase < 0.5f ? s->phase + 0.5f : s->phase - 0.5f, s->dt);
+        } else {
+            osc = 2.0f * s->phase - 1.0f - syn_blep(s->phase, s->dt);
+        }
+        float in = syn_sat(osc * 0.7f - k * s->flt[3]);
+        for (int p = 0; p < 4; p++) {
+            float v = (in - s->flt[p]) * s->G;
+            float y = v + s->flt[p];
+            s->flt[p] = y + v;
+            in = y;
+        }
+        float y = syn_sat(in) * s->env * (1.0f + 0.35f * s->acc) * amp;
+        x[i * 2] += y;
+        x[i * 2 + 1] += y;
+        if (y > peak) peak = y;
+        if (-y > peak) peak = -y;
+    }
+    s->peak = peak;
+    m->syn_peak = m->syn_peak * 0.8f > peak ? m->syn_peak * 0.8f : peak;
+}
 
 static void rates(DjMix *m, int n) {
     DjDeck *ms = &m->d[m->master];
@@ -1754,6 +1958,7 @@ API void djeng_mix(DjMix *m, int n, int16_t *out) {
         pk *= g1;
         d->level = d->level * 0.85f > pk ? d->level * 0.85f : pk;
     }
+    synth(m, mst, n);
     compress(m, mst, n);
     speaker(m, mst, n);
     graphic(m, mst, n);
@@ -2188,6 +2393,8 @@ static int made;                    /* th was created and not yet joined */
 API int djeng_start(DjMix *m, int fd, int block) {
     if (!inited) init();
     if (running) return 0;
+    memset(&syn, 0, sizeof syn);                /* 0.7.0: a fresh engine starts with a silent 303 */
+    syn.live_note = -1;
     if (made) { pthread_join(th, 0); made = 0; }
     if (rrunning) { rrunning = 0; pthread_join(rth, 0); }
     om = m; ofd = fd; oblock = block > MAXN ? MAXN : block;

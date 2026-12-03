@@ -1,6 +1,6 @@
 {
   "title": "ZeroJ",
-  "summary": "Two-deck DJ mixer: sync, loops, hot cues, EQ, headphone cue, recording",
+  "summary": "Two-deck DJ mixer with a 303 synth: sync, loops, hot cues, EQ, headphone cue, recording",
   "categories": [
     "Media"
   ],
@@ -10,9 +10,10 @@
     "screenshots/3-library.png",
     "screenshots/4-equaliser.png",
     "screenshots/5-menu.png",
-    "screenshots/6-bluetooth.png"
+    "screenshots/6-bluetooth.png",
+    "screenshots/7-synth.png"
   ],
-  "description": "Two decks with waveforms, beat grids, sync, loops, four hot cues per deck, three-band EQ and filter, crossfader and auto mix. A 20-band equaliser with presets, speaker tone and compressor. Pitch step 0.02, 0.05 or 0.1 %. Mixer keys can be remapped and a USB or Bluetooth keyboard used. Two screen views; settings are saved. Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones; the main output can also be a Bluetooth speaker.\n\nMusic from the card, a USB drive (a track's Rekordbox cue point is read, the drive is never written to) or a network share. Record the mix to WAV, or screen and mix to MP4. Optional HDMI view.\n\nA Pioneer DDJ-SB2 works when plugged in, with its sound card and 50 effects on its FX buttons. Other class-compliant USB MIDI controllers can be taught in the menu.\n\nIf your system lets only an administrator mount USB drives, ZeroJ shows the command to type, and the README gives an optional one-time rule; the app never asks for a password.\n\nRuns as the normal user: no services, no admin rules. At the first start it writes two Bluetooth and routing settings to the user's WirePlumber folder and restarts the sound session once; remove them with cz-dj --remove-settings.",
+  "description": "Two decks with waveforms, beat grids, sync, loops, four hot cues per deck, three-band EQ and filter, crossfader and auto mix. A 20-band equaliser with presets, speaker tone and compressor. A TB-303-style bass synth with a 16-step sequencer, saw/square, resonant filter, env mod, accent, slide and live keys; it syncs to the master deck and plays into the mix. Pitch step 0.02, 0.05 or 0.1 %. Mixer keys can be remapped and a USB or Bluetooth keyboard used. Two screen views; settings are saved. Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones; the main output can also be a Bluetooth speaker.\n\nMusic from the card, a USB drive (a track's Rekordbox cue point is read, the drive is never written to) or a network share. Record the mix to WAV, or screen and mix to MP4. Optional HDMI view.\n\nA Pioneer DDJ-SB2 works when plugged in, with its sound card and 50 effects on its FX buttons. Other class-compliant USB MIDI controllers can be taught in the menu.\n\nIf your system lets only an administrator mount USB drives, ZeroJ shows the command to type, and the README gives an optional one-time rule; the app never asks for a password.\n\nRuns as the normal user: no services, no admin rules. At the first start it writes two Bluetooth and routing settings to the user's WirePlumber folder and restarts the sound session once; remove them with cz-dj --remove-settings.",
   "license": "MIT",
   "icon": "cz-dj.png",
   "permissions": {
