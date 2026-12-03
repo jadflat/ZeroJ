@@ -88,6 +88,76 @@ FSYNC = os.environ.get("CZDJ_FSYNC", "1") != "0"
 # 0.8.1: on the panel, send only the rows that changed (the SPI link is 50 MHz: a full 320x170 frame
 # is 17.6 ms, so full frames cannot reach 60). CZDJ_PDIFF=0 keeps the old full-frame behaviour.
 PDIFF = os.environ.get("CZDJ_PDIFF", "0") != "0"
+
+
+class FrameDbg:
+    """fps/p95 tooling (no behaviour change): with CZDJ_FRAMEDBG set, the main loop prints one
+    'FD,n,t,period,...' CSV line per frame with the loop time split into sections, plus 'FD+'
+    lines for rare synchronous work. Sections (ms): period = frame start to frame start;
+    pre = rec.pump/rec_check/vis_step; draw = draw_mix/draw_lib/overlay; prep = scroll_lanes/
+    scroll_jogs/panel_titles; show = screen.show; keys = the whole poll window (sleep included);
+    keyh = the key handlers inside it; tail = ctl.tick/held/polls/usb/cfg; sec = the 1 s block;
+    gc = GC pauses seen on any thread since the previous line; work = real loop work."""
+
+    def __init__(self):
+        import gc
+        self.seq, self.t0 = 0, time.perf_counter()
+        self.gcp, self._gts = 0.0, None
+        self.gcc, self.gcm = [0, 0, 0], [0.0, 0.0, 0.0]   # collections + pause ms per generation
+        gc.callbacks.append(self._gcb)
+        if sys.platform == "win32":               # PC harness only: time.monotonic() here is GetTickCount64
+            try:                                  # (15.6 ms grid) and sleeps round to it: 1 ms granularity
+                import ctypes                     # makes the frame period column mean what it says
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            except Exception:
+                pass
+        print("FD,n,t,period,pre,draw,prep,show,keys,keyh,tail,drops,aud,eng,prefetch,gc,work", flush=True)
+
+    def _gcb(self, phase, info):
+        if phase == "start":
+            self._gts = time.perf_counter()
+        elif self._gts is not None:
+            ms = (time.perf_counter() - self._gts) * 1000.0
+            self.gcp += ms
+            g = info.get("generation", 0)
+            if g < 3:
+                self.gcc[g] += 1
+                self.gcm[g] += ms
+            self._gts = None
+
+    def start(self):
+        self.seq += 1
+        now = time.perf_counter()
+        self.v = {}
+        if getattr(self, "startpc", None) is not None:
+            self.v["period"] = (now - self.startpc) * 1000.0   # frame start to frame start
+        self.startpc, self.now = now, now
+
+    def mark(self, name):                     # everything since the last mark belongs to `name`
+        now = time.perf_counter()
+        self.v[name] = self.v.get(name, 0.0) + (now - self.now) * 1000.0
+        self.now = now
+
+    def add(self, name, ms):                  # add ms to a bucket without moving the cursor
+        self.v[name] = self.v.get(name, 0.0) + ms
+
+    def sync(self, name, secs):               # rare synchronous work, printed as it happens
+        print("FD+ %s %.3f %.1f ms" % (name, time.perf_counter() - self.t0, secs * 1000.0), flush=True)
+
+    def end(self):
+        v, self.v = self.v, None
+        work = sum(v.get(k, 0.0) for k in ("pre", "draw", "prep", "show", "keyh", "tail",
+                                           "drops", "aud", "eng", "prefetch"))
+        gcp, self.gcp = self.gcp, 0.0
+        row = ["%d" % self.seq, "%.3f" % (time.perf_counter() - self.t0), "%.2f" % v.get("period", 0.0)]
+        row += ["%.2f" % v.get(k, 0.0) for k in ("pre", "draw", "prep", "show", "keys", "keyh",
+                                                 "tail", "drops", "aud", "eng", "prefetch")]
+        print("FD," + ",".join(row + ["%.2f" % gcp, "%.2f" % work]), flush=True)
+        if self.seq % 600 == 0:               # ~every 10 s of busy frames
+            print("FD+ gc-summary %.1f ms: gen0 %d  gen1 %d  gen2 %d" %
+                  (sum(self.gcm), self.gcc[0], self.gcc[1], self.gcc[2]), flush=True)
+
+
 MUSIC =os.path.expanduser(os.environ.get("CZDJ_MUSIC", "~/djmusic"))
 CACHE = os.path.expanduser(os.environ.get("CZDJ_CACHE", A.CACHE))
 CFG = os.path.expanduser(os.environ.get("CZDJ_CFG", "~/.config/cardputerzero/czdj.json"))
@@ -6775,6 +6845,7 @@ class App:
         self.auto = None                 # auto mix in progress (a dict, see auto_mix)
         self.run = True
         self.frame_ms = self.show_ms = 0.0
+        self.fd = FrameDbg() if os.environ.get("CZDJ_FRAMEDBG") else None   # fps/p95 tooling
         self.fps_n, self.fps_s, self.fps_late = [0, 0], [0.0, 0.0], 0  # 0.3.75: [idle, busy] frames / seconds
         # library
         self.dir = self.cfg.get("dir", MUSIC)
@@ -6878,6 +6949,7 @@ class App:
                         loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
+        _c0 = time.perf_counter()
         try:
             os.makedirs(os.path.dirname(CFG), exist_ok=True)
             with open(CFG + ".tmp", "w") as f:
@@ -6887,6 +6959,8 @@ class App:
             os.replace(CFG + ".tmp", CFG)
         except OSError:
             pass
+        if getattr(self, "fd", None) is not None:
+            self.fd.sync("save_cfg", time.perf_counter() - _c0)
 
     def track_cfg(self, d):
         return self.cfg.setdefault("tracks", {}).setdefault(d.key, {})
@@ -14363,6 +14437,9 @@ class App:
         try:
             while self.run:
                 t0 = time.monotonic()
+                fd = self.fd
+                if fd is not None:
+                    fd.start()                       # the period column is fd's own perf_counter gap
                 if prev is not None:                 # CZDJ_STATS: the frame that just ended
                     self.fps_n[fast] += 1
                     self.fps_s[fast] += t0 - prev
@@ -14378,6 +14455,8 @@ class App:
                         d.vis_step(t0)
                 if self.video_play is not None and not self.video_play.alive():
                     self.video_stop()                   # the player exited on its own
+                if fd is not None:
+                    fd.mark("pre")
                 if self.video_play is None:
                     fr = self.draw_lib() if self.mode == "lib" else self.draw_mix()
                     if self.vid.saving or self.popup is not None or self.quit_ask is not None or \
@@ -14385,14 +14464,20 @@ class App:
                             self.rec_arm is not None or \
                             (self.edit is not None and self.edit[0] == "MixName"):
                         fr = self.overlay_frame(fr)
+                    if fd is not None:
+                        fd.mark("draw")
                     t1 = time.monotonic()
                     self.scroll_lanes()
                     self.scroll_jogs()
                     self.panel_titles()
+                    if fd is not None:
+                        fd.mark("prep")
                     panel = getattr(self.screen, "panel", self.screen)
                     if isinstance(panel, FbScreen):
                         panel.still = self.mode != "mix"
                     self.screen.show(fr)
+                    if fd is not None:
+                        fd.mark("show")
                 else:
                     t1 = time.monotonic()
                 self.frame_ms = 0.9 * self.frame_ms + 0.1 * (time.monotonic() - t0) * 1000
@@ -14404,8 +14489,19 @@ class App:
                 if rate and due < now + 0.002:       # late: drop the slot (no catch-up), let others run
                     due = now + 0.002
                     self.fps_late += 1
+                if fd is not None:
+                    fd.mark("keys")                  # everything since show: bookkeeping, ~0
+                    poll0 = time.perf_counter()
+                keyh = 0.0
                 for k, v in self.keys.poll(max(0.001, due - now)):
+                    kh0 = time.perf_counter()
                     self.key(k, v)
+                    if fd is not None:
+                        keyh += time.perf_counter() - kh0
+                if fd is not None:
+                    fd.mark("keys")                  # the whole poll window (sleep included)
+                    fd.add("keyh", keyh * 1000.0)
+                    fd.now = time.perf_counter()     # the window above is accounted, not "tail"
                 self.ctl.tick(time.monotonic())
                 now = time.monotonic()
                 self.held(now - last)
@@ -14422,10 +14518,16 @@ class App:
                 if self.eng.phones_msg:
                     self.toast(self.eng.phones_msg)
                     self.eng.phones_msg = ""
+                if fd is not None:
+                    fd.mark("tail")
                 if now - self.pf_t > 1.0:
                     self.pf_t = now
                     self.drops.tick("".join(d.name for d in self.decks if d.playing) or "-", self.mode, now)
+                    if fd is not None:
+                        fd.mark("drops")
                     self.aud_tick(now)
+                    if fd is not None:
+                        fd.mark("aud")
                     if self.eng.revive():
                         self.toast("Audio restarted", 3.0)
                         self.bt["routed"] = ""              # a new stream: route it again
@@ -14438,12 +14540,18 @@ class App:
                     self.bt_keep(now)
                     if self.bt_on or (self.mode == "menu" and self.menu is BTMENU):
                         self.bt_status_start()          # cached; the call itself never blocks
+                    if fd is not None:
+                        fd.mark("eng")
                     for d in self.decks:
                         if d.loaded:
                             self.prefetch(d)
                             for x in d.hot:
                                 if x is not None:
                                     self.prefetch(d, x, 4)
+                    if fd is not None:
+                        fd.mark("prefetch")
+                if fd is not None:
+                    fd.end()
                 if getattr(self.keys, "quit", False):
                     break
         finally:
