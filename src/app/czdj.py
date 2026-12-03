@@ -56,8 +56,9 @@ except Exception:
     rbmeta = localmeta = None                  # an older install still runs
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
+import syntunes                                # 0.8.0: the written 303 lead-tune bank
 
-VERSION = "0.7.7"
+VERSION = "0.8.0"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -1772,8 +1773,9 @@ class DjMix(C.Structure):
         [("syn_on", C.c_int32), ("syn_play", C.c_int32), ("syn_sync", C.c_int32), ("syn_wave", C.c_int32),
          ("syn_bpm", C.c_float), ("syn_level", C.c_float), ("syn_cutoff", C.c_float), ("syn_res", C.c_float),
          ("syn_env", C.c_float), ("syn_decay", C.c_float), ("syn_accent", C.c_float), ("syn_slide", C.c_float),
-         ("syn_gate", C.c_float), ("syn_note", C.c_int32 * 16), ("syn_gate_s", C.c_int32 * 16),
-         ("syn_acc", C.c_int32 * 16), ("syn_slide_s", C.c_int32 * 16), ("syn_peak", C.c_float),
+         ("syn_gate", C.c_float), ("syn_len", C.c_int32), ("syn_note", C.c_int32 * 64),
+         ("syn_gate_s", C.c_int32 * 64), ("syn_acc", C.c_int32 * 64), ("syn_slide_s", C.c_int32 * 64),
+         ("syn_peak", C.c_float),
          ("syn_cur", C.c_int32), ("syn_live_on", C.c_int32), ("syn_live_note", C.c_int32),
          ("syn_live_acc", C.c_int32), ("syn_live_slide", C.c_int32)]
 
@@ -5185,9 +5187,10 @@ RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
-MENU = ["Resume", "303 Synth", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
+MENU = ["Resume", "303 Lead", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
         "Display", "Network", "Remap keys", "Keys help", "Quit"]
-# 0.7.0: the 303 synth page. Notes are MIDI numbers (36 = C2). The sequencer is 16 steps of one bar.
+# 0.8.0: 303 lead. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
+SYN_STEPS, SYN_PAGE = 64, 16
 SYN_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 SYN_PARAMS = (("Cutoff", "cutoff"), ("Resonance", "res"), ("Env mod", "env"), ("Decay", "decay"),
               ("Accent", "accent"), ("Level", "level"), ("Tempo", "bpm"))
@@ -5226,276 +5229,7 @@ def _syn_pat(name, notes, gates=None, acc=(), slides=(), **sound):
             "sound": snd}
 
 
-SYN_PRESETS = (
-    _syn_pat("Acid Classic",
-             [36, 36, 36, 43, 36, 36, 46, 36, 36, 48, 36, 43, 36, 36, 39, 36],
-             acc=(0, 3, 6, 8, 11, 14), slides=(2, 5, 9, 13)),
-    _syn_pat("Acid High",
-             [48, 48, 48, 55, 48, 48, 58, 48, 48, 60, 48, 55, 48, 48, 51, 48],
-             acc=(0, 3, 6, 8, 11, 14), slides=(2, 5, 9, 13),
-             cutoff=.58, res=.70, env=.75, decay=.26, accent=.80, slide=.20, gate=.55),
-    _syn_pat("Warehouse",
-             [36, 39, 43, 36, 36, 46, 43, 39, 36, 39, 43, 48, 46, 43, 39, 36],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             cutoff=.42, res=.82, env=.68, decay=.36, accent=.70, slide=.20, gate=.55),
-    _syn_pat("Squelch",
-             [36, 36, 48, 36, 36, 36, 48, 36, 39, 39, 51, 39, 39, 39, 51, 39],
-             acc=(0, 2, 8, 10), slides=(1, 3, 9, 11),
-             cutoff=.34, res=.93, env=.85, decay=.18, accent=.95, slide=.18, gate=.50),
-    _syn_pat("Rubber",
-             [36, 36, 43, 36, 36, 46, 36, 43, 36, 36, 48, 36, 39, 36, 43, 36],
-             acc=(0, 8), slides=(1, 2, 5, 10, 11, 14),
-             cutoff=.48, res=.62, env=.50, decay=.50, accent=.55, slide=.70, gate=.95),
-    _syn_pat("Ghost",
-             [36, 36, 36, 43, 36, 46, 36, 36, 36, 36, 48, 36, 36, 43, 36, 36],
-             gates=[1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0],
-             acc=(0, 8), cutoff=.40, res=.75, env=.60, decay=.45, accent=.50, gate=.45),
-    _syn_pat("Rolling",
-             [36, 36, 39, 36, 43, 36, 39, 36, 46, 36, 39, 36, 48, 43, 39, 36],
-             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
-             cutoff=.53, res=.70, env=.70, decay=.22, accent=.70, gate=.70),
-    _syn_pat("Detroit",
-             [36, 36, 36, 39, 36, 36, 43, 36, 46, 36, 43, 39, 36, 36, 43, 36],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             cutoff=.45, res=.70, env=.55, decay=.55, accent=.60, gate=.80),
-    _syn_pat("Chicago",
-             [36, 43, 36, 43, 36, 46, 36, 43, 36, 48, 36, 43, 36, 46, 36, 43],
-             acc=(0, 2, 8, 10), slides=(1, 3, 9, 11),
-             cutoff=.50, res=.72, env=.65, decay=.40, accent=.65, gate=.60),
-    _syn_pat("Screamer",
-             [48, 48, 55, 51, 48, 58, 55, 48, 48, 60, 55, 58, 48, 55, 51, 48],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(3, 7, 11, 15),
-             cutoff=.68, res=.90, env=.85, decay=.18, accent=1.0, gate=.50, wave=1),
-    _syn_pat("Sub Dive",
-             [48, 46, 43, 41, 39, 36, 39, 36, 43, 41, 39, 36, 39, 36, 34, 31],
-             acc=(0, 4, 8, 12), slides=(1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15),
-             cutoff=.24, res=.50, env=.40, decay=.70, accent=.50, slide=.95, gate=.95),
-    _syn_pat("Pluck",
-             [36, 36, 43, 36, 36, 46, 36, 43, 36, 48, 36, 43, 39, 36, 43, 36],
-             acc=(0, 3, 6, 8, 11, 14), cutoff=.55, res=.78, env=.80, decay=.08, accent=.80, gate=.22),
-    _syn_pat("Minor Climb",
-             [36, 39, 43, 46, 43, 39, 36, 39, 48, 46, 43, 39, 36, 39, 43, 46],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             cutoff=.50, res=.68, env=.70, decay=.30, accent=.70, gate=.55),
-    _syn_pat("Stabs",
-             [36, 36, 36, 36, 43, 43, 43, 43, 46, 46, 46, 46, 48, 48, 48, 48],
-             gates=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
-             acc=(0, 4, 8, 12), cutoff=.55, res=.80, env=.50, decay=.15, accent=.70, gate=.12),
-    _syn_pat("Offbeat",
-             [36, 43, 36, 46, 36, 43, 36, 48, 36, 46, 36, 43, 36, 39, 36, 43],
-             gates=[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
-             acc=(1, 5, 9, 13), slides=(3, 7, 11, 15),
-             cutoff=.48, res=.75, env=.65, decay=.28, accent=.60, gate=.50),
-    _syn_pat("Transit",
-             [36, 36, 36, 36, 43, 43, 43, 43, 46, 46, 46, 46, 48, 48, 48, 48],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             cutoff=.52, res=.70, env=.70, decay=.30, accent=.70, gate=.60),
-    _syn_pat("Silver Box",
-             [36, 36, 39, 36, 43, 36, 46, 36, 48, 36, 43, 36, 39, 36, 36, 36],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             cutoff=.45, res=.80, env=.75, decay=.30, accent=.80, gate=.50),
-    _syn_pat("Night Bus",
-             [36, 36, 43, 36, 39, 36, 46, 36, 41, 36, 48, 36, 43, 36, 39, 36],
-             acc=(0, 8), slides=(2, 6, 10, 14),
-             cutoff=.30, res=.60, env=.50, decay=.60, accent=.50, slide=.40, gate=.70),
-    _syn_pat("Rave Stab",
-             [60, 60, 60, 60, 58, 58, 58, 58, 55, 55, 55, 55, 53, 53, 53, 53],
-             gates=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
-             acc=(0, 4, 8, 12), cutoff=.65, res=.70, env=.60, decay=.10, accent=.80, gate=.10, wave=1),
-    # -- psytrance family: full-on, progressive, Goa, dark, forest, hi-tech, zenon and psytech
-    _syn_pat("Psy Full-On",
-             [36, 36, 43, 36, 36, 39, 43, 36, 36, 46, 43, 36, 48, 43, 39, 36],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             transpose=2, cutoff=.55, res=.75, env=.72, decay=.22, accent=.75, gate=.55),
-    _syn_pat("Psy Progressive",
-             [36, 36, 43, 36, 36, 39, 36, 43, 36, 36, 46, 36, 39, 36, 43, 36],
-             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
-             transpose=5, cutoff=.45, res=.65, env=.60, decay=.35, accent=.65, gate=.60),
-    _syn_pat("Goa Trance",
-             [48, 55, 48, 58, 48, 60, 55, 58, 48, 55, 48, 58, 60, 58, 55, 48],
-             acc=(0, 2, 8, 10), slides=(3, 7, 11, 15),
-             cutoff=.60, res=.70, env=.80, decay=.30, accent=.70, gate=.55),
-    _syn_pat("Dark Psy",
-             [36, 36, 36, 36, 34, 34, 36, 36, 31, 31, 34, 34, 36, 36, 39, 36],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             transpose=-5, cutoff=.30, res=.85, env=.75, decay=.25, accent=.80, gate=.50),
-    _syn_pat("Forest Psy",
-             [36, 36, 36, 43, 36, 39, 43, 36, 36, 36, 46, 36, 39, 43, 36, 36],
-             gates=[1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1],
-             acc=(0, 3, 8, 13), slides=(2, 5, 9, 14),
-             transpose=-3, cutoff=.38, res=.80, env=.70, decay=.30, accent=.70, gate=.45),
-    _syn_pat("Hi-Tech",
-             [48, 48, 60, 48, 55, 48, 60, 55, 48, 58, 48, 60, 55, 58, 60, 55],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(3, 7, 11, 15),
-             cutoff=.70, res=.90, env=.85, decay=.15, accent=.95, gate=.45, wave=1),
-    _syn_pat("Psytech",
-             [36, 36, 39, 36, 43, 36, 39, 36, 36, 36, 43, 36, 46, 36, 43, 36],
-             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
-             transpose=3, cutoff=.42, res=.78, env=.65, decay=.35, accent=.70, gate=.55),
-    _syn_pat("Suomisaundi",
-             [36, 43, 36, 46, 36, 48, 36, 43, 39, 46, 39, 48, 39, 43, 39, 36],
-             acc=(0, 2, 8, 10), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             transpose=5, cutoff=.50, res=.60, env=.55, decay=.40, accent=.60, gate=.70),
-    _syn_pat("Twilight Psy",
-             [36, 36, 36, 39, 36, 36, 43, 36, 36, 36, 46, 36, 39, 36, 43, 36],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             transpose=-2, cutoff=.35, res=.75, env=.65, decay=.40, accent=.65, gate=.60),
-    _syn_pat("Acid Psy",
-             [36, 36, 48, 36, 36, 39, 36, 48, 36, 36, 43, 36, 46, 36, 48, 36],
-             acc=(0, 2, 8, 10), slides=(1, 3, 9, 11),
-             cutoff=.52, res=.82, env=.80, decay=.20, accent=.85, gate=.50),
-    _syn_pat("Psy Breaks",
-             [36, 36, 36, 43, 36, 36, 46, 36, 36, 36, 48, 36, 36, 43, 36, 36],
-             gates=[1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 0],
-             acc=(0, 3, 8, 13), slides=(2, 6, 9, 14),
-             cutoff=.40, res=.70, env=.60, decay=.30, accent=.60, gate=.50),
-    _syn_pat("Zenonesque",
-             [36, 36, 43, 36, 36, 39, 43, 36, 36, 46, 43, 36, 39, 36, 43, 36],
-             gates=[1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             cutoff=.46, res=.80, env=.70, decay=.30, accent=.70, gate=.70),
-    _syn_pat("Prog Psy Roll",
-             [36, 36, 36, 39, 36, 36, 43, 36, 36, 36, 46, 39, 36, 43, 36, 39],
-             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
-             cutoff=.48, res=.72, env=.68, decay=.28, accent=.70, gate=.65),
-    _syn_pat("Full-On Roll",
-             [36, 36, 43, 36, 39, 36, 43, 36, 46, 36, 43, 36, 48, 36, 43, 36],
-             acc=(0, 4, 8, 12), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             cutoff=.55, res=.75, env=.75, decay=.22, accent=.75, gate=.55),
-    _syn_pat("Goa Melody",
-             [48, 55, 48, 58, 48, 60, 48, 58, 48, 55, 48, 58, 48, 60, 48, 55],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             transpose=-2, cutoff=.62, res=.68, env=.70, decay=.35, accent=.70, gate=.60),
-    _syn_pat("Dark Rolling",
-             [36, 36, 34, 36, 31, 36, 34, 36, 36, 36, 34, 36, 31, 36, 34, 36],
-             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
-             cutoff=.28, res=.85, env=.70, decay=.35, accent=.80, gate=.65),
-    _syn_pat("Forest Stab",
-             [36, 36, 36, 36, 43, 43, 46, 46, 36, 36, 36, 36, 39, 39, 43, 43],
-             gates=[1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0],
-             acc=(0, 4, 6, 8, 12, 14),
-             cutoff=.42, res=.82, env=.65, decay=.18, accent=.80, gate=.30),
-    _syn_pat("Hi-Tech Edge",
-             [60, 60, 60, 60, 58, 58, 58, 58, 55, 55, 55, 55, 53, 53, 53, 53],
-             gates=[1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0],
-             acc=(0, 1, 4, 5, 8, 9, 12, 13), slides=(2, 6, 10, 14),
-             cutoff=.72, res=.88, env=.80, decay=.12, accent=.90, gate=.35, wave=1),
-    _syn_pat("Psy Bassline",
-             [36, 36, 36, 43, 36, 36, 39, 36, 36, 36, 43, 36, 46, 43, 39, 36],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             cutoff=.40, res=.70, env=.60, decay=.30, accent=.70, gate=.70),
-    _syn_pat("Acid Goa",
-             [36, 48, 36, 55, 36, 58, 36, 55, 36, 48, 36, 55, 36, 60, 36, 58],
-             acc=(0, 2, 8, 10), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             cutoff=.55, res=.80, env=.80, decay=.25, accent=.80, gate=.50),
-    _syn_pat("Psy Drop",
-             [36, 36, 36, 36, 36, 36, 36, 43, 48, 48, 48, 48, 48, 48, 46, 43],
-             gates=[1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0],
-             acc=(0, 8, 14), slides=(6, 14),
-             cutoff=.50, res=.70, env=.80, decay=.50, accent=.90, gate=.90),
-    _syn_pat("Psy Offbeat",
-             [36, 43, 36, 46, 36, 43, 36, 48, 36, 46, 36, 43, 36, 39, 36, 34],
-             gates=[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
-             acc=(1, 5, 9, 13), slides=(3, 7, 11, 15),
-             cutoff=.45, res=.78, env=.65, decay=.25, accent=.65, gate=.50),
-    _syn_pat("Psy Hypno",
-             [36, 36, 36, 43, 36, 36, 36, 43, 36, 36, 36, 46, 36, 36, 36, 43],
-             acc=(0, 8), slides=(3, 7, 11, 15),
-             cutoff=.40, res=.72, env=.60, decay=.40, accent=.60, gate=.65),
-    _syn_pat("Psy Chug",
-             [36, 36, 39, 39, 36, 36, 43, 43, 36, 36, 46, 46, 36, 36, 43, 43],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             cutoff=.48, res=.70, env=.65, decay=.30, accent=.70, gate=.60),
-    _syn_pat("Psy Minor",
-             [36, 39, 43, 46, 48, 46, 43, 39, 36, 39, 43, 46, 51, 48, 43, 39],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             cutoff=.50, res=.72, env=.70, decay=.30, accent=.70, gate=.55),
-    _syn_pat("Psy High",
-             [48, 48, 55, 48, 48, 58, 48, 55, 48, 60, 48, 55, 48, 58, 48, 55],
-             acc=(0, 3, 6, 8, 11, 14), slides=(2, 5, 9, 13),
-             cutoff=.60, res=.75, env=.75, decay=.22, accent=.80, gate=.50),
-    _syn_pat("Psy Squelch",
-             [36, 36, 48, 36, 39, 36, 48, 36, 43, 36, 51, 36, 46, 48, 51, 48],
-             acc=(0, 2, 8, 10), slides=(1, 3, 9, 11),
-             cutoff=.34, res=.93, env=.85, decay=.18, accent=.95, slide=.20, gate=.50),
-    _syn_pat("Psy Night",
-             [36, 43, 36, 46, 39, 43, 36, 48, 41, 46, 43, 48, 39, 43, 46, 36],
-             acc=(0, 8), slides=(2, 6, 10, 14),
-             cutoff=.30, res=.60, env=.50, decay=.60, accent=.50, slide=.40, gate=.70),
-    _syn_pat("Psy Finale",
-             [36, 36, 43, 48, 36, 39, 46, 51, 36, 43, 48, 55, 39, 46, 51, 60],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             cutoff=.58, res=.80, env=.80, decay=.25, accent=.80, gate=.50),
-    _syn_pat("Psy Roller",
-             [36, 43, 36, 43, 36, 46, 36, 46, 36, 48, 36, 48, 39, 46, 39, 43],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             cutoff=.50, res=.80, env=.70, decay=.20, accent=.80, gate=.60),
-    # -- techno family: Detroit, Berlin, acid, hard, minimal, dub, industrial, electro and peak time
-    _syn_pat("Techno Detroit",
-             [36, 36, 36, 43, 36, 36, 46, 43, 36, 39, 36, 43, 48, 46, 43, 39],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             transpose=-2, cutoff=.46, res=.72, env=.65, decay=.30, accent=.70, gate=.60),
-    _syn_pat("Techno Berlin",
-             [36, 36, 36, 43, 36, 36, 39, 36, 36, 36, 43, 36, 46, 43, 39, 36],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             transpose=2, cutoff=.40, res=.80, env=.65, decay=.35, accent=.75, gate=.60),
-    _syn_pat("Acid Techno",
-             [36, 36, 36, 48, 36, 36, 48, 48, 36, 36, 51, 48, 36, 36, 48, 43],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             cutoff=.50, res=.88, env=.80, decay=.18, accent=.90, gate=.50),
-    _syn_pat("Hard Techno",
-             [36, 36, 36, 36, 39, 39, 39, 36, 43, 43, 43, 36, 48, 48, 43, 39],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(3, 7, 11, 15),
-             transpose=-3, cutoff=.62, res=.80, env=.75, decay=.12, accent=.85, gate=.40, wave=1),
-    _syn_pat("Minimal Techno",
-             [36, 36, 36, 43, 36, 36, 43, 36, 36, 36, 46, 36, 36, 36, 43, 36],
-             gates=[1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0],
-             acc=(0, 8), slides=(3, 7),
-             transpose=2, cutoff=.38, res=.60, env=.50, decay=.50, accent=.55, gate=.45),
-    _syn_pat("Dub Techno",
-             [36, 36, 36, 39, 36, 36, 43, 36, 36, 36, 46, 39, 36, 43, 39, 36],
-             acc=(0, 8), slides=(4, 12),
-             transpose=-2, cutoff=.30, res=.55, env=.40, decay=.70, accent=.50, slide=.50, gate=.80),
-    _syn_pat("Industrial",
-             [36, 36, 36, 36, 34, 34, 34, 34, 31, 31, 31, 31, 34, 34, 36, 36],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             cutoff=.48, res=.90, env=.80, decay=.20, accent=.90, gate=.45),
-    _syn_pat("Schranz",
-             [48, 48, 55, 48, 48, 58, 55, 48, 48, 60, 55, 58, 48, 55, 51, 48],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 5, 9, 13),
-             cutoff=.65, res=.85, env=.70, decay=.10, accent=.90, gate=.25, wave=1),
-    _syn_pat("Electro",
-             [36, 48, 36, 48, 39, 51, 39, 51, 36, 43, 36, 43, 34, 46, 34, 46],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             cutoff=.55, res=.70, env=.65, decay=.20, accent=.70, gate=.50),
-    _syn_pat("Techno Roller",
-             [36, 36, 43, 36, 36, 46, 43, 36, 36, 48, 43, 36, 39, 43, 36, 39],
-             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
-             cutoff=.45, res=.70, env=.60, decay=.30, accent=.65, gate=.70),
-    _syn_pat("Peak Time",
-             [36, 36, 39, 39, 43, 43, 46, 46, 48, 48, 46, 46, 43, 43, 39, 39],
-             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
-             transpose=-2, cutoff=.58, res=.75, env=.70, decay=.15, accent=.80, gate=.40),
-    _syn_pat("Warehouse Techno",
-             [36, 39, 36, 43, 36, 46, 36, 43, 36, 39, 36, 48, 36, 43, 36, 39],
-             acc=(0, 4, 8, 12), slides=(2, 6, 10, 14),
-             transpose=2, cutoff=.42, res=.80, env=.70, decay=.30, accent=.75, gate=.60),
-    _syn_pat("Hypnotic",
-             [36, 36, 36, 43, 36, 36, 43, 36, 36, 36, 43, 46, 36, 36, 43, 36],
-             gates=[1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
-             acc=(0, 8), slides=(2, 6, 10, 14),
-             transpose=-2, cutoff=.35, res=.65, env=.55, decay=.50, accent=.55, gate=.60),
-    _syn_pat("Techno Stab",
-             [36, 36, 43, 36, 46, 36, 36, 43, 48, 36, 43, 36, 46, 36, 39, 36],
-             gates=[1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0],
-             acc=(0, 5, 8, 13),
-             cutoff=.55, res=.80, env=.55, decay=.12, accent=.80, gate=.15),
-    _syn_pat("Techno Finale",
-             [36, 39, 43, 46, 48, 43, 39, 36, 36, 39, 43, 46, 51, 48, 43, 39],
-             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
-             transpose=2, cutoff=.58, res=.80, env=.75, decay=.20, accent=.85, gate=.50),
-    _syn_pat("Init", [36] * 16),
-)
+SYN_PRESETS = syntunes.TUNES
 RADIOS = {"LAN while DJ": ("lan_off", False), "Wi-Fi while DJ": ("wifi_off", False),
           "Bluetooth while DJ": ("bt_off", False)}
 CFG_VER = 4
@@ -5843,9 +5577,9 @@ HELP = [
         ("Bluetooth", "Speaker, volume, codec, buffer"),
         ("Display", "View, colours, waves, pop ups"),
         ("Network", "NAS: find, user, password, share")]),
-    ("303 SYNTH", [
-        ("ESC > 303", "Open the synth page"),
-        ("SPACE", "Start / stop the sequencer"),
+    ("303 LEAD", [
+        ("ESC > 303", "Open the lead page"),
+        ("SPACE", "Start / stop the tune"),
         ("UP / DOWN", "Pick the steps or a knob"),
         ("LEFT / RIGHT", "Pick a step / turn the knob"),
         ("ENTER", "Note on/off; knob: reset"),
@@ -5853,9 +5587,10 @@ HELP = [
         ("Z / X", "Note down / up an octave"),
         ("1 / 2 / 3", "Accent, slide, saw/square"),
         ("4 / 5", "Sync to master / mute"),
-        ("TAB", "Pattern library: 65 presets"),
-        ("A W S E ...", "Live keys from C3 up"),
-        ("- / =", "Live keys down / up an octave")]),
+        ("TAB", "Lead tune library: 16 tunes"),
+        ("A W S E ...", "Live keys from C4 up"),
+        ("- / =", "Live keys down / up an octave"),
+        (", / .", "Previous / next A/B page")]),
     ("USB DRIVES", [
         ("Refused?", "some systems let only an"),
         ("", "administrator mount drives"),
@@ -6713,8 +6448,9 @@ class App:
         self.syn_row, self.syn_step = 0, 0             # page focus: 0 steps, 1..7 a parameter
         self.syn_live, self.syn_live_key = {}, None
         self.syn_swallow = set()                       # live keys held when the page closed
-        self.syn_pick, self.syn_pick_top = None, 0      # the pattern list
-        self.syn_live_oct = 48                         # live keys start at C3
+        self.syn_pick, self.syn_pick_top = None, 0      # the lead tune list
+        self.syn_follow = True                          # follow the playing page
+        self.syn_live_oct = 60                         # live keys start at C4 for the lead
         self.syn_apply(dirty=False)
         am_migrate(self.cfg)                           # 0.3.134
         self.am_ui, self.am_i, self.am_step = None, 0, 0   # None, "list" or "edit"; preset and step shown
@@ -9643,6 +9379,8 @@ class App:
         """the saved pattern and knobs, made safe; a saved play state never auto-starts"""
         s = {k: (list(v) if isinstance(v, list) else v) for k, v in SYN_DEFAULT.items()}
         d = self.cfg.get("synth")
+        if isinstance(d, dict) and not d.get("lead"):
+            d = None                                  # 0.8.0: the old bass bank becomes a lead tune
         if isinstance(d, dict):
             for k in ("on", "sync"):
                 if isinstance(d.get(k), bool):
@@ -9657,14 +9395,26 @@ class App:
                 v = d.get(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     s[k] = float(max(0, min(1, v)))
-            for k in ("notes",):
-                v = d.get(k)
-                if isinstance(v, list) and len(v) == 16 and all(isinstance(x, int) and not isinstance(x, bool) for x in v):
-                    s[k] = [max(24, min(60, x)) for x in v]
-            for k in ("gates", "acc", "slides"):
-                v = d.get(k)
-                if isinstance(v, list) and len(v) == 16 and all(isinstance(x, int) and not isinstance(x, bool) for x in v):
-                    s[k] = [1 if x else 0 for x in v]
+            v = d.get("notes")
+            if (isinstance(v, list) and 1 <= len(v) <= SYN_STEPS
+                    and all(isinstance(x, int) and not isinstance(x, bool) for x in v)):
+                n = len(v)
+                s["notes"] = [max(24, min(84, x)) for x in v]
+                for k, default in (("gates", 1), ("acc", 0), ("slides", 0)):
+                    w = d.get(k)
+                    if (isinstance(w, list) and len(w) == n
+                            and all(isinstance(x, int) and not isinstance(x, bool) for x in w)):
+                        s[k] = [1 if x else 0 for x in w]
+                    else:
+                        s[k] = [default] * n
+        if not isinstance(d, dict) and SYN_PRESETS:
+            p = SYN_PRESETS[0]
+            s["notes"] = list(p["notes"])
+            s["gates"] = list(p["gates"])
+            s["acc"] = list(p["acc"])
+            s["slides"] = list(p["slides"])
+            s.update(p["sound"])
+        s["lead"] = 1
         s["play"] = False
         return s
 
@@ -9684,7 +9434,9 @@ class App:
         m.syn_accent = float(s["accent"])
         m.syn_slide = float(s["slide"])
         m.syn_gate = float(s["gate"])
-        for i in range(16):
+        n = len(s["notes"])
+        m.syn_len = n
+        for i in range(n):
             m.syn_note[i] = int(s["notes"][i])
             m.syn_gate_s[i] = int(bool(s["gates"][i]))
             m.syn_acc[i] = int(bool(s["acc"][i]))
@@ -9695,6 +9447,7 @@ class App:
     def syn_open(self):
         self.mode = "synth"
         self.syn_row, self.syn_step = 0, 0
+        self.syn_follow = True
         self.syn_pick, self.syn_pick_top = None, 0
         self.syn_live, self.syn_live_key = {}, None
         self.syn_swallow.clear()
@@ -9711,6 +9464,7 @@ class App:
         s["play"] = not s["play"]
         if s["play"]:
             s["on"] = True
+            self.syn_follow = True
         self.syn_apply()
         self.toast(("303 playing" + ("  sync" if s["sync"] else "")) if s["play"] else "303 stopped", 1.2)
 
@@ -9739,7 +9493,7 @@ class App:
         for k in ("notes", "gates", "acc", "slides"):
             self.syn[k] = list(p[k])
         self.syn.update(p["sound"])
-        self.syn_step = 0
+        self.syn_step, self.syn_follow = 0, True
         self.syn_pick = None
         self.syn_apply()
         self.toast("303: " + p["name"], 1.4)
@@ -9775,7 +9529,9 @@ class App:
             return
         if k in ("left", "right") and v in (1, 2):
             if self.syn_row == 0:
-                self.syn_step = (self.syn_step + (-1 if k == "left" else 1)) % 16
+                n = len(s["notes"])
+                self.syn_step = (self.syn_step + (-1 if k == "left" else 1)) % n
+                self.syn_follow = False
             else:
                 field = SYN_PARAMS[self.syn_row - 1][1]
                 step = 1 if field == "bpm" else 0.04
@@ -9785,7 +9541,7 @@ class App:
             d = 1 if k == "backspace" else -1
             if self.syn_row == 0:
                 i = self.syn_step
-                s["notes"][i] = max(24, min(60, s["notes"][i] + d))
+                s["notes"][i] = max(24, min(84, s["notes"][i] + d))
                 self.syn_apply()
             else:
                 field = SYN_PARAMS[self.syn_row - 1][1]
@@ -9793,11 +9549,17 @@ class App:
             return
         if k in ("z", "x") and v in (1, 2):
             i = self.syn_step
-            s["notes"][i] = max(24, min(60, s["notes"][i] + (-12 if k == "z" else 12)))
+            s["notes"][i] = max(24, min(84, s["notes"][i] + (-12 if k == "z" else 12)))
             self.syn_apply()
             return
         if k in ("minus", "equal") and v in (1, 2):
-            self.syn_live_oct = max(24, min(72, self.syn_live_oct + (-12 if k == "minus" else 12)))
+            self.syn_live_oct = max(24, min(84, self.syn_live_oct + (-12 if k == "minus" else 12)))
+            return
+        if k in ("comma", "dot") and v in (1, 2):
+            n = len(s["notes"])
+            pages = max(1, (n + SYN_PAGE - 1) // SYN_PAGE)
+            page = (self.syn_step // SYN_PAGE + (-1 if k == "comma" else 1)) % pages
+            self.syn_step, self.syn_follow = page * SYN_PAGE, False
             return
         if v != 1:
             return
@@ -9856,10 +9618,10 @@ class App:
             MIX.syn_live_on = 0
 
     def draw_syn_presets(self, dr):
-        """the pattern library: 8 rows at a time, selected name and a tiny 16-step preview"""
+        """the tune library: 8 rows at a time, selected name and a tiny A/B preview"""
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
-        dr.text((4, 2), "303 PATTERNS", font=F10B, fill=CUE_COL)
+        dr.text((4, 2), "303 LEAD TUNES", font=F10B, fill=CUE_COL)
         n = len(SYN_PRESETS)
         i = self.syn_pick = min(self.syn_pick, n - 1)
         pos = f"{i + 1}/{n}"
@@ -9876,12 +9638,13 @@ class App:
             dr.text((4, y + 3), f"{j + 1:02d}", font=F7B, fill=DIM)
             dr.text((24, y + 2), fit_text(dr, p["name"], F9B, 180), font=F9B,
                     fill=(255, 255, 255) if sel else (190, 210, 230))
-            for st in range(16):
+            np = len(p["notes"])
+            for st in range(np):
                 on = p["gates"][st]
                 col = CUE_COL if p["acc"][st] else SYNC_COL if p["slides"][st] else PLAY_COL if on else FAINT
-                h = 2 + int(max(0, min(36, p["notes"][st] - 24)) / 36 * 8) if on else 1
-                x = 232 + st * 5
-                dr.rectangle((x, y + 12 - h, x + 2, y + 11), fill=col)
+                h = 2 + int(max(0, min(60, p["notes"][st] - 24)) / 60 * 8) if on else 1
+                x = 232 + int(st * 76 / np)
+                dr.rectangle((x, y + 12 - h, x + max(1, 76 // np - 1), y + 11), fill=col)
         if top > 0:
             dr.polygon(((W - 9, y0 + 5), (W - 5, y0 + 1), (W - 1, y0 + 5)), fill=DIM)
         if top + rows < n:
@@ -9890,7 +9653,7 @@ class App:
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
         dr.text((4, y + 2), "f/x pick   enter load   esc back", font=F8, fill=TXT)
-        dr.text((4, y + 13), "orange accent   blue slide   enter: pattern + knobs",
+        dr.text((4, y + 13), "orange accent   blue slide   enter: tune + sound",
                 font=F8, fill=DIM)
 
     def draw_synth(self, dr):
@@ -9900,7 +9663,7 @@ class App:
         s, m = self.syn, MIX
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
-        dr.text((4, 2), "303 SYNTH", font=F10B, fill=CUE_COL)
+        dr.text((4, 2), "303 LEAD", font=F10B, fill=CUE_COL)
         md = self.decks[m.master & 1]
         bpm = md.eff_bpm() if (s["sync"] and md.loaded and md.playing) else s["bpm"]
         bpm_txt = ("SYNC " if s["sync"] and md.loaded and md.playing else "") + f"{bpm:5.1f} BPM"
@@ -9909,10 +9672,19 @@ class App:
         st = "MUTE" if (m.syn_play and not m.syn_on) else "PLAY" if m.syn_play else "STOP"
         dr.text((W - 8 - dr.textlength(bpm_txt, font=F9B) - dr.textlength(st, font=F9B), 3), st, font=F9B,
                 fill=CUE_COL if st == "MUTE" else PLAY_COL if st == "PLAY" else FAINT)
-        x0, y0, cw, ch = 0, 17, 20, 36
+        n = len(s["notes"])
+        pages = max(1, (n + SYN_PAGE - 1) // SYN_PAGE)
         cur = m.syn_cur if m.syn_play else -1
-        for i in range(16):
-            x = x0 + i * cw
+        page = cur // SYN_PAGE if (m.syn_play and self.syn_follow and cur >= 0) else self.syn_step // SYN_PAGE
+        page = min(max(page, 0), pages - 1)
+        pglab = "ABCD"[page] if pages <= 4 else f"{page + 1}/{pages}"
+        dr.text((64, 3), pglab, font=F9B, fill=DIM)
+        x0, y0, cw, ch = 0, 17, 20, 36
+        for k in range(SYN_PAGE):
+            i = page * SYN_PAGE + k
+            if i >= n:
+                break
+            x = x0 + k * cw
             on = bool(s["gates"][i])
             sel = i == self.syn_step
             dr.rectangle((x, y0, x + cw - 2, y0 + ch - 1), fill=(26, 34, 52) if on else (15, 15, 22),
@@ -9960,7 +9732,7 @@ class App:
         dr.rectangle((0, 148, W - 1, H - 1), fill=PANEL)
         dr.text((4, 149), f"KEYS {syn_note_name(self.syn_live_oct)}  1 accent  2 slide  3 wave  4 sync  5 mute",
                 font=F8, fill=DIM)
-        dr.text((4, 159), "space play  enter note  tab patterns  z/x oct  del/0 value  esc", font=F8, fill=DIM)
+        dr.text((4, 159), "space play  enter note  tab tunes  ,/. page  z/x oct  del/0  esc", font=F8, fill=DIM)
 
     def menu_key(self, k):
         if self.cl is not None:
@@ -10044,7 +9816,7 @@ class App:
             elif m == "Audio outputs":
                 self.menu, self.menu_i = AUDMENU, 0
                 self.aud_refresh()
-            elif m == "303 Synth":
+            elif m == "303 Lead":
                 if k in ("enter", "space", "right", "c"):
                     self.syn_open()
             elif m == "Resume":
@@ -11829,7 +11601,7 @@ class App:
                     "Devices": f"{len(b['devs'])} found",
                     "Trust/Pair": short, "Connect": mac, "Disconnect": mac,
                     "Forget": mac}.get(m, "")
-        if m == "303 Synth":
+        if m == "303 Lead":
             s = self.syn
             state = "PLAY" if (s["play"] and s["on"]) else "On" if s["on"] else "Off"
             return state + f" {s['bpm']:.0f}"

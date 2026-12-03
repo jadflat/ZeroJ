@@ -21,7 +21,7 @@ MTIME = int(os.environ.get("SOURCE_DATE_EPOCH", "1764374400"))
 PKG = "cz-dj"
 LIB_DIR = "usr/lib/cz-dj"
 APP_FILES = ("czdj.py", "czdj_launch.py", "cz.py", "djanalyze.py", "djbt.py", "djnet.py", "djradio.py",
-             "djusb.py", "localmeta.py", "mixrec.py", "rbcue.py", "rbmeta.py")
+             "djusb.py", "localmeta.py", "mixrec.py", "rbcue.py", "rbmeta.py", "syntunes.py")
 # library: (source, extra compiler flags)
 LIBS = {"libdjeng.so": ("djeng.c", ["-ffast-math"]), "libczhdmi.so": ("czhdmi.c", ["-ffast-math"]),
         "libczmix.so": ("czmix.c", [])}

@@ -1,4 +1,4 @@
-# ZeroJ 0.7.7
+# ZeroJ 0.8.0
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -11,7 +11,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Decks** | Two decks with waveforms, beat grids, BPM, sync, cue, loops and four hot cues each |
 | **Mixer** | Three-band EQ with kills, filter, volume and gain per deck, crossfader, auto mix with presets |
 | **Sound** | 20-band master equaliser with ten presets and your own curve, speaker tone, compressor |
-| **303 synth** | A TB-303-style acid bass synth: 16-step sequencer, 65 presets, saw/square, resonant filter, env mod, accent and slide, live keys; syncs to the master deck |
+| **303 lead** | A playable TB-303-style lead: 16 written lead tunes, 32-step A/B phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
@@ -32,16 +32,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.7.7_arm64.deb` from the Releases page of the ZeroJ repository on GitHub.
+1. **Download** `cz-dj_0.8.0_arm64.deb` from the Releases page of the ZeroJ repository on GitHub.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.7.7_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.8.0_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.7.7_arm64.deb
+   sudo apt install ./cz-dj_0.8.0_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -126,17 +126,17 @@ Pairs like **q / p** are deck A / deck B.
 | tab | Library |
 | esc | Menu |
 
-## 303 synth
+## 303 lead
 
-Menu **303 Synth** opens a TB-303-style acid bass synth. It plays into the master (so it is in the
+Menu **303 Lead** opens a playable TB-303-style lead. It plays into the master (so it is in the
 recordings too) over the decks. With **sync** on it follows the master deck's tempo and the first note
-lands on that deck's next beat; turn sync off to use its own tempo. The pattern and knobs are saved.
-**TAB** opens the pattern library: 65 acid, psytrance, techno, electro and stab patterns, each loading its own
-notes, accents, slides and knob settings.
+lands on that deck's next beat; turn sync off to use its own tempo. The tune and knobs are saved.
+**TAB** opens the lead tune library: 16 written acid, Goa and techno lead lines, each loading its own
+notes, accents, slides and sound.
 
 | Key | Does |
 |---|---|
-| space | Start / stop the sequencer |
+| space | Start / stop the tune |
 | up / down | Pick the steps or one of the knobs |
 | left / right | Pick a step, or turn the selected knob |
 | enter | Note on / off on a step; on a knob: reset it |
@@ -144,11 +144,12 @@ notes, accents, slides and knob settings.
 | z / x | Note down / up an octave |
 | 1 / 2 | Accent / slide on the selected step |
 | 3 / 4 / 5 | Saw or square, sync to master or own tempo, mute |
-| tab | Pattern library: 65 presets, each with its own knobs |
-| a w s e d f t g y h u j k o l p | Live keys from C3 up |
+| tab | Lead tune library: 16 tunes, each with its own sound |
+| a w s e d f t g y h u j k o l p | Live keys from C4 up, legato |
 | - / = | Live keys down / up an octave |
+| , / . | Previous / next A-B page |
 
-The knobs are **cutoff**, **resonance**, **env mod**, **decay** (the 303 has no sustain),
+Each tune is 32 steps in two A/B pages. The knobs are **cutoff**, **resonance**, **env mod**, **decay** (the 303 has no sustain),
 **accent**, **level** and **tempo**. Steps light orange for an accent and blue for a slide.
 
 Menu **Remap keys** changes the mixer keys. Menu **Mixing > Pitch step** sets the tempo step,

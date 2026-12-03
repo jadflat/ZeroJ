@@ -92,9 +92,10 @@ typedef struct {
     /* 0.7.0: TB-303-style monophonic bass synth with a 16-step sequencer */
     int32_t syn_on, syn_play, syn_sync, syn_wave;
     float syn_bpm, syn_level, syn_cutoff, syn_res, syn_env, syn_decay, syn_accent, syn_slide, syn_gate;
-    int32_t syn_note[16], syn_gate_s[16], syn_acc[16], syn_slide_s[16];
+    int32_t syn_len;                            /* 0.7.8: pattern length, 1..64 steps */
+    int32_t syn_note[64], syn_gate_s[64], syn_acc[64], syn_slide_s[64];
     float syn_peak;                             /* written by the engine: the synth's peak this block */
-    int32_t syn_cur;                            /* written by the engine: the step heard (0..15) */
+    int32_t syn_cur;                            /* written by the engine: the step heard (0..len-1) */
     int32_t syn_live_on, syn_live_note, syn_live_acc, syn_live_slide;
 } DjMix;
 
@@ -402,8 +403,10 @@ static double beat(const DjDeck *d, double pos) { return (pos / SR - d->grid0) *
 
 static int waiting(const DjDeck *d) { return d->snap && d->snap_n == -2 && (d->playing || d->preview); }
 
+#define SYN_STEPS 64                        /* 0.7.8: up to four A/B-style pages; presets use 32 */
+
 /* 0.7.0: the 303-style synth. One mono voice: polyBLEP saw/square through a saturating 4-pole
-   ladder, a decay-only amp/filter envelope, accent and slide, driven by a 16-step sequencer.
+   ladder, a decay-only amp/filter envelope, accent and slide, driven by a 16..64-step sequencer.
    Sync follows the master deck's tempo and starts on its next beat. All state is static: the audio
    thread never allocates or locks. */
 typedef struct {
@@ -456,12 +459,16 @@ static void syn_note(DjMix *m, Syn *s, int note, int accent, int slide) {
 }
 
 static void syn_step(DjMix *m, Syn *s, int i) {
-    s->step = i & 15;
+    int len = m->syn_len;
+    if (len < 1) len = 16;
+    if (len > SYN_STEPS) len = SYN_STEPS;
+    s->step = i % len;
     m->syn_cur = s->step;
     if (!m->syn_gate_s[s->step]) { s->gate = 0; return; }
     syn_note(m, s, m->syn_note[s->step], m->syn_acc[s->step] != 0, m->syn_slide_s[s->step] != 0);
     /* the next step slides: hold this note past the boundary so it has something to glide from */
-    if (s->gate && m->syn_gate_s[(s->step + 1) & 15] && m->syn_slide_s[(s->step + 1) & 15])
+    int next = (s->step + 1) % len;
+    if (s->gate && m->syn_gate_s[next] && m->syn_slide_s[next])
         s->gate_left = (float)s->step_frames + 2.0f;
 }
 
@@ -543,11 +550,15 @@ static void synth(DjMix *m, float *x, int n) {
         }
     }
 
-    /* live keys take over the one voice while a key is held */
+    /* live keys take over the one voice while a key is held; a second key is legato */
     if (m->syn_live_on) {
         if (m->syn_live_note != s->live_note) {
+            int legato = s->live_note >= 0;
             s->live_note = m->syn_live_note;
-            syn_note(m, s, m->syn_live_note, m->syn_live_acc != 0, m->syn_live_slide != 0);
+            syn_note(m, s, m->syn_live_note, m->syn_live_acc != 0, legato || m->syn_live_slide != 0);
+            s->gate_left = 1e9f;               /* a lead sustains while the key is down */
+        } else if (s->gate) {
+            s->gate_left = 1e9f;
         }
     } else if (s->live_note >= 0) {
         s->live_note = -1;
