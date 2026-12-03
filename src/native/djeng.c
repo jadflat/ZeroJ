@@ -460,6 +460,9 @@ static void syn_step(DjMix *m, Syn *s, int i) {
     m->syn_cur = s->step;
     if (!m->syn_gate_s[s->step]) { s->gate = 0; return; }
     syn_note(m, s, m->syn_note[s->step], m->syn_acc[s->step] != 0, m->syn_slide_s[s->step] != 0);
+    /* the next step slides: hold this note past the boundary so it has something to glide from */
+    if (s->gate && m->syn_gate_s[(s->step + 1) & 15] && m->syn_slide_s[(s->step + 1) & 15])
+        s->gate_left = (float)s->step_frames + 2.0f;
 }
 
 static void synth(DjMix *m, float *x, int n) {
@@ -468,7 +471,11 @@ static void synth(DjMix *m, float *x, int n) {
     /* tempo: the master deck's heard tempo while it plays, else the synth's own */
     DjDeck *md = &m->d[m->master & 1];
     int sync_ok = m->syn_sync && md->pcm && md->n > 0 && (md->playing || md->preview) && md->bpm > 0;
-    double bpm = sync_ok ? md->bpm * (1 + md->tempo / 100) : m->syn_bpm;
+    double bpm = m->syn_bpm;
+    if (sync_ok) {
+        double rate = (1 + md->tempo / 100) * (1 + md->nudge + md->trim);   /* bend and phase trim too */
+        bpm = md->bpm * rate;
+    }
     if (!(bpm >= 20)) bpm = 120;
     if (bpm < 40) bpm = 40;
     if (bpm > 300) bpm = 300;
@@ -494,10 +501,19 @@ static void synth(DjMix *m, float *x, int n) {
         s->wait = sync_ok;
         s->running = 0;
         s->beat_ok = 0;
+        m->syn_cur = -1;                       /* waiting for the master's beat: no step is sounding */
         if (!sync_ok) {
             s->running = 1;
-            syn_note(m, s, m->syn_note[0], m->syn_acc[0] != 0, 0);
-            m->syn_cur = 0;
+            syn_step(m, s, 0);
+        } else {
+            double b = beat(md, md->pos), f = b - floor(b);
+            s->beatf = f;
+            s->beat_ok = 1;
+            if (f < 0.02) {                    /* pressed on the beat: start now, not a beat later */
+                s->wait = 0;
+                s->running = 1;
+                syn_step(m, s, 0);
+            }
         }
     } else if (!play && s->was_play) {
         s->running = s->wait = 0;
@@ -512,8 +528,7 @@ static void synth(DjMix *m, float *x, int n) {
             s->running = 1;
             s->step = 0;
             s->step_phase = 0.0;
-            syn_note(m, s, m->syn_note[0], m->syn_acc[0] != 0, 0);
-            m->syn_cur = 0;
+            syn_step(m, s, 0);
         } else {
             double b = beat(md, md->pos), f = b - floor(b);
             if (s->beat_ok && f < s->beatf) {     /* the beat just wrapped */
@@ -521,8 +536,7 @@ static void synth(DjMix *m, float *x, int n) {
                 s->running = 1;
                 s->step = 0;
                 s->step_phase = 0.0;
-                syn_note(m, s, m->syn_note[0], m->syn_acc[0] != 0, 0);
-                m->syn_cur = 0;
+                syn_step(m, s, 0);
             }
             s->beatf = f;
             s->beat_ok = 1;

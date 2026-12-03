@@ -57,7 +57,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.7.0"
+VERSION = "0.7.2"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -6414,8 +6414,9 @@ class App:
         self.syn = self.syn_load()                    # 0.7.0: 303 synth settings and pattern
         self.syn_row, self.syn_step = 0, 0             # page focus: 0 steps, 1..7 a parameter
         self.syn_live, self.syn_live_key = {}, None
+        self.syn_swallow = set()                       # live keys held when the page closed
         self.syn_live_oct = 48                         # live keys start at C3
-        self.syn_apply()
+        self.syn_apply(dirty=False)
         am_migrate(self.cfg)                           # 0.3.134
         self.am_ui, self.am_i, self.am_step = None, 0, 0   # None, "list" or "edit"; preset and step shown
         self.am_del = (-1, 0.0)                        # d pressed once on this preset, at this time
@@ -8568,7 +8569,10 @@ class App:
             if k in ("up", "down", "f", "x"):
                 self.lib_scroll_acc = 0.0
         if v == 0 and not self.mixing_keys():
-            self.release_decks(k)
+            skip = k in self.syn_swallow or (self.mode == "synth" and k in self.syn_live)
+            if not skip:
+                self.release_decks(k)             # a 303 live key must not also cue a deck
+            self.syn_swallow.discard(k)
         if self.edit is not None and self.edit[0] == "MixName":
             if v:
                 self.edit_key(k)
@@ -9365,7 +9369,7 @@ class App:
         s["play"] = False
         return s
 
-    def syn_apply(self):
+    def syn_apply(self, dirty=True):
         """push the page's settings into the shared DjMix the audio thread reads"""
         s, m = self.syn, MIX
         m.syn_on = int(bool(s["on"]))
@@ -9386,14 +9390,18 @@ class App:
             m.syn_gate_s[i] = int(bool(s["gates"][i]))
             m.syn_acc[i] = int(bool(s["acc"][i]))
             m.syn_slide_s[i] = int(bool(s["slides"][i]))
+        if dirty:
+            self.cfg_dirty = time.monotonic()         # the pattern and knobs are saved half a second later
 
     def syn_open(self):
         self.mode = "synth"
         self.syn_row, self.syn_step = 0, 0
         self.syn_live, self.syn_live_key = {}, None
+        self.syn_swallow.clear()
         MIX.syn_live_on = 0
 
     def syn_close(self):
+        self.syn_swallow = set(self.syn_live)          # their releases must not act on the decks below
         self.syn_live, self.syn_live_key = {}, None
         MIX.syn_live_on = 0
         self.mode = "menu"                            # back to the row that opened the page
@@ -9521,9 +9529,9 @@ class App:
         bpm_txt = ("SYNC " if s["sync"] and md.loaded and md.playing else "") + f"{bpm:5.1f} BPM"
         dr.text((W - 4 - dr.textlength(bpm_txt, font=F9B), 3), bpm_txt, font=F9B,
                 fill=SYNC_COL if s["sync"] and md.loaded and md.playing else DIM)
-        st = "PLAY" if m.syn_play else "STOP"
+        st = "MUTE" if (m.syn_play and not m.syn_on) else "PLAY" if m.syn_play else "STOP"
         dr.text((W - 8 - dr.textlength(bpm_txt, font=F9B) - dr.textlength(st, font=F9B), 3), st, font=F9B,
-                fill=PLAY_COL if m.syn_play else FAINT)
+                fill=CUE_COL if st == "MUTE" else PLAY_COL if st == "PLAY" else FAINT)
         x0, y0, cw, ch = 3, 17, 19, 36
         cur = m.syn_cur if m.syn_play else -1
         for i in range(16):
@@ -11428,7 +11436,8 @@ class App:
                     "Forget": mac}.get(m, "")
         if m == "303 Synth":
             s = self.syn
-            return ("PLAY " if s["play"] else "On " if s["on"] else "Off ") + f"{s['bpm']:.0f}"
+            state = "PLAY" if (s["play"] and s["on"]) else "On" if s["on"] else "Off"
+            return state + f" {s['bpm']:.0f}"
         if m == "Pop ups":
             return "On" if self.cfg.get("popups", True) else "Off"
         if m in AUDIO_ITEMS:
@@ -13966,7 +13975,7 @@ class App:
         """0.3.75: something on the screen moves: draw at FPS, else at IDLE_FPS"""
         return (self.mode == "mix" and bool(self.down or self.auto or
                                            any(d.playing or d.preview for d in self.decks))) or \
-               (self.mode == "synth" and self.syn["play"]) or self.rec_arm is not None
+               self.rec_arm is not None
 
     def main(self):
         if self.aud_moved:
