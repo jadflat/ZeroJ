@@ -1,4 +1,4 @@
-# ZeroJ 0.7.2
+# ZeroJ 0.7.5
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -15,7 +15,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Decks** | Two decks with waveforms, beat grids, BPM, sync, cue, loops and four hot cues each |
 | **Mixer** | Three-band EQ with kills, filter, volume and gain per deck, crossfader, auto mix with presets |
 | **Sound** | 20-band master equaliser with ten presets and your own curve, speaker tone, compressor |
-| **303 synth** | A TB-303-style acid bass synth: 16-step sequencer, saw/square, resonant filter, env mod, accent and slide, live keys; syncs to the master deck |
+| **303 synth** | A TB-303-style acid bass synth: 16-step sequencer, 20 presets, saw/square, resonant filter, env mod, accent and slide, live keys; syncs to the master deck |
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
@@ -34,7 +34,8 @@ levels, equaliser, pitch step, view) are saved.
 <tr><td align="center"><img src="docs/mix.png" alt="Controller view during an auto mix" width="420"><br><sub>Controller view during an auto mix</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
 <tr><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td></tr>
 <tr><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td><td align="center"><img src="docs/compressor.png" alt="Compressor on the Punchy preset" width="420"><br><sub>Compressor on the Punchy preset</sub></td></tr>
-<tr><td align="center"><img src="docs/synth.png" alt="303 synth" width="420"><br><sub>303 synth: 16-step acid sequencer</sub></td><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
+<tr><td align="center"><img src="docs/synth.png" alt="303 synth" width="420"><br><sub>303 synth: 16-step acid sequencer</sub></td><td align="center"><img src="docs/patterns.png" alt="303 pattern library" width="420"><br><sub>303 pattern library: 20 presets</sub></td></tr>
+<tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
 </table>
 
 ## You need
@@ -46,16 +47,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.7.2_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.7.5_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.7.2_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.7.5_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.7.2_arm64.deb
+   sudo apt install ./cz-dj_0.7.5_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -149,6 +150,8 @@ Pairs like **q / p** are deck A / deck B.
 Menu **303 Synth** opens a TB-303-style acid bass synth. It plays into the master (so it is in the
 recordings too) over the decks. With **sync** on it follows the master deck's tempo and the first note
 lands on that deck's next beat; turn sync off to use its own tempo. The pattern and knobs are saved.
+**TAB** opens the pattern library: 20 acid, techno, electro and stab patterns, each loading its own
+notes, accents, slides and knob settings.
 
 | Key | Does |
 |---|---|
@@ -160,6 +163,7 @@ lands on that deck's next beat; turn sync off to use its own tempo. The pattern 
 | z / x | Note down / up an octave |
 | 1 / 2 | Accent / slide on the selected step |
 | 3 / 4 / 5 | Saw or square, sync to master or own tempo, mute |
+| tab | Pattern library: 20 presets, each with its own knobs |
 | a w s e d f t g y h u j k o l p | Live keys from C3 up |
 | - / = | Live keys down / up an octave |
 

@@ -57,7 +57,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.7.2"
+VERSION = "0.7.5"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -2035,6 +2035,15 @@ def sink_volume(sink):
 def set_sink_volume(sink, pct):
     try:
         subprocess.run(["pactl", "set-sink-volume", sink, f"{int(pct)}%"], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def set_sink_mute(sink, mute=False):
+    """0.7.4: choosing an output must unmute it: a muted built-in sink looks exactly like a dead speaker."""
+    try:
+        subprocess.run(["pactl", "set-sink-mute", sink, "1" if mute else "0"],
+                       capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -5199,6 +5208,100 @@ SYN_LIVE = (("a", 0), ("w", 1), ("s", 2), ("e", 3), ("d", 4), ("f", 5), ("t", 6)
 def syn_note_name(n):
     n = max(0, min(127, int(n)))
     return SYN_NAMES[n % 12] + str(n // 12 - 1)
+
+
+# 0.7.5: the pattern library. Each preset is 16 steps; acc/slides are step indexes and the
+# sound is loaded with it, so a preset is a whole 303 idea rather than just a note row.
+SYN_SOUND = {k: SYN_DEFAULT[k] for k in ("wave", "cutoff", "res", "env", "decay", "accent", "slide", "gate")}
+
+
+def _syn_pat(name, notes, gates=None, acc=(), slides=(), **sound):
+    snd = dict(SYN_SOUND)
+    snd.update(sound)
+    return {"name": name, "notes": list(notes),
+            "gates": list(gates) if gates is not None else [1] * 16,
+            "acc": [int(i in acc) for i in range(16)],
+            "slides": [int(i in slides) for i in range(16)],
+            "sound": snd}
+
+
+SYN_PRESETS = (
+    _syn_pat("Acid Classic",
+             [36, 36, 36, 43, 36, 36, 46, 36, 36, 48, 36, 43, 36, 36, 39, 36],
+             acc=(0, 3, 6, 8, 11, 14), slides=(2, 5, 9, 13)),
+    _syn_pat("Acid High",
+             [48, 48, 48, 55, 48, 48, 58, 48, 48, 60, 48, 55, 48, 48, 51, 48],
+             acc=(0, 3, 6, 8, 11, 14), slides=(2, 5, 9, 13),
+             cutoff=.58, res=.70, env=.75, decay=.26, accent=.80, slide=.20, gate=.55),
+    _syn_pat("Warehouse",
+             [36, 39, 43, 36, 36, 46, 43, 39, 36, 39, 43, 48, 46, 43, 39, 36],
+             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
+             cutoff=.42, res=.82, env=.68, decay=.36, accent=.70, slide=.20, gate=.55),
+    _syn_pat("Squelch",
+             [36, 36, 48, 36, 36, 36, 48, 36, 39, 39, 51, 39, 39, 39, 51, 39],
+             acc=(0, 2, 8, 10), slides=(1, 3, 9, 11),
+             cutoff=.34, res=.93, env=.85, decay=.18, accent=.95, slide=.18, gate=.50),
+    _syn_pat("Rubber",
+             [36, 36, 43, 36, 36, 46, 36, 43, 36, 36, 48, 36, 39, 36, 43, 36],
+             acc=(0, 8), slides=(1, 2, 5, 10, 11, 14),
+             cutoff=.48, res=.62, env=.50, decay=.50, accent=.55, slide=.70, gate=.95),
+    _syn_pat("Ghost",
+             [36, 36, 36, 43, 36, 46, 36, 36, 36, 36, 48, 36, 36, 43, 36, 36],
+             gates=[1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0],
+             acc=(0, 8), cutoff=.40, res=.75, env=.60, decay=.45, accent=.50, gate=.45),
+    _syn_pat("Rolling",
+             [36, 36, 39, 36, 43, 36, 39, 36, 46, 36, 39, 36, 48, 43, 39, 36],
+             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
+             cutoff=.53, res=.70, env=.70, decay=.22, accent=.70, gate=.70),
+    _syn_pat("Detroit",
+             [36, 36, 36, 39, 36, 36, 43, 36, 46, 36, 43, 39, 36, 36, 43, 36],
+             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
+             cutoff=.45, res=.70, env=.55, decay=.55, accent=.60, gate=.80),
+    _syn_pat("Chicago",
+             [36, 43, 36, 43, 36, 46, 36, 43, 36, 48, 36, 43, 36, 46, 36, 43],
+             acc=(0, 2, 8, 10), slides=(1, 3, 9, 11),
+             cutoff=.50, res=.72, env=.65, decay=.40, accent=.65, gate=.60),
+    _syn_pat("Screamer",
+             [48, 48, 55, 48, 48, 58, 48, 55, 48, 60, 48, 55, 48, 58, 48, 55],
+             acc=(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14), slides=(3, 7, 11, 15),
+             cutoff=.68, res=.90, env=.85, decay=.18, accent=1.0, gate=.50),
+    _syn_pat("Sub Dive",
+             [48, 46, 43, 41, 39, 36, 39, 36, 43, 41, 39, 36, 39, 36, 34, 31],
+             acc=(0, 4, 8, 12), slides=(1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15),
+             cutoff=.24, res=.50, env=.40, decay=.70, accent=.50, slide=.95, gate=.95),
+    _syn_pat("Pluck",
+             [36, 36, 43, 36, 36, 46, 36, 43, 36, 48, 36, 43, 39, 36, 43, 36],
+             acc=(0, 3, 6, 8, 11, 14), cutoff=.55, res=.78, env=.80, decay=.08, accent=.80, gate=.22),
+    _syn_pat("Minor Climb",
+             [36, 39, 43, 46, 48, 51, 55, 58, 60, 58, 55, 51, 48, 46, 43, 39],
+             acc=(0, 4, 8, 12), slides=(1, 5, 9, 13),
+             cutoff=.50, res=.68, env=.70, decay=.30, accent=.70, gate=.55),
+    _syn_pat("Stabs",
+             [36, 36, 36, 36, 43, 43, 43, 43, 46, 46, 46, 46, 48, 48, 48, 48],
+             gates=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+             acc=(0, 4, 8, 12), cutoff=.55, res=.80, env=.50, decay=.15, accent=.70, gate=.12),
+    _syn_pat("Offbeat",
+             [36] * 16, gates=[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+             acc=(1, 5, 9, 13), slides=(3, 7, 11, 15),
+             cutoff=.48, res=.75, env=.65, decay=.28, accent=.60, gate=.50),
+    _syn_pat("Transit",
+             [36, 36, 36, 36, 43, 43, 43, 43, 46, 46, 46, 46, 48, 48, 48, 48],
+             acc=(0, 4, 8, 12), slides=(3, 7, 11, 15),
+             cutoff=.52, res=.70, env=.70, decay=.30, accent=.70, gate=.60),
+    _syn_pat("Silver Box",
+             [36, 36, 39, 36, 43, 36, 46, 36, 48, 36, 43, 36, 39, 36, 36, 36],
+             acc=(0, 2, 4, 6, 8, 10, 12, 14), slides=(1, 3, 5, 7, 9, 11, 13, 15),
+             cutoff=.45, res=.80, env=.75, decay=.30, accent=.80, gate=.50),
+    _syn_pat("Night Bus",
+             [36, 36, 43, 36, 39, 36, 46, 36, 41, 36, 48, 36, 43, 36, 39, 36],
+             acc=(0, 8), slides=(2, 6, 10, 14),
+             cutoff=.30, res=.60, env=.50, decay=.60, accent=.50, slide=.40, gate=.70),
+    _syn_pat("Rave Stab",
+             [60, 60, 60, 60, 58, 58, 58, 58, 55, 55, 55, 55, 53, 53, 53, 53],
+             gates=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+             acc=(0, 4, 8, 12), cutoff=.65, res=.70, env=.60, decay=.10, accent=.80, gate=.10),
+    _syn_pat("Init", [36] * 16),
+)
 RADIOS = {"LAN while DJ": ("lan_off", False), "Wi-Fi while DJ": ("wifi_off", False),
           "Bluetooth while DJ": ("bt_off", False)}
 CFG_VER = 4
@@ -5556,6 +5659,7 @@ HELP = [
         ("Z / X", "Note down / up an octave"),
         ("1 / 2 / 3", "Accent, slide, saw/square"),
         ("4 / 5", "Sync to master / mute"),
+        ("TAB", "Pattern library: 20 presets"),
         ("A W S E ...", "Live keys from C3 up"),
         ("- / =", "Live keys down / up an octave")]),
     ("USB DRIVES", [
@@ -6415,6 +6519,7 @@ class App:
         self.syn_row, self.syn_step = 0, 0             # page focus: 0 steps, 1..7 a parameter
         self.syn_live, self.syn_live_key = {}, None
         self.syn_swallow = set()                       # live keys held when the page closed
+        self.syn_pick, self.syn_pick_top = None, 0      # the pattern list
         self.syn_live_oct = 48                         # live keys start at C3
         self.syn_apply(dirty=False)
         am_migrate(self.cfg)                           # 0.3.134
@@ -9396,6 +9501,7 @@ class App:
     def syn_open(self):
         self.mode = "synth"
         self.syn_row, self.syn_step = 0, 0
+        self.syn_pick, self.syn_pick_top = None, 0
         self.syn_live, self.syn_live_key = {}, None
         self.syn_swallow.clear()
         MIX.syn_live_on = 0
@@ -9414,6 +9520,36 @@ class App:
         self.syn_apply()
         self.toast(("303 playing" + ("  sync" if s["sync"] else "")) if s["play"] else "303 stopped", 1.2)
 
+    def syn_pick_open(self):
+        """TAB: the pattern library. A live key held now must not cue a deck on release."""
+        self.syn_swallow = set(self.syn_live)
+        self.syn_live, self.syn_live_key = {}, None
+        MIX.syn_live_on = 0
+        self.syn_pick, self.syn_pick_top = 0, 0
+
+    def syn_pick_key(self, k, v):
+        if v == 0:
+            return
+        n = len(SYN_PRESETS)
+        if k in ("esc", "tab", "backspace"):
+            self.syn_pick = None
+        elif k in ("up", "f", "left", "z"):
+            self.syn_pick = (self.syn_pick - 1) % n
+        elif k in ("down", "x", "right", "c"):
+            self.syn_pick = (self.syn_pick + 1) % n
+        elif k in ("enter", "space"):
+            self.syn_load_preset(self.syn_pick)
+
+    def syn_load_preset(self, i):
+        p = SYN_PRESETS[i % len(SYN_PRESETS)]
+        for k in ("notes", "gates", "acc", "slides"):
+            self.syn[k] = list(p[k])
+        self.syn.update(p["sound"])
+        self.syn_step = 0
+        self.syn_pick = None
+        self.syn_apply()
+        self.toast("303: " + p["name"], 1.4)
+
     def syn_adjust(self, field, delta):
         s = self.syn
         if field == "bpm":
@@ -9424,8 +9560,14 @@ class App:
 
     def synth_key(self, k, v):
         s = self.syn
+        if self.syn_pick is not None:
+            self.syn_pick_key(k, v)
+            return
         if v == 0:
             self.syn_release(k)
+            return
+        if k == "tab" and v == 1:
+            self.syn_pick_open()
             return
         if k == "esc" and v:
             self.syn_close()
@@ -9519,7 +9661,48 @@ class App:
             self.syn_live_key = None
             MIX.syn_live_on = 0
 
+    def draw_syn_presets(self, dr):
+        """the pattern library: 8 rows at a time, selected name and a tiny 16-step preview"""
+        dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
+        dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
+        dr.text((4, 2), "303 PATTERNS", font=F10B, fill=CUE_COL)
+        n = len(SYN_PRESETS)
+        i = self.syn_pick = min(self.syn_pick, n - 1)
+        pos = f"{i + 1}/{n}"
+        dr.text((W - 4 - dr.textlength(pos, font=F9B), 3), pos, font=F9B, fill=DIM)
+        rows, rh, y0 = 8, 16, 16
+        top = min(max(self.syn_pick_top, i - rows + 1), i, max(0, n - rows))
+        self.syn_pick_top = top = max(0, top)
+        for r in range(min(rows, n - top)):
+            j = top + r
+            p, y = SYN_PRESETS[j], y0 + r * rh
+            sel = j == i
+            if sel:
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
+            dr.text((4, y + 3), f"{j + 1:02d}", font=F7B, fill=DIM)
+            dr.text((24, y + 2), fit_text(dr, p["name"], F9B, 180), font=F9B,
+                    fill=(255, 255, 255) if sel else (190, 210, 230))
+            for st in range(16):
+                on = p["gates"][st]
+                col = CUE_COL if p["acc"][st] else SYNC_COL if p["slides"][st] else PLAY_COL if on else FAINT
+                h = 2 + int(max(0, min(36, p["notes"][st] - 24)) / 36 * 8) if on else 1
+                x = 232 + st * 5
+                dr.rectangle((x, y + 12 - h, x + 2, y + 11), fill=col)
+        if top > 0:
+            dr.polygon(((W - 9, y0 + 5), (W - 5, y0 + 1), (W - 1, y0 + 5)), fill=DIM)
+        if top + rows < n:
+            yb = y0 + rows * rh
+            dr.polygon(((W - 9, yb - 6), (W - 5, yb - 2), (W - 1, yb - 6)), fill=DIM)
+        y = H - 24
+        dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+        dr.text((4, y + 2), "f/x pick   enter load   esc back", font=F8, fill=TXT)
+        dr.text((4, y + 13), "orange accent   blue slide   enter: pattern + knobs",
+                font=F8, fill=DIM)
+
     def draw_synth(self, dr):
+        if self.syn_pick is not None:
+            self.draw_syn_presets(dr)
+            return
         s, m = self.syn, MIX
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
@@ -9532,7 +9715,7 @@ class App:
         st = "MUTE" if (m.syn_play and not m.syn_on) else "PLAY" if m.syn_play else "STOP"
         dr.text((W - 8 - dr.textlength(bpm_txt, font=F9B) - dr.textlength(st, font=F9B), 3), st, font=F9B,
                 fill=CUE_COL if st == "MUTE" else PLAY_COL if st == "PLAY" else FAINT)
-        x0, y0, cw, ch = 3, 17, 19, 36
+        x0, y0, cw, ch = 0, 17, 20, 36
         cur = m.syn_cur if m.syn_play else -1
         for i in range(16):
             x = x0 + i * cw
@@ -9542,9 +9725,14 @@ class App:
                          outline=(255, 255, 255) if sel else (72, 86, 112))
             if i == cur:
                 dr.rectangle((x + 1, y0 + 1, x + cw - 3, y0 + 3), fill=PLAY_COL)
-            dr.text((x + 2, y0 + 2), f"{i + 1:02d}", font=F7B, fill=DIM)
-            dr.text((x + 1, y0 + 13), syn_note_name(s["notes"][i]) if on else "--", font=F7B,
-                    fill=TXT if on else FAINT)
+            dr.text((x + 1, y0 + 2), f"{i + 1:02d}", font=F7B, fill=DIM)
+            if on:
+                note = s["notes"][i]
+                name = SYN_NAMES[note % 12]
+                dr.text((x + 1, y0 + 13), name, font=F7B, fill=TXT)
+                dr.text((x + len(name) * 6, y0 + 13), str(note // 12 - 1), font=F7B, fill=CUE_COL)
+            else:
+                dr.text((x + 1, y0 + 13), "--", font=F7B, fill=FAINT)
             if s["acc"][i]:
                 dr.ellipse((x + 3, y0 + 29, x + 7, y0 + 33), fill=CUE_COL)
             if s["slides"][i]:
@@ -9566,19 +9754,19 @@ class App:
             t = f"{val:3.0f} BPM" if field == "bpm" else f"{val * 100:3.0f}"
             dr.text((W - 4 - dr.textlength(t, font=F8), yy - 1), t, font=F8, fill=TXT if sel else DIM)
         ky = 127
-        dr.rectangle((3, ky, 306, ky + 18), fill=PANEL)
+        dr.rectangle((0, ky, W - 1, ky + 18), fill=PANEL)
         for i, (k, off) in enumerate(SYN_LIVE):
-            x = 3 + i * 19
+            x = i * 20
             note = self.syn_live_oct + off
             held = bool(m.syn_live_on) and m.syn_live_note == note
-            dr.rectangle((x, ky, x + 17, ky + 17), fill=(30, 70, 45) if held else (18, 18, 26),
+            dr.rectangle((x, ky, x + 18, ky + 17), fill=(30, 70, 45) if held else (18, 18, 26),
                          outline=PLAY_COL if held else LINE)
             dr.text((x + 2, ky + 1), k.upper(), font=F7B, fill=PLAY_COL if held else TXT)
             dr.text((x + 2, ky + 9), SYN_NAMES[note % 12], font=F7B, fill=DIM)
         dr.rectangle((0, 148, W - 1, H - 1), fill=PANEL)
         dr.text((4, 149), f"KEYS {syn_note_name(self.syn_live_oct)}  1 accent  2 slide  3 wave  4 sync  5 mute",
                 font=F8, fill=DIM)
-        dr.text((4, 159), "space play  enter note  z/x octave  del/0 value  esc back", font=F8, fill=DIM)
+        dr.text((4, 159), "space play  enter note  tab patterns  z/x oct  del/0 value  esc", font=F8, fill=DIM)
 
     def menu_key(self, k):
         if self.cl is not None:
@@ -10265,6 +10453,8 @@ class App:
             e.phones_pref = ""
         else:
             d = self.aud_dev(ph)
+            if d and not e.test:
+                set_sink_mute(d["node"], False)
             e.phones_label, e.phones_pref = self.aud_name(ph), (d["node"] if d else "")
         m = self.aud["master"]
         if m == "auto":
@@ -10279,6 +10469,8 @@ class App:
                 return
             usb = bool(usb_cards())
             tgt = BT.builtin_sink() if usb else (default_sink() or BT.builtin_sink())
+            if tgt:
+                set_sink_mute(tgt, False)
             if tgt and BT.current_sink() != tgt:
                 BT.move_master(tgt)
             e.master_sink = tgt if usb else None
@@ -10292,6 +10484,7 @@ class App:
         if e.test:                               # a test stream never moves to a real output
             self.aud_on = d["node"]
             return
+        set_sink_mute(d["node"], False)          # an output chosen in the menu is never left muted
         if BT.current_sink() != d["node"]:
             ok, err = BT.move_master(d["node"])
             if not ok:
@@ -10478,12 +10671,20 @@ class App:
             f = m.lower()
             keys = (["auto"] if f == "master" else ["auto", "off"]) + [d["key"] for d in self.aud_devs]
             cur = self.aud[f]
-            other = self.aud["phones" if f == "master" else "master"]
-            keys = [x for x in keys if x == cur or not own_clash(x, other)]
+            other_f = "phones" if f == "master" else "master"
+            other = self.aud[other_f]
             if cur not in keys:
                 keys.append(cur)
-            self.aud[f] = keys[(keys.index(cur) + step) % len(keys)]
-            self.aud_due, self.aud_msg, self.place_msg_t = time.monotonic() + 0.8, "", -99.0
+            new = keys[(keys.index(cur) + step) % len(keys)]
+            self.aud[f] = new
+            if own_clash(new, other):
+                # 0.7.4: one sound card, two variants (Internal Speaker / Line Out). Choosing one
+                # used to be filtered out and looked impossible; share the output instead.
+                self.aud[other_f] = new
+                self.aud_msg = "Same output: no separate cue"
+            self.aud_due, self.place_msg_t = time.monotonic() + 0.8, -99.0
+            if not own_clash(new, other):
+                self.aud_msg = ""
         elif m in ("Master adaptor", "Phones adaptor"):
             f = m.split()[0].lower()
             if k in ("enter", "space"):

@@ -555,7 +555,7 @@ static void synth(DjMix *m, float *x, int n) {
     }
 
     float level = m->syn_level < 0 ? 0 : m->syn_level > 1 ? 1 : m->syn_level;
-    float amp = 0.55f * level * level;
+    float amp = 1.8f * level * level;          /* the 303 sits beside mastered tracks, not under them */
     if (amp <= 0) { m->syn_peak *= 0.8f; return; }
     float cutoff = m->syn_cutoff < 0 ? 0 : m->syn_cutoff > 1 ? 1 : m->syn_cutoff;
     float reso = m->syn_res < 0 ? 0 : m->syn_res > 1 ? 1 : m->syn_res;
@@ -604,6 +604,7 @@ static void synth(DjMix *m, float *x, int n) {
             in = y;
         }
         float y = syn_sat(in) * s->env * (1.0f + 0.35f * s->acc) * amp;
+        y = syn_sat(y);                       /* a loud 303 soft-clips like the real one, never spikes the bus */
         x[i * 2] += y;
         x[i * 2 + 1] += y;
         if (y > peak) peak = y;
