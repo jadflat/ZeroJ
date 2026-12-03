@@ -1974,6 +1974,17 @@ def _lib():
 LIB = _lib()
 MIX = DjMix()
 
+# GIL: a plain ctypes CDLL call releases the GIL. With the app's background threads that turned a
+# 1.3 us call into 1700 us (measured on the PC). PYFUNCTYPE keeps the GIL; the signature is read off
+# the CDLL function, so its argtypes / restype stay exactly as declared below.
+# czhdmi and NativeOut are deliberately NOT wrapped: they run on the worker thread and must keep
+# releasing the GIL so the Python UI can run.
+def _keep_gil(lib, names):
+    for _name in names:
+        _fn = getattr(lib, _name)
+        setattr(lib, _name, C.PYFUNCTYPE(_fn.restype, *_fn.argtypes)((_name, lib)))
+
+
 # 0.3.70 C pixel renderer for draw_mix, on when the library loads; CZDJ_CMIX=0 selects the Python path.
 CMIX = None
 if os.environ.get("CZDJ_CMIX", "1") == "1":
@@ -1993,6 +2004,9 @@ if os.environ.get("CZDJ_CMIX", "1") == "1":
         CMIX.cmix_put_rgba.argtypes = [_vp, _vp, _i, _i, _i, _i, _vp, _i, _i]
         CMIX.cmix_jog.argtypes = [_vp, _vp, _i, _i, _i, _i, _i, _vp, _vp, _i, _vp, _vp, _vp, _vp, _vp,
                                   _i, _vp, _vp, _vp, _f, _i, _i, _vp, _vp]
+        # the v2 draw calls run on the UI thread: keep the GIL across them (same signatures)
+        _keep_gil(CMIX, ("cmix_copy", "cmix_overview", "cmix_wave",
+                         "cmix_blit_rgb", "cmix_put_rgba", "cmix_jog"))
     except Exception as _e:
         print("cmix load failed:", _e, file=sys.stderr, flush=True)
         CMIX = None
@@ -2025,6 +2039,7 @@ if CMIX is not None and os.environ.get("CZDJ_CDRAW", "1") != "0":
             CMIX.cmix_ovx.argtypes = [_vp, _i, _i, _i, _i, _i, _vp, _vp, _i, _i, _i, _i, _i]
             CMIX.cmix_box.argtypes = [_vp, _vp, _i, _i, _i, _i, _i, _vp, _i]
             CMIX.cmix_wave_x.restype = CMIX.cmix_ovx.restype = CMIX.cmix_box.restype = None
+            _keep_gil(CMIX, ("cmix_wave_x", "cmix_ovx", "cmix_box"))
             CDRAW = True
         else:
             print("czmix v%d: CDRAW off" % CMIX.cmix_version(), file=sys.stderr, flush=True)
