@@ -1,308 +1,138 @@
-# ZeroJ 60 fps — panel/draw worker (branch `fps/panel`)
+# ZeroJ 60 fps — GIL-keeping cmix calls (branch `fps/gil`)
 
-Base: `104d409` (ZeroJ 0.7.7), worktree `zj-wt-panel`. Only `src/app/czdj.py` and `src/native/czmix.c`
-are touched; `VERSION` is not bumped.
+Base: `9076ab8` (merge of `fps/panel` + `fps/fsync` into `fps/integration`), worktree `zj-wt-gil`.
+Only `src/app/czdj.py` is changed (15 added lines); no C changes, no `VERSION` bump, no DLL rebuild
+needed (`czmix.dll` is already v4, built from the unchanged `src/native/czmix.c`).
 
-## 1. What the profiler says (PC, panel, Twin view, per frame, `perf_counter`)
+## 1. What was converted
 
-Measured with temporary per-section timers inside `draw_twin` / `draw_mix` (removed again before the
-commit). ms per frame, 60 fps cap, `mix.keys`, 12 s:
+All nine UI-thread candidates now go through `ctypes.PYFUNCTYPE`, which **keeps the GIL** across the
+C call. A plain `ctypes` CDLL call drops it, and the panel worker measured 1700 µs instead of 1.3 µs
+when a background thread was running.
 
-| section (Twin view, view 1) | ms | note |
-|---|---:|---|
-| `bg_twin.copy()` | 0.033 | the frame's background |
-| overview + wave (2 decks) | 0.165 | czmix |
-| `jog_spin` | 0.008 | |
-| `twin_controls` (2 decks) | 0.382 | head 0.167, jog C call 0.135, CUE/PLAY + pads 0.065 |
-| crossfader + master meters | 0.030 | |
-| **`Image.fromarray(fr)`** | **0.139** | the frame copied into a PIL image |
-| `hisp` | 0.001 | HIRES only |
-| `twin_text` | 0.433 | head 0.094, beat/LOOP 0.101, 7-seg strips 0.097, pads 0.187 |
-| `rest` (toast) | 0.049 | |
-| **`np.asarray(self.img)`** | **0.118** | the frame copied back into numpy |
-| **total draw** | **1.24 – 1.30** | plus the frame pacing, which the harness cannot see |
+* v2 draw calls (wrapped after their `argtypes` are declared): `cmix_copy`, `cmix_overview`,
+  `cmix_wave`, `cmix_blit_rgb`, `cmix_put_rgba`, `cmix_jog`.
+* v3 / CDRAW calls (wrapped after their `argtypes`/`restype` are declared): `cmix_wave_x`, `cmix_ovx`,
+  `cmix_box`.
+* The v4 panel calls `cmix_rgba`, `cmix_mask`, `cmix_rect` were already `PYFUNCTYPE` in the base and
+  are untouched (they act as a control).
 
-| section (Classic view, view 0) | ms |
-|---|---:|
-| `bg` copy | 0.068 |
-| overview + wave | 0.184 |
-| mixer | 0.190 |
-| jog + discs | 0.205 |
-| `fromarray` + overlays + `info` + `pad` | 0.545 |
-| rest | 0.077 |
-| `np.asarray` | 0.126 |
-| **total draw** | **1.25 – 1.28** |
+A single helper does the wrapping; the signature is read off the CDLL function itself, so **argtypes
+and restype are unchanged element-for-element and in order** (verified against the pre-change module:
+all 12 signatures and raw C addresses are equal; `PYFUNCTYPE` merely exposes `argtypes` as a tuple
+instead of a list, which has no effect on calls).
 
-Inside `twin_text`: **28.4 `dm_text` calls per frame** (only 0.38 of them are new strips; the rest are
-cache hits), **22.7 PIL shapes**, and the LCD pastes alone cost 0.156 ms — 5.5 µs per paste, of which
-most is PIL's per-call overhead, not the pixels.
+* `czhdmi` / NativeOut and `JogHi` CDLL calls are deliberately **left GIL-releasing**: they run on the
+  worker thread and must let the Python UI run.
+* `cmix_jog` is also handed to the C scroller as a raw pointer via `C.cast(..., c_void_p)`. The cast
+  yields the **same address** for both wrapper types (checked: `0x7ffea8b12ce0` in both), so the C
+  thread that calls it directly is unaffected by the Python-side wrapper.
+* `cmix_copy_rows` / `cmix_fill` stay plain CDLL: v2-only declarations; `copy_rows` is only used in the
+  `CZDJ_CDRAW=0` fallback, and neither was in the candidate list.
 
-## 2. The change
+## 2. Deterministic pixel-equivalence proof (not the dynamic shots)
 
-**The Twin panel frame no longer goes through a PIL image.** `FastDraw` gained a numpy canvas: the frame
-*is* the array the screen shows, so the two full-frame copies per frame (`Image.fromarray` and
-`np.asarray`) are gone, and the LCD strips / text are blended into the frame by C instead of by PIL.
-
-* `src/native/czmix.c` (version 3 → 4): three new functions, all doing exactly what PIL did:
-  * `cmix_rgba` — an RGBA patch over the frame, alpha blended (`(a*c + (255-a)*d + 127)/255`, the same
-    rounding PIL uses, and the same as the `mix255` already in this file);
-  * `cmix_mask` — a text mask in one colour;
-  * `cmix_rect` — PIL's `rectangle`: the box filled, then a 1 px outline on the box's *own* edges
-    (a box one pixel high also gets the edge pixels one row lower, as PIL does).
-* `src/app/czdj.py`:
-  * `FastDraw(numpy_array)` — the numpy canvas. `rectangle`, 1 px horizontal/vertical `line`, `text`
-    and the LCD strips are drawn into the array; a shape numpy cannot do exactly (`rounded_rectangle`,
-    `ellipse`, `polygon`, `arc`) turns the canvas into a PIL image for the rest of that frame, so the
-    menus, the library and the help page are unchanged.
-  * `dm_text()` pastes through the drawer (`dr.dm_paste`), so the same strip is pasted by PIL or by C.
-  * `_fill_rgb()` caches the text colour and the dot-matrix "clear" flag (they were rebuilt for every
-    one of the ~28 text calls per frame).
-  * `NPANEL` is on only when the library is czmix v4 **and** the run is panel-only (no HDMI): the
-    HDMI path keeps its overlay machinery, the Classic screen keeps the PIL canvas (it needs
-    `rounded_rectangle`, so the numpy canvas would only add a conversion).
-  * The new C calls use `PYFUNCTYPE`, so they **keep the GIL**. A plain `ctypes` CDLL call drops it,
-    and with the app's background threads that turned a 1.3 µs call into **1700 µs** (measured).
-
-## 3. Numbers (PC proxy, 60 fps cap, `mix.keys`)
-
-The draw path only (`perf_counter` around `draw_mix`), ms/frame, three alternating runs each:
-
-| run | before | after |
-|---|---:|---:|
-| panel, Twin view (view 1) | 1.381 / 1.380 / 1.330 | **1.302 / 1.293 / 1.253** |
-| → median / min | 1.380 / 1.330 | **1.293 / 1.253** (−6.3 % / −5.8 %) |
-| panel, Twin, `busy.keys` (jog/zoom/crossfader) | 1.46 | **1.43** |
-| panel, library page (`load2.keys`) | 1.37 | **1.24** |
-| panel, Classic view (view 0) | 1.36 | 1.42 (the same code path — the difference is the ±5 % run-to-run noise) |
-| HIRES (NATIVE 1080) view 0 / view 1 | unchanged | unchanged (the HDMI path is untouched) |
-
-**Read this with care:** the PC's run-to-run spread is ±5 % (the same binary, same script, different
-runs differ by that much), so the PC numbers are a *hint*, not a proof. The structural change is what
-matters: **two full-frame copies (3 × 163 KB per frame) are gone from the Twin panel draw**, and the
-per-call costs went down (an LCD strip: 5.45 µs with PIL → 1.9 µs with C; a rectangle: ~3 µs → 2.5 µs).
-
-## 4. Pixel identity
-
-`bench/diff.py` on the harness shots cannot prove this: the shots are taken while the deck is playing, so
-the playhead, the clock (frames), the marquee and the meters differ **between two runs of the unchanged
-code** (8852 and 13248 differing pixels for base vs base). So the proof is a direct equivalence test
-instead:
-
-`bench/eqtest.py` (in the worktree, not committed): 200 random frames, 12 random drawing calls each
-(rectangles with and without outlines, clipped boxes, horizontal/vertical lines, TrueType text, dot-matrix
-strips with and without the clear flag, and an ellipse to force the PIL fallback), each drawn twice — once
-by a PIL `FastDraw`, once by the numpy canvas — and compared pixel for pixel:
+Standalone `bench.py` (kept outside the worktree): 12 functions called with fixed buffers/arguments,
+output frame hashed with SHA-256. Three alternating runs of each registration mode:
 
 ```
-MISMATCHED TRIALS: 0
+plain (CDLL)  8ee992a5320073df79d2915c85d47be65b7ae269be23d6e63bc8ac27791a8451
+gil   (PYFT)  8ee992a5320073df79d2915c85d47be65b7ae269be23d6e63bc8ac27791a8451
 ```
 
-**Verified:** the drawing primitives are pixel-identical; the Twin view, the Classic view, the library
-page and the `busy.keys` scenario all run without an exception; the HIRES path is untouched.
+Six runs, six identical hashes — **no visual change**. The harness shots were not used: they are
+taken while the deck plays and differ between two runs of the unchanged code.
 
-**Not verified:** the end-to-end shots (they are not reproducible, see above), and the device itself
-(nothing here was run on the board). The Classic view and the menus keep the old PIL path, so they are
-unchanged by construction.
+## 3. Call latency, competing Python thread (the decisive number)
 
-The PIL semantics that had to be matched exactly (all found by that test):
-* the masked paste blends `(m*c + (255-m)*d + 127)/255`;
-* an RGBA source pasted without a mask drops its alpha, it does not composite;
-* `rectangle` draws its outline on the box's own edges, so a box clipped at the frame's edge does **not**
-  get an outline on the clipped edge, and a box one pixel high gets its edge pixels one row lower;
-* `line` takes a flat `(x0, y0, x1, y1)` tuple as well as a list of points;
-* `rounded_rectangle`, `ellipse`, `polygon` and `arc` are left to PIL.
+`bench.py`, sys switch interval 0.002 s (as in `App.main`), 200 calls/function, median of the medians
+of 3 alternating plain/gil runs. Micrometers per call:
 
-## 5. Expected gain on the device, and the risks
+| call | plain CDLL (GIL dropped) | PYFUNCTYPE (GIL kept) | ratio |
+|---|---:|---:|---:|
+| `cmix_copy` | **15 467 µs** | **3.6 µs** | ~4300× |
+| `cmix_jog` | 15 508 µs | 12.4 µs | ~1250× |
+| `cmix_wave_x` | 15 512 µs | 25.5 µs | ~610× |
+| `cmix_wave` | 15 540 µs | 34.5 µs | ~450× |
+| `cmix_overview` | 18.5 µs | 2.0 µs | 9.2× |
+| `cmix_ovx` | 18.6 µs | 2.1 µs | 8.8× |
+| `cmix_blit_rgb` | 13.9 µs | 1.1 µs | 12.6× |
+| `cmix_put_rgba` | 13.7 µs | 2.0 µs | 6.8× |
+| `cmix_box` | 12.2 µs | 1.5 µs | 8.1× |
+| `cmix_rgba` / `mask` / `rect` (control) | 4.4 / 4.2 / 4.0 µs | 1.8 / 2.0 / 1.8 µs | ~2.2× |
 
-Expected: the Twin panel draw loses two 163 KB copies per frame and ~30 PIL calls. On the device the
-copies are relatively much more expensive than on this PC (the CPU is ~7x slower but the memory system
-not), so the 0.26 ms the copies cost here should be worth noticeably more there — roughly 1–2 ms of the
-9.3 ms draw, i.e. the panel frame would go from ~11.5 ms to ~9.5–10.5 ms. **That is not enough on its
-own** to reach the 8 ms target; the rest has to come from the sections the profiler shows above
-(`twin_controls` 0.38 ms, `twin_text` 0.43 ms of Python overhead, `overview`+`wave` 0.17 ms).
+The heavy calls' ~15 ms is the wait to reacquire the GIL from a CPU-bound Python thread; the OS
+scheduler quantum dominates on Windows. With **no** competing thread, plain and GIL-keeping calls
+are the same within noise (`copy` 3.50→3.30 µs, `wave` 33.3→33.4 µs, `jog` 12.0→11.9 µs) — the
+change removes a stall, it does not make the C work faster.
 
-Risks:
-* the numpy canvas covers the **Twin view only**; the Classic view and the menus keep the PIL path, so
-  they cannot get slower than before;
-* a shape numpy cannot do (the menus' `rounded_rectangle`, `polygon`) switches that frame to PIL — the
-  same cost as before, no more;
-* the device's `libczmix.so` must be v4. `build_deb.py` builds it from `src/native/czmix.c`, so it will
-  be; with an older library `NPANEL` stays off and the old path runs unchanged;
-* the HIRES / NATIVE 1080 path is not touched by this change.
+In-app timers (temporary monkeypatch wrapper around every CMIX function, same app args/config as the
+harness) agree: means move by only a few percent, but per-call **maxima drop** (e.g. panel view 1
+`cmix_copy` 159.5→76.5 µs, `cmix_jog` 130.4→68.7 µs; `cmix_wave_x` 119.2→80.6 µs). Native inline
+means are essentially unchanged, as expected with no competing worker thread.
 
-## 6. What still needs the board
+## 4. Harness runs — medians of 3 alternating runs (`CZDJ_STATS`)
 
-1. **The real device number** for the Twin panel draw: the copies are worth more there than here, but
-   that has to be measured (`draw ~9.3 ms` now; the target needs ≤ 5.5 ms).
-2. **The GIL.** The app's *existing* czmix calls (`cmix_copy`, `cmix_wave_x`, `cmix_ovx`, `cmix_jog`)
-   are plain `ctypes` CDLL calls, so they **drop the GIL**. On the PC, with a competing Python thread,
-   that made a 1.3 µs call cost 1700 µs. The device has Python threads (the indicator loop, the radio,
-   the USB scan) *and* the C scroll/jog threads. Converting those four calls to `PYFUNCTYPE` is a
-   two-line change per call and could be worth more than everything in this commit — **it needs the
-   board to confirm.**
-3. **The rest of the Twin draw**: `twin_controls` (0.38 ms) and `twin_text`'s Python overhead
-   (~0.28 ms for 38 text calls) are the next targets. The obvious shapes are caching the per-deck
-   colours (`hot`, the EQ colours) and moving the whole LCD-strip/text layer into one C call (28 strips
-   and 23 shapes per frame → 2 calls).
-4. `twin_text` is the same code in both views; the Classic screen's `info()`/`pad()` still build a PIL
-   image (0.545 ms of the 1.25 ms draw) — the numpy canvas would help there too if `rounded_rectangle`
-   were implemented exactly.
-5. The PC harness's own "frame X ms" number is unusable for this work: **`time.monotonic()` on Windows
-   has a 15.6 ms granularity**, so the EMA in `App.main` only ever sees 0 or 15.6 ms. Use
-   `time.perf_counter()` (or the device) for the frame time. The device (Linux) is unaffected.
+Shared `zj60/bench/run.sh`, 12 s `mix.keys` / `busy.keys`, 60 fps cap. Each variant was run
+before/after alternately. frame / show in ms:
 
----
+| scenario | before frame (3 runs) | median | after frame (3 runs) | median | fps busy before→after |
+|---|---|---:|---|---:|---|
+| panel view 1, mix | 1.8 / 0.8 / 0.0 | 0.8 | 1.4 / 0.9 / 0.8 | 0.9 | 64.0 → 63.9 |
+| panel view 1, busy | 2.3 / 0.3 / 0.9 | 0.9 | 0.3 / 0.0 / 0.0 | 0.0 | 63.9 → 64.1 |
+| panel view 0, mix | 1.3 / 2.1 / 0.5 | 1.3 | 0.3 / 0.3 / 0.4 | 0.3 | 64.0 → 64.0 |
+| HIRES view 1, inline, mix | 3.2 / 4.1 / 5.0 | 4.1 | 5.4 / 7.8 / 3.3 | 5.4 | 62.0 → 61.7 |
 
-# PANEL track (branch fps/panel)
+The PC frame number is not a reliable measure here: `time.monotonic()` has 15.6 ms granularity on
+Windows and the spread is larger than the effect. A second alternating set of three for the HIRES
+case gave before 7.9 / 7.3 / 3.7 and after 6.2 / 6.7 / 7.3 (6-run medians frame 4.55→6.45, show
+2.6→4.1, fps busy 61.75→61.75). That possible HIRES regression is **inconclusive**: pairwise
+differences change sign, and the in-app per-call timers show no consistent slowdown there. The
+microbench and the unchanged no-contention call timings show the code cannot make the C work slower.
 
+## 5. Smoke matrix
 
-Base: `104d409` (ZeroJ 0.7.7), worktree `zj-wt-panel`. Only `src/app/czdj.py` and `src/native/czmix.c`
-are touched; `VERSION` is not bumped.
-
-## 1. What the profiler says (PC, panel, Twin view, per frame, `perf_counter`)
-
-Measured with temporary per-section timers inside `draw_twin` / `draw_mix` (removed again before the
-commit). ms per frame, 60 fps cap, `mix.keys`, 12 s:
-
-| section (Twin view, view 1) | ms | note |
-|---|---:|---|
-| `bg_twin.copy()` | 0.033 | the frame's background |
-| overview + wave (2 decks) | 0.165 | czmix |
-| `jog_spin` | 0.008 | |
-| `twin_controls` (2 decks) | 0.382 | head 0.167, jog C call 0.135, CUE/PLAY + pads 0.065 |
-| crossfader + master meters | 0.030 | |
-| **`Image.fromarray(fr)`** | **0.139** | the frame copied into a PIL image |
-| `hisp` | 0.001 | HIRES only |
-| `twin_text` | 0.433 | head 0.094, beat/LOOP 0.101, 7-seg strips 0.097, pads 0.187 |
-| `rest` (toast) | 0.049 | |
-| **`np.asarray(self.img)`** | **0.118** | the frame copied back into numpy |
-| **total draw** | **1.24 – 1.30** | plus the frame pacing, which the harness cannot see |
-
-| section (Classic view, view 0) | ms |
-|---|---:|
-| `bg` copy | 0.068 |
-| overview + wave | 0.184 |
-| mixer | 0.190 |
-| jog + discs | 0.205 |
-| `fromarray` + overlays + `info` + `pad` | 0.545 |
-| rest | 0.077 |
-| `np.asarray` | 0.126 |
-| **total draw** | **1.25 – 1.28** |
-
-Inside `twin_text`: **28.4 `dm_text` calls per frame** (only 0.38 of them are new strips; the rest are
-cache hits), **22.7 PIL shapes**, and the LCD pastes alone cost 0.156 ms — 5.5 µs per paste, of which
-most is PIL's per-call overhead, not the pixels.
-
-## 2. The change
-
-**The Twin panel frame no longer goes through a PIL image.** `FastDraw` gained a numpy canvas: the frame
-*is* the array the screen shows, so the two full-frame copies per frame (`Image.fromarray` and
-`np.asarray`) are gone, and the LCD strips / text are blended into the frame by C instead of by PIL.
-
-* `src/native/czmix.c` (version 3 → 4): three new functions, all doing exactly what PIL did:
-  * `cmix_rgba` — an RGBA patch over the frame, alpha blended (`(a*c + (255-a)*d + 127)/255`, the same
-    rounding PIL uses, and the same as the `mix255` already in this file);
-  * `cmix_mask` — a text mask in one colour;
-  * `cmix_rect` — PIL's `rectangle`: the box filled, then a 1 px outline on the box's *own* edges
-    (a box one pixel high also gets the edge pixels one row lower, as PIL does).
-* `src/app/czdj.py`:
-  * `FastDraw(numpy_array)` — the numpy canvas. `rectangle`, 1 px horizontal/vertical `line`, `text`
-    and the LCD strips are drawn into the array; a shape numpy cannot do exactly (`rounded_rectangle`,
-    `ellipse`, `polygon`, `arc`) turns the canvas into a PIL image for the rest of that frame, so the
-    menus, the library and the help page are unchanged.
-  * `dm_text()` pastes through the drawer (`dr.dm_paste`), so the same strip is pasted by PIL or by C.
-  * `_fill_rgb()` caches the text colour and the dot-matrix "clear" flag (they were rebuilt for every
-    one of the ~28 text calls per frame).
-  * `NPANEL` is on only when the library is czmix v4 **and** the run is panel-only (no HDMI): the
-    HDMI path keeps its overlay machinery, the Classic screen keeps the PIL canvas (it needs
-    `rounded_rectangle`, so the numpy canvas would only add a conversion).
-  * The new C calls use `PYFUNCTYPE`, so they **keep the GIL**. A plain `ctypes` CDLL call drops it,
-    and with the app's background threads that turned a 1.3 µs call into **1700 µs** (measured).
-
-## 3. Numbers (PC proxy, 60 fps cap, `mix.keys`)
-
-The draw path only (`perf_counter` around `draw_mix`), ms/frame, three alternating runs each:
-
-| run | before | after |
-|---|---:|---:|
-| panel, Twin view (view 1) | 1.381 / 1.380 / 1.330 | **1.302 / 1.293 / 1.253** |
-| → median / min | 1.380 / 1.330 | **1.293 / 1.253** (−6.3 % / −5.8 %) |
-| panel, Twin, `busy.keys` (jog/zoom/crossfader) | 1.46 | **1.43** |
-| panel, library page (`load2.keys`) | 1.37 | **1.24** |
-| panel, Classic view (view 0) | 1.36 | 1.42 (the same code path — the difference is the ±5 % run-to-run noise) |
-| HIRES (NATIVE 1080) view 0 / view 1 | unchanged | unchanged (the HDMI path is untouched) |
-
-**Read this with care:** the PC's run-to-run spread is ±5 % (the same binary, same script, different
-runs differ by that much), so the PC numbers are a *hint*, not a proof. The structural change is what
-matters: **two full-frame copies (3 × 163 KB per frame) are gone from the Twin panel draw**, and the
-per-call costs went down (an LCD strip: 5.45 µs with PIL → 1.9 µs with C; a rectangle: ~3 µs → 2.5 µs).
-
-## 4. Pixel identity
-
-`bench/diff.py` on the harness shots cannot prove this: the shots are taken while the deck is playing, so
-the playhead, the clock (frames), the marquee and the meters differ **between two runs of the unchanged
-code** (8852 and 13248 differing pixels for base vs base). So the proof is a direct equivalence test
-instead:
-
-`bench/eqtest.py` (in the worktree, not committed): 200 random frames, 12 random drawing calls each
-(rectangles with and without outlines, clipped boxes, horizontal/vertical lines, TrueType text, dot-matrix
-strips with and without the clear flag, and an ellipse to force the PIL fallback), each drawn twice — once
-by a PIL `FastDraw`, once by the numpy canvas — and compared pixel for pixel:
+`/tmp/opencode/zj-wt-verify/tools/fps60/run_matrix.sh` on the changed app, `mix,busy`:
 
 ```
-MISMATCHED TRIALS: 0
+PASS panel-v0-mix / panel-v1-mix / panel-v0-busy / panel-v1-busy
+PASS native-inline-v0-mix / native-inline-v1-mix / native-inline-v0-busy / native-inline-v1-busy
+PASS native-async-v0-mix / native-async-v1-mix / native-async-v0-busy / native-async-v1-busy
+MATRIX PASS: 12/12 runs
 ```
 
-**Verified:** the drawing primitives are pixel-identical; the Twin view, the Classic view, the library
-page and the `busy.keys` scenario all run without an exception; the HIRES path is untouched.
+No view crashed; no traceback in any `run.out`.
 
-**Not verified:** the end-to-end shots (they are not reproducible, see above), and the device itself
-(nothing here was run on the board). The Classic view and the menus keep the old PIL path, so they are
-unchanged by construction.
+## 6. Risks
 
-The PIL semantics that had to be matched exactly (all found by that test):
-* the masked paste blends `(m*c + (255-m)*d + 127)/255`;
-* an RGBA source pasted without a mask drops its alpha, it does not composite;
-* `rectangle` draws its outline on the box's own edges, so a box clipped at the frame's edge does **not**
-  get an outline on the clipped edge, and a box one pixel high gets its edge pixels one row lower;
-* `line` takes a flat `(x0, y0, x1, y1)` tuple as well as a list of points;
-* `rounded_rectangle`, `ellipse`, `polygon` and `arc` are left to PIL.
+* The GIL is now held during the C draw calls. Python threads (indicator loop, radio, USB scan,
+  metadata) cannot run during `cmix_jog` / `cmix_wave` / `cmix_wave_x`. On the much slower device
+  those calls are longer, so this could cost key/audio responsiveness; that is the main thing to
+  check on the board.
+* `czhdmi`/NativeOut stay GIL-releasing on purpose — changing them would stall the Python UI.
+* `cmix_jog`'s raw C pointer is unchanged, so the scroller threads behave as before.
+* `cmix_copy_rows` remains GIL-releasing in the `CZDJ_CDRAW=0` fallback.
+* The v4 registrations in the base carry small pre-existing argtype-count quirks (`cmix_mask` 12 vs
+  the C function's 11, `cmix_rect` 14 vs 15); untouched here.
+* PC numbers are a hint, not a proof; the device is the arbiter.
 
-## 5. Expected gain on the device, and the risks
+## 7. What must be checked on the board
 
-Expected: the Twin panel draw loses two 163 KB copies per frame and ~30 PIL calls. On the device the
-copies are relatively much more expensive than on this PC (the CPU is ~7x slower but the memory system
-not), so the 0.26 ms the copies cost here should be worth noticeably more there — roughly 1–2 ms of the
-9.3 ms draw, i.e. the panel frame would go from ~11.5 ms to ~9.5–10.5 ms. **That is not enough on its
-own** to reach the 8 ms target; the rest has to come from the sections the profiler shows above
-(`twin_controls` 0.38 ms, `twin_text` 0.43 ms of Python overhead, `overview`+`wave` 0.17 ms).
+1. Key/audio latency with both decks playing and the UI-thread GIL held through `cmix_jog` /
+   `cmix_wave`: no missed keys, no `late`/`xrun`, no stutter.
+2. Panel `fps busy` and frame time with the real background Python threads and the C scroll/jog
+   threads (the PC has no equivalent contention profile).
+3. Native/HDMI async: confirm the czhdmi worker still makes progress and the UI stays responsive
+   (those calls were deliberately left GIL-releasing).
+4. Confirm the scroll / pjog threads still receive and call the `cmix_jog` pointer correctly.
+5. Visual identity on panel and HIRES with **deterministic** content (live shots are not
+   reproducible). The SHA-256 equivalence above is the PC-side proof.
+6. `build_deb.py` must build the v4 `libczmix.so` from the unchanged `src/native/czmix.c`; no new
+   library version is required by this change.
 
-Risks:
-* the numpy canvas covers the **Twin view only**; the Classic view and the menus keep the PIL path, so
-  they cannot get slower than before;
-* a shape numpy cannot do (the menus' `rounded_rectangle`, `polygon`) switches that frame to PIL — the
-  same cost as before, no more;
-* the device's `libczmix.so` must be v4. `build_deb.py` builds it from `src/native/czmix.c`, so it will
-  be; with an older library `NPANEL` stays off and the old path runs unchanged;
-* the HIRES / NATIVE 1080 path is not touched by this change.
+## 8. Not verified
 
-## 6. What still needs the board
-
-1. **The real device number** for the Twin panel draw: the copies are worth more there than here, but
-   that has to be measured (`draw ~9.3 ms` now; the target needs ≤ 5.5 ms).
-2. **The GIL.** The app's *existing* czmix calls (`cmix_copy`, `cmix_wave_x`, `cmix_ovx`, `cmix_jog`)
-   are plain `ctypes` CDLL calls, so they **drop the GIL**. On the PC, with a competing Python thread,
-   that made a 1.3 µs call cost 1700 µs. The device has Python threads (the indicator loop, the radio,
-   the USB scan) *and* the C scroll/jog threads. Converting those four calls to `PYFUNCTYPE` is a
-   two-line change per call and could be worth more than everything in this commit — **it needs the
-   board to confirm.**
-3. **The rest of the Twin draw**: `twin_controls` (0.38 ms) and `twin_text`'s Python overhead
-   (~0.28 ms for 38 text calls) are the next targets. The obvious shapes are caching the per-deck
-   colours (`hot`, the EQ colours) and moving the whole LCD-strip/text layer into one C call (28 strips
-   and 23 shapes per frame → 2 calls).
-4. `twin_text` is the same code in both views; the Classic screen's `info()`/`pad()` still build a PIL
-   image (0.545 ms of the 1.25 ms draw) — the numpy canvas would help there too if `rounded_rectangle`
-   were implemented exactly.
-5. The PC harness's own "frame X ms" number is unusable for this work: **`time.monotonic()` on Windows
-   has a 15.6 ms granularity**, so the EMA in `App.main` only ever sees 0 or 15.6 ms. Use
-   `time.perf_counter()` (or the device) for the frame time. The device (Linux) is unaffected.
+* No device run (the board window is later); all numbers are PC proxies.
+* The HIRES inline harness difference is not resolved — see section 4; no further experiments were
+  run before this commit.
+* End-to-end dynamic shots were not compared (non-reproducible by design).
