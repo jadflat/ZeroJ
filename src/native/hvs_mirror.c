@@ -11,8 +11,11 @@
  * the launcher can use the CPU fb_mirror instead. Restores the previous CRTC/plane on SIGINT,
  * SIGTERM, normal exit and error exit.
  *
- * Build on the device (the cross sysroot has no libdrm):
- *   gcc -O2 -std=gnu99 -Wall -Wextra -o hvs_mirror hvs_mirror.c $(pkg-config --cflags --libs libdrm)
+ * Needs no libdrm headers and no -ldrm: the few structs/constants used are declared locally
+ * (copied from libdrm's public MIT headers, layouts ABI-identical to the device's older libdrm)
+ * and libdrm itself is dlopen()ed at startup. Build on the device:
+ *   gcc -O2 -std=gnu99 -Wall -Wextra -o hvs_mirror hvs_mirror.c -ldl
+ * The cross build (build_deb.py, zig cc) needs neither libdrm headers nor -ldrm.
  *
  * Exit codes: 0 clean stop / restored, 1 DRM or presentation failure (use fb_mirror), 2 usage.
  */
@@ -21,7 +24,7 @@
 #endif
 
 #define _GNU_SOURCE
-#include <drm_fourcc.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -37,8 +40,214 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/fb.h>
-#include <xf86drm.h>
-#include <xf86drmMode.h>
+
+/* -------------------------------------------------- local libdrm declarations
+ * No libdrm headers here (the cross sysroot has none): the types below are copied from
+ * libdrm's public MIT headers (xf86drm.h / xf86drmMode.h) and the kernel UAPI
+ * (drm.h / drm_mode.h / drm_fourcc.h). They must stay ABI-identical to the libdrm on the
+ * device, which is older than current upstream: drmModePlane has no src_x/src_y/src_w/src_h,
+ * there is no DRM_MODE_CONNECTOR_HDMIC/HDMID, and only the old drmEventContext is used
+ * (version, vblank_handler, page_flip_handler; handler2/sequence are declared only to keep the
+ * struct layout and are never set). Only fields that exist in that old layout are read below,
+ * exactly as before. libdrm is loaded at runtime; see load_libdrm(). */
+
+#define DRM_DISPLAY_MODE_LEN 32
+#define DRM_PROP_NAME_LEN    32
+
+#define fourcc_code(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | \
+                                 ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define DRM_FORMAT_RGB565 fourcc_code('R', 'G', '1', '6')
+
+#define DRM_MODE_CONNECTOR_HDMIA  11
+#define DRM_MODE_CONNECTOR_HDMIB  12
+#define DRM_PLANE_TYPE_OVERLAY     0
+#define DRM_PLANE_TYPE_PRIMARY     1
+#define DRM_PLANE_TYPE_CURSOR      2
+#define DRM_MODE_OBJECT_PLANE      0xeeeeeeee
+#define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2
+#define DRM_CLIENT_CAP_ATOMIC          3
+#define DRM_MODE_ATOMIC_NONBLOCK  0x0200
+#define DRM_MODE_PAGE_FLIP_EVENT  0x01
+#define DRM_EVENT_CONTEXT_VERSION 4
+
+typedef enum {
+    DRM_MODE_CONNECTED         = 1,
+    DRM_MODE_DISCONNECTED      = 2,
+    DRM_MODE_UNKNOWNCONNECTION = 3
+} drmModeConnection;
+typedef enum { DRM_MODE_SUBPIXEL_UNKNOWN = 1 } drmModeSubPixel;
+
+typedef struct _drmModeModeInfo {
+    uint32_t clock;
+    uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew;
+    uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
+    uint32_t vrefresh;
+    uint32_t flags;
+    uint32_t type;
+    char name[DRM_DISPLAY_MODE_LEN];
+} drmModeModeInfo, *drmModeModeInfoPtr;
+
+typedef struct _drmModeRes {
+    int count_fbs;
+    uint32_t *fbs;
+    int count_crtcs;
+    uint32_t *crtcs;
+    int count_connectors;
+    uint32_t *connectors;
+    int count_encoders;
+    uint32_t *encoders;
+    uint32_t min_width, max_width;
+    uint32_t min_height, max_height;
+} drmModeRes, *drmModeResPtr;
+
+typedef struct _drmModeCrtc {
+    uint32_t crtc_id;
+    uint32_t buffer_id;
+    uint32_t x, y;
+    uint32_t width, height;
+    int mode_valid;
+    drmModeModeInfo mode;
+    int gamma_size;
+} drmModeCrtc, *drmModeCrtcPtr;
+
+typedef struct _drmModeEncoder {
+    uint32_t encoder_id;
+    uint32_t encoder_type;
+    uint32_t crtc_id;
+    uint32_t possible_crtcs;
+    uint32_t possible_clones;
+} drmModeEncoder, *drmModeEncoderPtr;
+
+typedef struct _drmModeConnector {
+    uint32_t connector_id;
+    uint32_t encoder_id;
+    uint32_t connector_type;
+    uint32_t connector_type_id;
+    drmModeConnection connection;
+    uint32_t mmWidth, mmHeight;
+    drmModeSubPixel subpixel;
+    int count_modes;
+    drmModeModeInfoPtr modes;
+    int count_props;
+    uint32_t *props;
+    uint64_t *prop_values;
+    int count_encoders;
+    uint32_t *encoders;
+} drmModeConnector, *drmModeConnectorPtr;
+
+struct drm_mode_property_enum;   /* kernel drm_mode.h; only used as a pointer here */
+
+typedef struct _drmModeProperty {
+    uint32_t prop_id;
+    uint32_t flags;
+    char name[DRM_PROP_NAME_LEN];
+    int count_values;
+    uint64_t *values;
+    int count_enums;
+    struct drm_mode_property_enum *enums;
+    int count_blobs;
+    uint32_t *blob_ids;
+} drmModePropertyRes, *drmModePropertyPtr;
+
+typedef struct _drmModeObjectProperties {
+    uint32_t count_props;
+    uint32_t *props;
+    uint64_t *prop_values;
+} drmModeObjectProperties, *drmModeObjectPropertiesPtr;
+
+typedef struct _drmModePlane {
+    uint32_t count_formats;
+    uint32_t *formats;
+    uint32_t plane_id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t crtc_x, crtc_y;
+    uint32_t x, y;
+    uint32_t possible_crtcs;
+    uint32_t gamma_size;
+} drmModePlane, *drmModePlanePtr;
+
+typedef struct _drmModePlaneRes {
+    uint32_t count_planes;
+    uint32_t *planes;
+} drmModePlaneRes, *drmModePlaneResPtr;
+
+typedef struct _drmModeAtomicReq drmModeAtomicReq, *drmModeAtomicReqPtr;
+
+typedef struct _drmEventContext {
+    int version;
+    void (*vblank_handler)(int fd, unsigned int sequence, unsigned int tv_sec,
+                           unsigned int tv_usec, void *user_data);
+    void (*page_flip_handler)(int fd, unsigned int sequence, unsigned int tv_sec,
+                              unsigned int tv_usec, void *user_data);
+    void (*page_flip_handler2)(int fd, unsigned int sequence, unsigned int tv_sec,
+                               unsigned int tv_usec, unsigned int crtc_id, void *user_data);
+    void (*sequence_handler)(int fd, uint64_t sequence, uint64_t ns, uint64_t user_data);
+} drmEventContext, *drmEventContextPtr;
+
+/* kernel drm.h / drm_mode.h subset: dumb-buffer ioctls (ioctl numbers encode the struct size) */
+#define DRM_IOCTL_BASE 'd'
+#define DRM_IOWR(nr, type) _IOWR(DRM_IOCTL_BASE, nr, type)
+
+struct drm_mode_create_dumb {
+    uint32_t height;
+    uint32_t width;
+    uint32_t bpp;
+    uint32_t flags;
+    uint32_t handle;
+    uint32_t pitch;
+    uint64_t size;
+};
+struct drm_mode_map_dumb {
+    uint32_t handle;
+    uint32_t pad;
+    uint64_t offset;
+};
+#define DRM_IOCTL_MODE_CREATE_DUMB DRM_IOWR(0xB2, struct drm_mode_create_dumb)
+#define DRM_IOCTL_MODE_MAP_DUMB    DRM_IOWR(0xB3, struct drm_mode_map_dumb)
+
+/* Every libdrm entry point used by this file, bound at startup with dlsym(). */
+#define DRM_FUNCS(X) \
+    X(drmIoctl, int, (int, unsigned long, void *)) \
+    X(drmClose, int, (int)) \
+    X(drmSetMaster, int, (int)) \
+    X(drmDropMaster, int, (int)) \
+    X(drmSetClientCap, int, (int, uint64_t, uint64_t)) \
+    X(drmHandleEvent, int, (int, drmEventContextPtr)) \
+    X(drmModeGetResources, drmModeResPtr, (int)) \
+    X(drmModeFreeResources, void, (drmModeResPtr)) \
+    X(drmModeGetConnector, drmModeConnectorPtr, (int, uint32_t)) \
+    X(drmModeFreeConnector, void, (drmModeConnectorPtr)) \
+    X(drmModeGetEncoder, drmModeEncoderPtr, (int, uint32_t)) \
+    X(drmModeFreeEncoder, void, (drmModeEncoderPtr)) \
+    X(drmModeGetCrtc, drmModeCrtcPtr, (int, uint32_t)) \
+    X(drmModeFreeCrtc, void, (drmModeCrtcPtr)) \
+    X(drmModeSetCrtc, int, (int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, \
+                            int, drmModeModeInfoPtr)) \
+    X(drmModeAddFB, int, (int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t, uint32_t, \
+                          uint32_t *)) \
+    X(drmModeRmFB, int, (int, uint32_t)) \
+    X(drmModeDestroyDumbBuffer, int, (int, uint32_t)) \
+    X(drmModeSetPlane, int, (int, uint32_t, uint32_t, uint32_t, uint32_t, int32_t, int32_t, \
+                             uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)) \
+    X(drmModeGetPlaneResources, drmModePlaneResPtr, (int)) \
+    X(drmModeFreePlaneResources, void, (drmModePlaneResPtr)) \
+    X(drmModeGetPlane, drmModePlanePtr, (int, uint32_t)) \
+    X(drmModeFreePlane, void, (drmModePlanePtr)) \
+    X(drmModeObjectGetProperties, drmModeObjectPropertiesPtr, (int, uint32_t, uint32_t)) \
+    X(drmModeFreeObjectProperties, void, (drmModeObjectPropertiesPtr)) \
+    X(drmModeGetProperty, drmModePropertyPtr, (int, uint32_t)) \
+    X(drmModeFreeProperty, void, (drmModePropertyPtr)) \
+    X(drmModeAtomicAlloc, drmModeAtomicReqPtr, (void)) \
+    X(drmModeAtomicFree, void, (drmModeAtomicReqPtr)) \
+    X(drmModeAtomicAddProperty, int, (drmModeAtomicReqPtr, uint32_t, uint32_t, uint64_t)) \
+    X(drmModeAtomicCommit, int, (int, drmModeAtomicReqPtr, uint32_t, void *))
+
+#define DRM_DECL(name, ret, args) static ret (*name) args;
+DRM_FUNCS(DRM_DECL)
+#undef DRM_DECL
+
+static void *drm_handle;
 
 #define PANEL_W 320
 #define PANEL_H 170
@@ -111,6 +320,37 @@ static void errf(const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+}
+
+/* ---------------------------------------------------------------- libdrm load
+ * Replaces the old -ldrm link dependency: dlopen the runtime library and bind every symbol
+ * used. Anything missing is fatal (exit 1, nothing touched) so the launcher falls back to
+ * fb_mirror. */
+static int load_libdrm(void) {
+    static const char *const sonames[] = {"libdrm.so.2", "libdrm.so"};
+    const char *why = NULL;
+    for (size_t i = 0; i < sizeof sonames / sizeof sonames[0] && !drm_handle; i++) {
+        drm_handle = dlopen(sonames[i], RTLD_NOW | RTLD_LOCAL);
+        if (!drm_handle) why = dlerror();
+    }
+    if (!drm_handle) {
+        errf("cannot load libdrm.so.2 (or libdrm.so): %s", why ? why : "unknown error");
+        return -1;
+    }
+    const char *missing = NULL;
+    int nmiss = 0;
+#define DRM_RESOLVE(name, ret, args) \
+    if (!(name = (ret (*) args)dlsym(drm_handle, #name))) { \
+        if (!missing) missing = #name; \
+        nmiss++; \
+    }
+    DRM_FUNCS(DRM_RESOLVE)
+#undef DRM_RESOLVE
+    if (nmiss) {
+        errf("libdrm is missing %d symbol(s), first: %s (libdrm too old?)", nmiss, missing);
+        return -1;
+    }
+    return 0;
 }
 
 static long long now_ns(void) {
@@ -680,6 +920,7 @@ int main(int argc, char **argv) {
         errf("unknown argument: %s\n%s", a, usage(argv[0]));
         return 2;
     }
+    if (load_libdrm()) return 1;
     c.period_ns = NSEC / c.fps;
 
     if (atexit(cleanup)) {
