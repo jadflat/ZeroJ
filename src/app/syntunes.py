@@ -1,51 +1,156 @@
-"""ZeroJ 303 lead tunes: written 32-step A/B phrases (A = 16 steps, B = 16 steps).
+"""ZeroJ 303 lead tunes: 64-step A/B/C/D phrases (16 steps per page).
 
 Kept separate from the UI so the bank can be auditioned and edited on its own.
 Accent and slide indexes are 0-based inside each 16-step phrase.
 """
-BASE = dict(cutoff=.62, res=.66, env=.68, decay=.45, accent=.60, slide=.30, gate=.85, wave=0)
+BASE = dict(cutoff=.62, res=.66, env=.68, decay=.32, accent=.60, slide=.30, gate=.85, wave=0)
 MASKS = ("xxxxxxxxxxxxxxxx", "x-xxx-xxx-xxx-xx", "xxxxxxx-xxxxxxx-",
          "x--x--x-x--x--x-", "x-xx-xx-x-xx-xx-", "xxxx-xxx-xxxx-xx",
          "x-xxxx-xx-xxxx-x")
 
 
+TWEAK = {
+    "Solar Flare": {"A": {4: 5, 9: 4, 13: 8}, "B": {4: 14, 9: 11, 13: 1}},
+    "Neon Prayer": {"A": {2: 2, 4: 6, 9: 2, 12: 8}, "B": {4: 14, 9: 11, 13: 2}},
+    "Acid Sky": {"A": {4: 6, 9: 2, 13: 8}, "B": {4: 14, 9: 10, 13: 1}},
+    "Goa Sunrise": {"A": {4: 5, 9: 5, 13: 9}, "B": {4: 15, 9: 11, 13: 5}},
+    "Silver Thread": {"A": {2: 4, 6: 10, 9: 2, 13: 8}, "B": {4: 14, 9: 10, 13: 2}},
+    "Hyperspace": {"A": {4: 8, 6: 2, 13: 8}, "B": {4: 14, 9: 11, 13: 2}},
+    "Electric Rain": {"A": {2: 2, 6: 10, 9: 4, 13: 8}, "B": {4: 14, 9: 9, 13: 1}},
+}
+
+MODES = {
+    "Solar Flare": (0, 1, 3, 5, 7, 8, 10),      # Phrygian
+    "Glass Wire": (0, 1, 3, 5, 6, 8, 10),       # dark / b5
+    "Neon Prayer": (0, 1, 3, 5, 7, 8, 10),      # Phrygian
+    "Acid Sky": (0, 2, 3, 5, 7, 8, 10),         # minor b6
+    "Goa Sunrise": (0, 2, 3, 5, 7, 9, 10),      # Dorian
+    "Silver Thread": (0, 2, 3, 5, 7, 9, 10),
+    "Electric Rain": (0, 1, 3, 5, 6, 8, 10),    # dark / b5
+    "Hyperspace": (0, 2, 3, 5, 7, 9, 10),       # Dorian
+    "Razor Line": (0, 1, 3, 5, 7, 8, 11),       # harmonic minor
+    "Finale Lead": (0, 2, 3, 5, 7, 8, 10),
+    "Liquid Light": (0, 2, 3, 5, 7, 9, 10),
+    "Orbit": (0, 2, 3, 5, 7, 9, 10),
+    "Night Signal": (0, 1, 3, 5, 7, 8, 10),
+}
+
+
+def _fit(notes, root, mode):
+    out = []
+    for n in notes:
+        rel = n - root
+        octv = rel // 12
+        pc = rel - octv * 12
+        best = min(mode, key=lambda d: (abs(d - pc), d))
+        out.append(max(24, min(84, root + octv * 12 + best)))
+    return out
+
+
 def _t(name, a, b, acc_a=(), acc_b=(), slides_a=(), slides_b=(), **sound):
-    """A 64-step lead tune: A and B are written phrases; C is the breakdown, D the return/fill."""
+    """A 64-step lead tune: A and B are written phrases; C is a role-specific breakdown,
+    D is a different return, so four tunes never share the same four-bar shape."""
     snd = dict(BASE); snd.update(sound)
+    snd["decay"] = min(float(snd.get("decay", .32)), .38)   # 140 BPM: do not smear past two steps
     seed = sum((i + 1) * ord(c) for i, c in enumerate(name))
-    # 0.8.0 round 1: never leave the same four-downbeat accent map on every tune.
-    def vary(acc):
+    a, b = list(a), list(b)
+    mode = MODES.get(name)
+    if mode:
+        a = _fit(a, a[0], mode)
+        b = _fit(b, a[0], mode)
+    tw = TWEAK.get(name, {})
+    root_a = a[0]
+    for key, arr in (("A", a), ("B", b)):
+        for st, deg in tw.get(key, {}).items():
+            arr[st] = max(24, min(84, root_a + deg))
+
+    def vary(acc, sd):
         if tuple(acc) == (0, 4, 8, 12):
-            return ((0, 3, 7, 11), (0, 5, 9, 13), (0, 2, 7, 12), (0, 6, 9, 14))[seed % 4]
+            return ((0, 3, 7, 11), (0, 5, 9, 13), (0, 2, 7, 12), (0, 6, 9, 14))[sd % 4]
         return tuple(acc)
-    aa, ab = vary(acc_a), vary(acc_b)
+
+    aa, ab = vary(acc_a, seed), vary(acc_b, seed + 7)
+    if ab == aa:
+        ab = tuple(sorted(set(list(aa) + [(aa[-1] + 5) % 16])))
     ma, mb = MASKS[seed % len(MASKS)], MASKS[(seed + 2) % len(MASKS)]
     ga = [1 if ch == "x" else 0 for ch in ma]
     gb = [1 if ch == "x" else 0 for ch in mb]
-    c = [max(24, x - 5) for x in a]
-    cg = [1] * 16
-    for i in (3, 7, 11, 15):
-        cg[i] = 0
-    ca = [0] * 16; ca[0] = ca[6] = 1
-    cs = [0] * 16; cs[7] = cs[15] = 1
-    d = list(b)
-    root = b[0]
-    d[-4:] = [max(24, min(84, x)) for x in (root + 12, root + 7, root + 3, root)]
-    da = [0] * 16
-    for i in (0, 4, 8, 12):
-        da[i] = 1
-    ds = [0] * 16; ds[3] = ds[11] = 1
-    return {
-        "name": name,
-        "notes": list(a) + list(b) + c + d,
-        "gates": ga + gb + cg + [1] * 16,
-        "acc": [int(i in aa) for i in range(16)] + [int(i in ab) for i in range(16)]
-                + ca + da,
-        "slides": [int(i in slides_a) for i in range(16)] + [int(i in slides_b) for i in range(16)]
-                   + cs + ds,
-        "sound": snd,
-    }
+    clamp = lambda x: max(24, min(84, x))
+    role = seed % 5
 
+    # C: breakdown/reduce/transpose/turn/poly -- one role per tune
+    if role == 0:
+        c = [clamp(x - 5) for x in a]
+        cg = [1] * 16
+        for i in (3, 7, 11, 15): cg[i] = 0
+        ca = [0] * 16; ca[0] = ca[6] = 1
+        cs = [0] * 16; cs[7] = cs[15] = 1
+    elif role == 1:
+        c = [clamp(x + 5) for x in a]
+        cg = [1] * 16
+        for i in (7, 15): cg[i] = 0
+        ca = [0] * 16; ca[0] = ca[8] = 1
+        cs = [0] * 16; cs[3] = cs[11] = 1
+    elif role == 2:
+        c = [clamp(x - 12) for x in a]
+        cg = [1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1]
+        ca = [0] * 16; ca[0] = ca[8] = 1
+        cs = [0] * 16; cs[5] = cs[13] = 1
+    elif role == 3:
+        c = a[4:] + a[:4]
+        cg = [1] * 16
+        for i in (5, 13): cg[i] = 0
+        ca = [0] * 16; ca[0] = ca[8] = 1
+        cs = [0] * 16; cs[3] = cs[11] = 1
+    else:
+        c = list(a)
+        c[6] = clamp(c[6] + 1)
+        c[10] = clamp(c[10] - 1)
+        cg = [1] * 16
+        ca = [0] * 16; ca[0] = ca[6] = ca[12] = 1
+        cs = [0] * 16; cs[7] = 1
+
+    # D: return, answer, lift, reduce or chromatic turnaround
+    if role == 0:
+        d = list(a); dg = [1] * 16; da = [0] * 16; ds = [0] * 16
+        da[0] = da[8] = 1; ds[3] = 1
+    elif role == 1:
+        d = list(b); dg = [1] * 16; da = [0] * 16; ds = [0] * 16
+        da[0] = da[8] = 1; ds[7] = ds[15] = 1
+    elif role == 2:
+        d = [clamp(x + 5) for x in a]; dg = [1] * 16; da = [0] * 16; ds = [0] * 16
+        da[0] = da[8] = 1; ds[5] = ds[13] = 1
+    elif role == 3:
+        d = list(b); dg = [1] * 16
+        for i in (3, 7, 11, 15): dg[i] = 0
+        da = [0] * 16; da[0] = da[8] = 1; ds = [0] * 16; ds[5] = 1
+    else:
+        d = list(a); dg = [1] * 16; da = [0] * 16; ds = [0] * 16
+        da[0] = da[8] = 1; ds[3] = ds[11] = 1
+
+    # one cadence per role, never the same root+12/+7/+3/root every tune
+    root = d[0]
+    if role == 0:
+        d[-4:] = [clamp(root), clamp(root + 3), clamp(root + 5), clamp(root + 7)]
+    elif role == 1:
+        d[-4:] = [clamp(root + 7), clamp(root + 5), clamp(root + 3), clamp(root)]
+    elif role == 2:
+        d[-4:] = [clamp(root + 12), clamp(root + 7), clamp(root + 3), clamp(root)]
+    elif role == 3:
+        d[-4:] = [clamp(root), clamp(root + 1), clamp(root + 3), clamp(root + 6)]
+    # role 4 keeps the written ending
+
+    gates = ga + gb + cg + dg
+    acc = ([int(i in aa) for i in range(16)] + [int(i in ab) for i in range(16)]
+           + ca + da)
+    sls = ([int(i in slides_a) for i in range(16)] + [int(i in slides_b) for i in range(16)]
+           + cs + ds)
+    for i in range(64):                       # never waste articulation on a rest
+        if not gates[i]:
+            acc[i] = 0
+            sls[i] = 0
+    return {"name": name, "notes": a + b + c + d, "gates": gates, "acc": acc,
+            "slides": sls, "sound": snd}
 TUNES = (
     _t("Crimson Lead",
        [48, 48, 51, 48, 55, 48, 58, 55, 51, 48, 51, 55, 58, 55, 51, 48],

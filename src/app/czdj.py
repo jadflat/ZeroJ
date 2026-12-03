@@ -56,9 +56,9 @@ except Exception:
     rbmeta = localmeta = None                  # an older install still runs
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
-import syntunes                                # 0.8.1: the written 303 lead-tune bank
+import syntunes                                # 0.8.2: the written 303 lead-tune bank
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5189,7 +5189,7 @@ RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
 MENU = ["Resume", "303 Lead", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
         "Display", "Network", "Remap keys", "Keys help", "Quit"]
-# 0.8.1: 303 lead. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
+# 0.8.2: 303 lead. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
 SYN_STEPS, SYN_PAGE = 64, 16
 SYN_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 SYN_PARAMS = (("Cutoff", "cutoff"), ("Resonance", "res"), ("Env mod", "env"), ("Decay", "decay"),
@@ -9380,7 +9380,7 @@ class App:
         s = {k: (list(v) if isinstance(v, list) else v) for k, v in SYN_DEFAULT.items()}
         d = self.cfg.get("synth")
         if isinstance(d, dict) and not d.get("lead"):
-            d = None                                  # 0.8.1: the old bass bank becomes a lead tune
+            d = None                                  # 0.8.2: the old bass bank becomes a lead tune
         if isinstance(d, dict):
             for k in ("on", "sync"):
                 if isinstance(d.get(k), bool):

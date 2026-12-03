@@ -1,4 +1,4 @@
-# ZeroJ 0.8.1
+# ZeroJ 0.8.2
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -15,7 +15,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Decks** | Two decks with waveforms, beat grids, BPM, sync, cue, loops and four hot cues each |
 | **Mixer** | Three-band EQ with kills, filter, volume and gain per deck, crossfader, auto mix with presets |
 | **Sound** | 20-band master equaliser with ten presets and your own curve, speaker tone, compressor |
-| **303 lead** | A playable TB-303-style lead: 16 written lead tunes, 32-step A/B phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
+| **303 lead** | A playable TB-303-style lead: 16 written lead tunes, 64-step A/B/C/D phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
@@ -47,16 +47,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.8.1_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.8.2_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.8.1_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.8.2_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.8.1_arm64.deb
+   sudo apt install ./cz-dj_0.8.2_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -150,7 +150,7 @@ Pairs like **q / p** are deck A / deck B.
 Menu **303 Lead** opens a playable TB-303-style lead. It plays into the master (so it is in the
 recordings too) over the decks. With **sync** on it follows the master deck's tempo and the first note
 lands on that deck's next beat; turn sync off to use its own tempo. The tune and knobs are saved.
-**TAB** opens the lead tune library: 16 written acid, Goa and techno lead lines, each loading its own
+**TAB** opens the lead tune library: 16 written acid, Goa and techno lead lines across 64-step A/B/C/D phrases, each loading its own
 notes, accents, slides and sound.
 
 | Key | Does |
