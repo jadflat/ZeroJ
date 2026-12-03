@@ -710,3 +710,65 @@ size/contrast/colour sanity, and (c) visual inspection. All timing is the Window
    panel submenu (controller learn, EQ, network, recording, dialogs) was not individually opened. A
    subpage that draws a numpy-incompatible primitive before/after an LCD strip could still lose text.
    The board run should page through the menu and the 303 library, not only the mix screen.
+
+# Frame-tail (p95/p99) analysis — branch `fps/p95`
+
+Base: `c0ec568` (fps/integration). Commits: `2ef5a90` (instrumentation, no behaviour change),
+`c33d41e` (two fixes behind default-on flags `CZDJ_DROPSLIM`, `CZDJ_SAVEIDLE`).
+PC proxy only: board numbers will be larger — this app's whole frame work is ~1.3 ms on the PC
+against 12–13 ms p50 on the board, i.e. roughly a ×10 CPU factor for the Python-side costs.
+
+## 1. Method
+
+`CZDJ_FRAMEDBG=1` (tooling commit) makes the main loop print a CSV line per frame: frame period,
+work split into pre/draw/prep/show/keys/keyh/tail/drops/aud/eng/prefetch, GC pause ms since the
+last frame, plus `FD+` lines for rare sync events (`save_cfg`, 10 s `gc-summary`). Runner, 40 s
+busy key scripts (`p95.keys`, `p95dirty.keys` — the latter presses `leftalt`, which marks the
+config dirty mid-set; note the old `*.keys` scripts pressed bare `alt`, a no-op) and percentile
+analyzer: `tools/fps60/p95/`. Runs: `zj60/int/p95-{base,fix,nofix}-{panel,native}`, ~2150 busy
+frames each, view 0, 60 fps. The PC `period` column p50 is ~18.6 ms, not 16.7 — Windows sleep
+overshoot even at 1 ms timer granularity: on the PC the *period* tail is a harness artifact, so
+cause attribution uses the `work`/section columns, which exclude sleeping.
+
+## 2. Ranked causes
+
+| # | Cause | Evidence (PC) | How often | Fix | Status |
+|---|---|---|---|---|---|
+| 1 | `DropLog.tick` walks PATH with `shutil.which("pw-top")` **on the UI thread**, before the `test_null` short-circuit; plus per-tick `context()` file reads | `drops` bucket p99 4.35–4.60 ms, **max 12.3 ms**, in 39/39 one-second ticks (nofix-panel/native runs; isolated `which()` micro-bench: 2.9 ms/call) | once per second, always → one guaranteed frame hit per second; ×10 CPU ≈ 30–120 ms on the board = the 25–40 ms p99 shape | cache the which() result per process (`DROPSLIM`, default on; =0 restores) | **fixed** `c33d41e`: drops p99 → 0.25 ms |
+| 2 | Config save in the frame loop: json dump + flush + **fsync** + replace, 0.5 s after any encoder/zoom/loop/hot-cue change (lines 6228/9101/8433 dirty it — the knob does this during a set) | `FD+ save_cfg` 4.2–7.3 ms at t=14.5, 21.5 **inside moving frames** (nofix); worst tail frame t=14.525 tail 6.9 ms. NTFS fsync is fast; an SD-card fsync of the same file is tens of ms | every config gesture while playing | defer to a non-moving frame, 10 s backstop, quit-save untouched (`SAVEIDLE`) | **fixed** `c33d41e`: no mid-play saves; remaining FD+ at t=31 (backstop) + quit |
+| 3 | Python GC | weak on PC: 1.0–3.2 ms total per 40 s, max frame 0.3–1.2 ms, ~10 frames/run with a pause; gc-summary gen0-dominated | several times per second of allocations | raise gen0 threshold + `gc.freeze()` after prewarm behind a flag — **not implemented**: only provable on the board (×10 pause, gen2 heap is bigger) | recommendation |
+| 4 | Track-load / first-hires-composition frames | `draw` spikes 8–22 ms at t=3.0 (z/preview) and t=4.4 (tab load) in native runs vs p95 2.7; panel-mode draw stays ≤4.2 ms | at cue/load events (event-driven, not periodic); board ≈ 80–200 ms of one-frame stall | mostly unavoidable first-frame cost; keep `list_dir`+`_prepare` off the UI thread (mostly are already); board-verify with FD | recommendation |
+| 5 | Library scan on browser navigation | `keyh` 13.1 ms at t=4.41 (tab/down/c) **on a 2-file directory** — `list_dir` runs `os.listdir`+`isdir`+`nas_view` on the UI thread | every tab/down in lib mode; hundreds of files on the card → far worse | move `list_dir` to the jobs thread, swap entries when done | recommendation (bigger change) |
+| 6 | Panel blit path itself (`hd_565` + fsync, full frame every frame since `PDIFF=0` is the default) | **not measurable on PC** (no fbdev; `show` p50 0.00 panel / handoff p99 1.6 ms native). The board comment says a full 320x170 frame is 17.6 ms on the 50 MHz SPI link — consistent with board p50 12–13 ms and p95 18 | every frame (board) | `CZDJ_PDIFF=1` (dirty-row diff, code exists) or make the scroller own more rows | **board A/B required** — do not flip the default blind |
+| 7 | Audio-callback interplay (GIL, engine thread) | PC: worst block 1.6–4.7 ms, `late 0 xrun 0`, no frame attributable; `sys.setswitchinterval(0.002)` already tuned in fps/gil | — | board: correlate `FD` draw/tail spikes with `eng.worst` | board check |
+| 8 | JPEG/PIL work, autosave | no per-frame PIL found in the loop (jog LANCZOS prewarm is startup-only, czdj.py:933); no autosave besides save_cfg | — | — | ruled out |
+
+## 3. Measured p50/p95/p99 (PC harness, busy frames, ms)
+
+| run | period p50/p95/p99 | work p50/p95/p99 | work max | drops p99 | mid-play save_cfg |
+|---|---|---|---|---|---|
+| nofix panel | 18.62 / 20.94 / 21.95 | 1.26 / 2.97 / **6.85** | 14.60 | 4.60 | 2 (t=14.5, 21.5) |
+| fix panel | 18.66 / 20.93 / 21.70 | 1.28 / 2.90 / **3.12** | 10.91 | 0.25 | 0 |
+| nofix native | 18.54 / 21.18 / 22.43 | 1.33 / 3.21 / **6.14** | 26.79 | 4.50 | 2 |
+| fix native | 18.61 / 20.76 / 22.46 | 1.36 / 3.07 / **4.08** | 24.69* | 0.26 | 0 |
+
+\* both native maxes are the first-frame/prewarm draw, not periodic. p50/p95 of `work` are unchanged
+(the fixes only remove the tail); p99 drops 54–33 %. `period` p50/p95 on PC are sleep-granularity
+artifacts (see §1) and are **not** comparable to the board's 12–13/18 ms.
+
+## 4. Output identity
+
+Fix hunks touch no render code (diff = 3 sites). Shots: `check_shots.py` 8/8 sane; per-shot luma
+mean/std for mixA/mixB/longA/longB match between the fixed run and **two** repeats of the no-fix
+build within ≤0.2 (e.g. mixB mean 49.959/49.968/50.014) — pixel diffs between runs are the
+clock-timed playhead position, same size with or without the fix.
+
+## 5. What must be confirmed on the board
+
+1. Run the instrumented build with `CZDJ_FRAMEDBG=1` for 60 s of mix + a knob/zoom gesture; send
+   the run.out: confirms causes #1/#2 with board-multiplied numbers, and the FD `gc-summary` line
+   settles #3 (gen0/gen1/gen2 pause ms).
+2. A/B `CZDJ_DROPSLIM=0` / `CZDJ_SAVEIDLE=0` against defaults for the board p95/p99.
+3. A/B `CZDJ_PDIFF=1` (dirty-row panel diff) for p50 — the panel link is the one candidate the PC
+   cannot see at all.
+4. Correlate remaining spikes with `eng.worst`/`late` (audio thread) before touching GC.
