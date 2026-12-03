@@ -88,6 +88,16 @@ FSYNC = os.environ.get("CZDJ_FSYNC", "1") != "0"
 # 0.8.1: on the panel, send only the rows that changed (the SPI link is 50 MHz: a full 320x170 frame
 # is 17.6 ms, so full frames cannot reach 60). CZDJ_PDIFF=0 keeps the old full-frame behaviour.
 PDIFF = os.environ.get("CZDJ_PDIFF", "0") != "0"
+# fps/p95 (1): DropLog.tick used to walk PATH with shutil.which("pw-top") once a second ON the UI
+# thread (measured ~3 ms per call even on a fast PC, and it ran even for the test engine). The answer
+# is now cached per process and the whole check is skipped when no real output exists. CZDJ_DROPSLIM=0
+# restores the per-tick PATH lookup.
+DROPSLIM = os.environ.get("CZDJ_DROPSLIM", "1") != "0"
+# fps/p95 (2): the debounced config save (json dump + flush + fsync + replace, ~5 ms on the PC and
+# much more on the SD card) no longer lands inside a moving 60 fps frame: it waits for a frame that
+# draws nothing (25 fps idle) or, if the mix never stops, runs at a 10 s backstop. The quit-time save
+# is untouched, so nothing is lost if the app dies. CZDJ_SAVEIDLE=0 saves 0.5 s after any change.
+SAVEIDLE = os.environ.get("CZDJ_SAVEIDLE", "1") != "0"
 
 
 class FrameDbg:
@@ -2926,6 +2936,14 @@ class DropLog:
         return (f"cpu {int(mhz) // 1000 if mhz.isdigit() else '?'} MHz  load {''.join(load) or '?'}  "
                 f"swapin +{d[0]} majfault +{d[1]}")
 
+    _pw = None                           # fps/p95: shutil.which("pw-top") walked PATH every second
+
+    @classmethod
+    def pw_top(cls):                     # on the UI thread (DROPSLIM); the answer cannot change here
+        if cls._pw is None:
+            cls._pw = shutil_which("pw-top") or ""
+        return cls._pw
+
     def tick(self, playing, screen, now):
         m = self.eng.m
         rs = self.eng.ringstats()
@@ -2936,7 +2954,8 @@ class DropLog:
             self.born = now
             self.context()
             self.write(f"start v{VERSION}")
-        if shutil_which("pw-top") and not self.busy and now >= self.due and not self.eng.test_null:
+        if (self.pw_top() if DROPSLIM else shutil_which("pw-top")) and not self.busy \
+                and now >= self.due and not self.eng.test_null:
             self.busy, self.due = True, now + 5.0
             threading.Thread(target=self._xruns, daemon=True).start()
         old, self.seen = self.seen, cur
@@ -14514,7 +14533,8 @@ class App:
                     self.sel = next((i for i, e in enumerate(self.entries) if e[0] == self._reselect), 0)
                     self._reselect = None
                 if self.cfg_dirty and now - self.cfg_dirty > 0.5:
-                    self.save_cfg()
+                    if not SAVEIDLE or not fast or now - self.cfg_dirty > 10.0:
+                        self.save_cfg()
                 if self.eng.phones_msg:
                     self.toast(self.eng.phones_msg)
                     self.eng.phones_msg = ""
