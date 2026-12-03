@@ -57,7 +57,7 @@ except Exception:
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 
-VERSION = "0.6.27"
+VERSION = "0.6.42"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -1759,7 +1759,7 @@ class DjDeck(C.Structure):
         [("eq", C.c_float * 3), ("filt", C.c_float), ("vol", C.c_float), ("kill", C.c_int32 * 3)] + \
         [(k, C.c_double) for k in ("pos", "rate_now", "trim", "ofs")] + \
         [(k, C.c_float) for k in ("level", "amp", "g")] + [("snap_n", C.c_int32), ("blip", C.c_int32)] + \
-        [("fx", C.c_int32), ("fx_dir", C.c_int32), ("fx_pos", C.c_float)]
+        [("fx", C.c_int32), ("fx_dir", C.c_int32), ("fx_pos", C.c_float), ("fx_k_on", C.c_int32), ("fx_k", C.c_float), ("fx_p_on", C.c_int32), ("fx_p", C.c_float)]
 
 
 class DjMix(C.Structure):
@@ -1993,6 +1993,8 @@ def sinks():
         if p.get("media.class") != "Audio/Sink":
             continue
         name = str(p.get("node.name", ""))
+        if name.startswith("zeroj_ctl_"):
+            continue                                # 0.3.176: the controller's halves are neither
         if ".usb-" in name or "usb" in str(p.get("device.bus", "")).lower():
             usb = usb or name
         elif "hdmi" not in name.lower():
@@ -2246,11 +2248,16 @@ def audio_devices():
                 rows.append((str(p.get("node.name", "")), str(p.get("node.description", "")),
                              str(p.get("device.bus", "")).lower()))
     out = []
+    split = any(r[0].startswith("zeroj_ctl_") for r in rows)
     for node, desc, bus in rows:
         low = node.lower()
         if not node or "czdj" in low:
             continue
-        if bus == "bluetooth" or "bluez" in low:
+        if split and ("ddj-sb2" in low or node in CTL_HIDE) and not low.startswith("zeroj_"):
+            continue                                # 0.3.176: shown as its master and phones halves
+        if low.startswith("zeroj_ctl_"):
+            kind, key, label = "usb", node, desc.replace("-", " ") or node
+        elif bus == "bluetooth" or "bluez" in low:
             kind, key, label = "bt", "bt:" + (bt_norm(desc) or node), bt_norm(desc) or "Bluetooth"
         elif "hdmi" in low:
             kind, key, label = "hdmi", node, "HDMI screen"
@@ -4735,6 +4742,10 @@ class HdmiScreen:
             raise SystemExit("no HDMI framebuffer")
         import fcntl, mmap, struct
         self.f = open(path, "r+b", buffering=0)
+        try:
+            fcntl.ioctl(self.f, 0x4611, 0)          # 0.3.178: FBIOBLANK unblank (a monitor plugged in after boot)
+        except OSError:
+            pass
         v = struct.unpack("40I", fcntl.ioctl(self.f, 0x4600, bytes(160)))
         self.w, self.h, bits = v[0], v[1], v[6]
         fix = fcntl.ioctl(self.f, 0x4602, bytes(80))
@@ -4982,7 +4993,8 @@ class EvKeys:
             else:
                 yield from self._drop(d)
         try:
-            ready = select.select(list(by_fd), [], [], max(0.0, timeout))[0]
+            w = getattr(getattr(self, "wake", None), "fd", -1)
+            ready = select.select(list(by_fd) + ([w] if w >= 0 else []), [], [], max(0.0, timeout))[0]
         except (OSError, ValueError):
             for d in list(self.extra.values()):
                 yield from self._drop(d)
@@ -5157,7 +5169,7 @@ RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
-MENU = ["Resume", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Sound", "Performance", "Outputs", "Bluetooth",
+MENU = ["Resume", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
         "Display", "Network", "Remap keys", "Keys help", "Quit"]
 RADIOS = {"LAN while DJ": ("lan_off", False), "Wi-Fi while DJ": ("wifi_off", False),
           "Bluetooth while DJ": ("bt_off", False)}
@@ -5280,6 +5292,8 @@ GROUPS = {
     "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "Pitch step", "RB cue source", "RB cue priority", "Auto mix",
                "Back"],
     "Headphones": ["Phones cue", "Phones volume", "Split cue", "Back"],
+    "Controller": ["Controller sound", "Set up controller", "Test controller", "Edit mapping",   # 0.3.190
+                   "FX button 1", "FX button 2", "FX button 3", "Back"],   # 0.3.183
     "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Back"],
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Back"],
@@ -5414,7 +5428,15 @@ CHARS = {**{c: (c, c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"},
          "semicolon": (";", ":"), "apostrophe": ("'", '"'), "grave": ("`", "~"), "leftbrace": ("[", "{"),
          "rightbrace": ("]", "}"), "backslash": ("\\", "|"), "space": (" ", " ")}
 # 0.3.61: help pages as (key, what) rows, the key column in orange; a "" key is a dim note under the row above
-FX_NAMES = ("", "JET", "ZIP", "WAH")    # 0.3.135: DjDeck.fx
+FX_NAMES = ("", "JET", "ZIP", "WAH", "ECHO", "CRUSH", "TRANS", "PHASER", "ROLL", "ALIEN",
+            "FILTER", "DELAY", "DUB ECHO", "SPIRAL", "REVERB", "FLANGER", "NOISE", "PITCH", "ROBOT",    # 0.3.185: 18
+            "BRAKE", "BACKSPIN", "REV ROLL", "HPF ECHO", "LPF ECHO", "CRUSH ECHO", "PING PONG", "TAPE ECHO", "UP ECHO", "DOWN ECHO", "REV DELAY", "TREMOLO", "AUTOPAN", "FILTER LFO", "NOISE LFO", "CHORUS", "DISTORTION", "GATE COMP", "SPACE", "SWEEP", "REVERB UP", "REVERB DOWN", "SPIRAL UP", "SPIRAL DOWN", "MOBIUS SAW", "MOBIUS TRI", "ENIGMA JET", "MT DELAY", "SLICER", "REV GRAIN", "FORMANT", "RISER")    # 0.3.187: 50
+FX_CTRL = ("", "feedback", "speed", "cutoff", "feedback", "crush", "rate", "feedback", "length", "pitch",
+           "cutoff", "time", "feedback", "time", "room", "cycle", "tone", "pitch", "pitch",
+           "time", "length", "length", "cutoff", "cutoff", "crush", "time", "feedback", "interval", "interval", "length", "rate", "rate", "rate", "rate", "depth", "drive", "gate/comp", "tone", "gate/band", "shimmer", "shimmer", "time", "time", "rate", "rate", "feedback", "feedback", "pattern", "length", "vowel", "length")    # SHIFT + the knob    # 0.3.135: DjDeck.fx (0.3.183: 8)
+FXB_ITEMS = ["FX button 1", "FX button 2", "FX button 3"]
+FX_DEAD = 0.05                                  # 0.3.186: the FX knob's bottom 5% is off
+FXB_DEF = (1, 5, 9)                             # 0.3.184: JET, CRUSH, ALIEN   # 0.3.183: the controller's FX buttons
 FX_ON = False                            # 0.3.139: effects parked: no keys, no help; the code stays
 FX_SEL = {"5": 0, "6": 1}               # with Shift: the next effect on deck A / B
 FX_COL = (255, 90, 200)
@@ -5488,6 +5510,7 @@ HELP = [
         ("Analyse all", "Every track, waits while decks play"),
         ("Mixing", "Gain, quantize, tempo, auto mix"),
         ("Headphones", "Phones cue, volume, split cue"),
+        ("Controller", "Sound, set up, test, mapping, FX buttons"),
         ("Sound", "Speaker tone, EQ presets, compressor"),
         ("Performance", "Buffer, radios, dropouts"),
         ("Outputs", "Audio outputs, HDMI output"),
@@ -5562,6 +5585,718 @@ def splash_frame(progress, version=""):
         v = 1.6
         text(version, 238 - width(version, v) / 2, 112, v, [dim])
     return im.resize((320, 170), Image.LANCZOS)
+
+
+
+# ----------------------------------------------------------------------------------------------- 0.3.176
+CTL_AUDIO = os.environ.get("CZDJ_CTL_AUDIO", "1") != "0"    # 0.3.189: on (0.3.177 had it off)
+CTL_NAMES = ("DDJSB2",)                     # /proc/asound/cards ids of the controllers ZeroJ knows
+CTL_SINK = ("zeroj_ctl_master", "zeroj_ctl_phones")
+CTL_PAD_MODES = {0x1B: "HOT CUE", 0x1E: "AUTO LOOP", 0x20: "MANUAL LOOP", 0x22: "SAMPLER"}
+CTL_14 = {0x00: "tempo", 0x13: "vol", 0x07: 2, 0x0B: 1, 0x0F: 0, 0x04: "gain"}   # EQ: djeng eq[0] low .. eq[2] high
+
+
+CL_SOUND = ("auto", "manual", "off")             # 0.3.190: menu Controller sound
+CL_SOUND_LABELS = {"auto": "Auto", "manual": "Manual", "off": "Off"}
+CTL_HIDE = set()                                  # 0.3.190: a controller's own sink, shown as its halves
+
+
+def _cl_funcs():
+    """0.3.190: what Set up controller asks for, in order: (id, label, kind, the DDJ-SB2 message it stands for).
+    kind b: a button (note, or CC 127/0); a: a knob or fader (CC, or pitch bend); r: a turn (jog, BROWSE)"""
+    out = []
+    for di, dn in ((0, "A"), (1, "B")):
+        n, cc = 0x90 + di, 0xB0 + di
+        out += [(f"play{di}", f"{dn} PLAY", "b", (n, 0x0B)), (f"cue{di}", f"{dn} CUE", "b", (n, 0x0C)),
+                (f"sync{di}", f"{dn} SYNC", "b", (n, 0x58)), (f"shift{di}", f"{dn} SHIFT", "b", (n, 0x3F)),
+                (f"pfl{di}", f"{dn} HEADPHONE CUE", "b", (n, 0x54)),
+                (f"jog{di}", f"{dn} JOG turn", "r", (cc, 0x21)), (f"touch{di}", f"{dn} JOG touch", "b", (n, 0x35)),
+                (f"vol{di}", f"{dn} VOLUME", "a", (cc, 0x13)), (f"hi{di}", f"{dn} EQ HIGH", "a", (cc, 0x07)),
+                (f"mid{di}", f"{dn} EQ MID", "a", (cc, 0x0B)), (f"low{di}", f"{dn} EQ LOW", "a", (cc, 0x0F)),
+                (f"gain{di}", f"{dn} GAIN", "a", (cc, 0x04)), (f"tempo{di}", f"{dn} TEMPO", "a", (cc, 0x00)),
+                (f"filt{di}", f"{dn} FILTER", "a", (0xB6, 0x17 + di))]
+        out += [(f"fx{j + 1}{di}", f"{dn} FX {j + 1}", "b", (0x94 + di, 0x47 + j)) for j in range(3)]
+        out += [(f"fxk{di}", f"{dn} FX knob", "a", (0xB4 + di, 0x06))]
+        out += [(f"hc{j + 1}{di}", f"{dn} HOT CUE {j + 1}", "b", (0x97 + di, j)) for j in range(4)]
+        out += [(f"loop{di}", f"{dn} LOOP on/off", "b", (0x97 + di, 0x10)),
+                (f"lhalf{di}", f"{dn} LOOP half", "b", (0x97 + di, 0x11)),
+                (f"ldbl{di}", f"{dn} LOOP double", "b", (0x97 + di, 0x12))]
+    return out + [("xf", "CROSSFADER", "a", (0xB6, 0x1F)), ("brw", "BROWSE turn", "r", (0xB6, 0x40)),
+                  ("brp", "BROWSE press", "b", (0x96, 0x41)), ("lda", "LOAD A", "b", (0x96, 0x46)),
+                  ("ldb", "LOAD B", "b", (0x96, 0x47))]
+
+
+CL_FUNCS = _cl_funcs()
+CL_BY_ID = {f[0]: f for f in CL_FUNCS}
+
+
+def cl_key(st, d1):
+    """0.3.190: the lookup key of a message: note off as note on, pitch bend without its data"""
+    k = st & 0xF0
+    if k == 0x80:
+        k = 0x90
+    return (k | (st & 0x0F), 0 if k == 0xE0 else d1)
+
+
+def cl_text(st, d1, d2=None):
+    """0.3.190: a message as text: 'CC 1 13 = 64'"""
+    k = st & 0xF0
+    k = 0x90 if k == 0x80 else k
+    t = {0x90: "note", 0xB0: "CC", 0xE0: "bend"}.get(k, f"{k:02X}")
+    t += f" {(st & 0x0F) + 1}" + ("" if k == 0xE0 else f" {d1:02X}")
+    if d2 is not None:
+        t += f" = {(d2 << 7 | d1) if k == 0xE0 else d2}"
+    return t
+
+
+def cl_card_name(cid):
+    return "DDJ-SB2" if cid == "DDJSB2" else cid
+
+
+def ctl_card(known=()):
+    """(card number, id): a controller ZeroJ knows or has learned first, else any other USB MIDI card (0.3.190)"""
+    cards = []
+    try:
+        with open("/proc/asound/cards") as f:
+            for ln in f:
+                m = re.match(r"\s*(\d+)\s+\[(\S+)\s*\]", ln)
+                if m and os.path.exists(f"/dev/snd/midiC{m.group(1)}D0"):
+                    cards.append((int(m.group(1)), m.group(2)))
+    except OSError:
+        pass
+    for cd in cards:
+        if cd[1] in CTL_NAMES or cd[1] in known:
+            return cd
+    return cards[0] if cards else None
+
+
+def ctl_sink(card):
+    """0.3.190: (PipeWire sink, channels) of ALSA card number `card`, or None"""
+    out, _, rc = BT._pactl(["list", "sinks"], 6)
+    if rc:
+        return None
+    name, chans = None, 2
+    for ln in out.splitlines() + ["Sink #"]:
+        t = ln.strip()
+        if t.startswith("Sink #"):
+            name, chans, hit = None, 2, False
+        elif t.startswith("Name:"):
+            name = t.split(":", 1)[1].strip()
+        elif t.startswith("Sample Specification:"):
+            m = re.search(r"(\d+)ch", t)
+            chans = int(m.group(1)) if m else 2
+        elif t.startswith("alsa.card =") and t.split("=", 1)[1].strip().strip('"') == str(card):
+            if name and not name.startswith("zeroj_") and not name.startswith("alsa_input"):
+                return name, chans
+    return None
+
+
+def ctl_msgs(buf, run=0):
+    """split raw MIDI bytes into (status, d1, d2); running status kept. -> (messages, rest, running status)"""
+    out, i, n = [], 0, len(buf)
+    while i < n:
+        b = buf[i]
+        if b >= 0xF8:                            # real-time bytes can sit anywhere
+            i += 1
+            continue
+        if b >= 0x80:
+            run, i = (b if b < 0xF0 else 0), i + 1
+            continue
+        if not run:
+            i += 1
+            continue
+        size = 1 if run & 0xF0 in (0xC0, 0xD0) else 2
+        if i + size > n:
+            break
+        out.append((run, buf[i], buf[i + 1] if size == 2 else 0))
+        i += size
+    return out, buf[i:], run
+
+
+class Ctl:
+    """0.3.176: a Pioneer DDJ-SB2 (class-compliant USB): MIDI in from /dev/snd/midiC<n>D0, LEDs back out,
+    and its 4-channel sound card split into two PipeWire sinks: master (1/2) and phones (3/4). The master
+    and phones go there while Audio outputs are on Auto. CZDJ_CTL=0 turns it off."""
+
+    def __init__(self, app):
+        self.app, self.fd, self.card, self.buf, self.run = app, -1, None, b"", 0
+        self.off = os.environ.get("CZDJ_CTL", "1") == "0"
+        self.next_scan, self.quiet, self.led_t = 0.0, 0.0, 0.0
+        self.shift, self.touch, self.jog_t = [False, False], [False, False], [0.0, 0.0]
+        self.msb, self.leds = {}, {}
+        self.taken, self.tset, self.tprev = [False, False], [None, None], [None, None]
+        self.mods, self.routed, self.busy, self.moving = [], False, False, False
+        self.seek_acc = [0, 0]
+        self.lmap = self.lprof = None             # 0.3.190: a learned controller: key -> function, function -> message
+        self.lled = {}
+        self.ddj, self.cname, self.halves = False, "", 0
+
+    def sound(self):
+        """0.3.190: menu Controller sound"""
+        v = self.app.cfg.get("ctl_sound", "auto") if CTL_AUDIO else "off"
+        return v if v in CL_SOUND else "auto"
+
+    def sound_set(self, v):
+        if v == "auto" and self.mods and not self.busy:
+            threading.Thread(target=self.take_outputs, daemon=True).start()
+
+    def load_prof(self):
+        """0.3.190: the learned map of the controller plugged in (cfg ctl_prof[card id])"""
+        self.lmap = self.lprof = None
+        self.lled = {}
+        if not self.card:
+            return
+        p = (self.app.cfg.get("ctl_prof") or {}).get(self.card[1])
+        if not isinstance(p, dict) or not p:
+            return
+        self.lprof = {k: list(v) for k, v in p.items() if k in CL_BY_ID and isinstance(v, list) and len(v) == 4}
+        self.lmap = {cl_key(v[0], v[1]): k for k, v in self.lprof.items()}
+        for k, v in self.lprof.items():           # its buttons' lights: the same note back
+            f = CL_BY_ID[k]
+            if f[2] == "b" and v[2] == "n":
+                self.lled[f[3]] = (0x90 | (v[0] & 0x0F), v[1])
+
+    @property
+    def fileno(self):
+        return self.fd
+
+    # -- connection
+    def scan(self, now):
+        if now < self.next_scan:
+            return
+        self.next_scan = now + 1.0
+        c = None if self.off else ctl_card(tuple((self.app.cfg.get("ctl_prof") or {}).keys()))
+        if c and self.fd >= 0 and c != self.card:
+            self.close_midi()                     # another controller came first
+        if c and self.fd < 0:
+            try:
+                self.fd = os.open(f"/dev/snd/midiC{c[0]}D0", os.O_RDWR | os.O_NONBLOCK)
+            except OSError:
+                return                            # busy or not ready yet: the next second tries again
+            self.card, self.buf, self.run, self.leds = c, b"", 0, {}
+            self.ddj, self.cname = c[1] in CTL_NAMES, cl_card_name(c[1])
+            self.load_prof()
+            self.taken = [False, False]
+            self.quiet = now + 1.5                # the position dump below: no pop ups
+            if self.ddj:
+                self.send(0x9B, 0x09, 0x7F)      # ask for every knob and fader position
+            known = self.ddj or self.lmap is not None
+            self.app.toast(f"{self.cname} connected" + ("" if known else ": menu Controller > Set up controller"),
+                           2.0 if known else 4.0)
+        elif not c and self.fd >= 0:
+            self.close_midi()
+            self.app.toast(f"{self.cname} disconnected", 2.0)
+        want = bool(c) and self.sound() != "off"       # 0.3.190: Controller sound Off: no sinks
+        if CTL_AUDIO and not self.busy and (want != bool(self.mods)) and not self.app.eng.test:
+            self.busy = True
+            threading.Thread(target=self.audio_job, args=(want,), daemon=True).start()
+        if CTL_AUDIO and not c and not self.busy and not self.mods and                 (self.app.aud["master"] in CTL_SINK or self.app.aud["phones"] in CTL_SINK):
+            self.busy = True                      # 0.3.189: started without it: the outputs from before
+            threading.Thread(target=self.audio_job, args=(False,), daemon=True).start()
+        if self.mods:
+            self.route()
+
+    def close_midi(self):
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.fd, self.card = -1, None
+        self.lmap = self.lprof = None
+        self.lled = {}
+
+    def close(self):
+        """quit: LEDs off, the two sinks removed"""
+        for (st, d1), v in list(self.leds.items()):
+            if v:
+                self.send(st, d1, 0)
+        self.close_midi()
+        if self.mods:
+            self.audio_job(False, quit=True)
+
+    def send(self, *b):
+        if self.fd >= 0:
+            try:
+                os.write(self.fd, bytes(b))
+            except OSError:
+                pass
+
+    # -- sound: the controller's outputs
+    def audio_job(self, want, quit=False):
+        try:
+            if want:
+                time.sleep(1.0)                   # PipeWire makes the card's sink a moment after ALSA
+                out, _, rc = BT._pactl(["list", "short", "sinks"], 6)
+                names = [ln.split("\t")[1] for ln in out.splitlines() if ln.count("\t") >= 2]
+                card = self.card
+                hit = ctl_sink(card[0]) if card else None     # 0.3.190: any controller's own sound card
+                ddj, chans = hit if hit else (next((n for n in names if "DDJ-SB2" in n and not n.startswith("zeroj_")), None), 4)
+                if not ddj:
+                    return
+                CTL_HIDE.add(ddj)
+                self.halves = 2 if chans >= 4 else 1   # 4 channels: master + phones; 2: the master only
+                for s in CTL_SINK[:self.halves]:   # left over from a crash: reuse
+                    if s in names:
+                        self.mods.append(s)
+                maps = ("front-left,front-right", "rear-left,rear-right")
+                nm = (self.cname or "Controller").replace(" ", "-")
+                for s, ch, lab in list(zip(CTL_SINK, maps, (nm + "-Master", nm + "-Phones")))[:self.halves]:
+                    if s in self.mods:
+                        continue
+                    out, err, rc = BT._pactl(["load-module", "module-remap-sink", "sink_name=" + s,
+                                              "sink_properties=device.description=" + lab, "master=" + ddj,
+                                              "channels=2", "master_channel_map=" + ch,
+                                              "channel_map=front-left,front-right", "remix=no"], 6)
+                    if not rc and out.strip().isdigit():
+                        self.mods.append(out.strip())
+                if self.sound() == "auto":         # 0.3.190: Manual: the outputs are there to choose
+                    self.take_outputs()
+            else:
+                self.unroute()
+                out, _, _ = BT._pactl(["list", "short", "modules"], 6)
+                for ln in out.splitlines():
+                    p = ln.split("\t")
+                    if len(p) >= 3 and "module-remap-sink" in p[1] and any(s in p[2] for s in CTL_SINK):
+                        BT._pactl(["unload-module", p[0]], 6)
+                self.mods = []
+                self.give_outputs(apply=not quit)
+        finally:
+            self.busy = False
+
+    def take_outputs(self):
+        """0.3.189: (thread) the controller's sinks are up: master and phones go to them; the choices before are kept"""
+        app = self.app
+        ds = audio_devices()
+        if ds is not None:
+            app.aud_devs = ds
+        sinks = CTL_SINK[:max(1, self.halves)]
+        if not all(any(d["key"] == s for d in app.aud_devs) for s in sinks):
+            app.aud_refresh()
+            return
+        now = [app.aud["master"], app.aud["phones"]]
+        if now[:len(sinks)] != list(sinks):
+            if "aud_pre_ctl" not in app.cfg:
+                app.cfg["aud_pre_ctl"] = now
+            for k, sk in zip(("master", "phones"), sinks):
+                app.aud[k] = sk
+            app.cfg_dirty = time.monotonic()
+        app.aud_apply()
+        app.toast(f"Sound out of the {self.cname or 'controller'}", 2.5)
+
+    def give_outputs(self, apply=True):
+        """0.3.189: (thread) the controller went: each output still on it goes back to the choice before it"""
+        app = self.app
+        pre = app.cfg.pop("aud_pre_ctl", None) or ["auto", "auto"]
+        for i, k in enumerate(("master", "phones")):
+            if app.aud[k] == CTL_SINK[i]:
+                app.aud[k] = bt_key(str(pre[i] or "auto"))
+                app.cfg_dirty = time.monotonic()
+        if not apply:
+            return
+        ds = audio_devices()
+        if ds is not None:
+            app.aud_devs = ds
+        app.aud_apply()
+
+    def route(self):
+        """once a second while the sinks are up: Audio outputs on Auto send master and phones to the controller
+        (checked again each time, as a change in Audio outputs puts Auto back on the unit's own outputs)"""
+        a, e = self.app.aud, self.app.eng
+        if self.busy or self.sound() != "auto":    # 0.3.190: Manual: nothing switches by itself
+            return
+        if a["phones"] == "auto" and e.phones_pref is None and self.halves == 2:
+            e.phones_pref, e.phones_label = CTL_SINK[1], self.cname
+            self.routed = True
+        if a["master"] == "auto" and e.master_sink != CTL_SINK[0] and not self.moving:
+            self.moving = True
+
+            def job():
+                try:
+                    if BT.move_master(CTL_SINK[0])[0]:
+                        e.master_sink = CTL_SINK[0]
+                        self.routed = True
+                finally:
+                    self.moving = False
+            threading.Thread(target=job, daemon=True).start()
+
+    def unroute(self):
+        a, e = self.app.aud, self.app.eng
+        if not self.routed:
+            return
+        self.routed = False
+        if a["phones"] == "auto" and e.phones_pref == CTL_SINK[1]:
+            e.phones_pref, e.phones_label = None, ""
+        if a["master"] == "auto" and e.master_sink == CTL_SINK[0]:
+            b = BT.builtin_sink()
+            if b:
+                BT.move_master(b)
+            e.master_sink = b if usb_cards() else None
+
+    # -- input
+    def tick(self, now):
+        self.scan(now)
+        if self.fd < 0:
+            return
+        if getattr(self, "bdown", False) and not self.bturned and now - self.bt0 >= 0.6:
+            self.bturned = True                     # 0.3.181: BROWSE held: back to the mix screen
+            if self.app.mode == "lib":
+                self.app.lib_key("tab")
+        try:
+            while True:
+                b = os.read(self.fd, 256)
+                if not b:
+                    break
+                self.buf += b
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.close_midi()
+            return
+        msgs, self.buf, self.run = ctl_msgs(self.buf, self.run)
+        for m in msgs:
+            try:
+                self.handle(now, *m)
+            except Exception as ex:                # one bad message must never stop the mix
+                print("ctl:", m, ex, file=sys.stderr, flush=True)
+        for di, d in enumerate(self.app.decks):   # the jog let go: the bend ends
+            if self.jog_t[di] and now - self.jog_t[di] > 0.08:
+                self.jog_t[di] = 0.0
+                if not d.nudge_sign:
+                    d.nudge = 0.0
+        if now - self.led_t > 1 / 15:
+            self.led_t = now
+            self.lights()
+
+    def pop(self, text, secs=0.8):
+        if time.monotonic() >= self.quiet:
+            self.app.pop(text, secs)
+
+    def handle(self, now, st, d1, d2):
+        """0.3.190: setting up or testing: to that page only; a learned map first; else the DDJ-SB2's own"""
+        if self.app.cl is not None:
+            self.app.cl_midi(st, d1, d2)
+            return
+        if self.lmap is not None:
+            self.learned(now, st, d1, d2)
+        elif self.ddj:
+            self.ddj_handle(now, st, d1, d2)
+
+    def learned(self, now, st, d1, d2):
+        """0.3.190: a learned control, sent on as the DDJ-SB2 message for its function"""
+        kind = st & 0xF0
+        if kind == 0x80:
+            kind, d2 = 0x90, 0
+        fid = self.lmap.get(cl_key(st, d1))
+        if fid is None:
+            return
+        _, _, fk, (ost, od1) = CL_BY_ID[fid]
+        mode, inv = self.lprof[fid][2], self.lprof[fid][3]
+        if fk == "b":
+            on = d2 > 0 if kind == 0x90 else d2 >= 64
+            if (ost & 0x0F) in (7, 8) and self.shift[(ost & 0x0F) - 7]:
+                od1 |= 0x08                         # SHIFT + pad
+            self.ddj_handle(now, ost, od1, 0x7F if on else 0)
+        elif fk == "a":
+            v = ((d2 << 7) | d1) / 16383.0 if kind == 0xE0 else d2 / 127.0
+            n = round((1.0 - v if inv else v) * 16383)
+            self.ddj_handle(now, ost, od1, n >> 7)
+            self.ddj_handle(now, ost, od1 + 0x20, n & 0x7F)
+        else:
+            dl = d2 - 64 if mode == "r64" else (d2 if d2 < 64 else d2 - 128)
+            dl = -dl if inv else dl
+            if dl:
+                self.ddj_handle(now, ost, od1, dl & 0x7F if od1 == 0x40 else max(1, min(127, 64 + dl)))
+
+    def ddj_handle(self, now, st, d1, d2):
+        app, kind, ch = self.app, st & 0xF0, st & 0x0F
+        if kind == 0x80:
+            kind, d2 = 0x90, 0
+        if kind == 0x90:
+            on = d2 > 0
+            if ch in (0, 1):
+                self.deck_button(ch, d1, on)
+            elif ch == 6:
+                self.mid_button(d1, on)
+            elif ch in (7, 8) and on:
+                self.pad(ch - 7, d1)
+            elif ch in (4, 5) and (0x47 <= d1 <= 0x49 or 0x63 <= d1 <= 0x65):
+                self.fx_button(ch - 4, (d1 - 0x47) % 0x1C + 1, on)
+        elif kind == 0xB0 and ch in (4, 5) and d1 & 0xCF in (0x06, 0x00):    # 0.3.186: 06/26 the knob, 00/20 with SHIFT
+            if d1 < 0x20:
+                self.msb[(ch, d1)] = d2
+            else:
+                v = ((self.msb.get((ch, d1 - 0x20), 0) << 7) | d2) / 16383.0
+                self.fx_knob(ch - 4, v, (d1 & 0x0F) == 0 or bool(d1 & 0x10) or self.shift[ch - 4])
+        elif kind == 0xB0:
+            if ch in (0, 1):
+                d = app.decks[ch]
+                if d1 in (0x21, 0x23):
+                    self.jog(ch, d2 - 64, d1 == 0x23)
+                elif d1 in CTL_14:
+                    self.msb[(ch, d1)] = d2
+                elif d1 - 0x20 in CTL_14:
+                    v = ((self.msb.get((ch, d1 - 0x20), d2) << 7) | d2) / 16383.0
+                    self.knob(ch, CTL_14[d1 - 0x20], v)
+            elif ch == 6:
+                if d1 in (0x17, 0x18, 0x1F):
+                    self.msb[(6, d1)] = d2
+                elif d1 in (0x37, 0x38, 0x3F):
+                    v = ((self.msb.get((6, d1 - 0x20), d2) << 7) | d2) / 16383.0
+                    if d1 == 0x3F:
+                        if abs(v - 0.5) < 0.01:
+                            v = 0.5
+                        if abs(app.eng.xf - v) > 1e-4:
+                            app.cancel_auto()
+                            app.eng.xf = v
+                            if time.monotonic() >= self.quiet:
+                                app.xf_pop()
+                    else:
+                        self.knob(d1 - 0x37, "filt", v)
+                elif d1 == 0x40:
+                    self.browse(d2 if d2 < 64 else d2 - 128)
+                elif d1 == 0x64:                    # 0.3.179: SHIFT + BROWSE turn: the master level
+                    n = d2 if d2 < 64 else d2 - 128
+                    for _ in range(min(4, abs(n))):
+                        app.mvol_step(1 if n > 0 else -1)
+
+    def deck_button(self, di, n, on):
+        app = self.app
+        d = app.decks[di]
+        if n == 0x3F:
+            self.shift[di] = on
+        elif n == 0x35:
+            self.touch[di] = on
+            if not on and not d.nudge_sign:
+                d.nudge = 0.0
+        elif n == 0x0C:
+            (app.cue_down if on else app.cue_up)(d)
+        elif not on:
+            return
+        elif n == 0x0B:
+            app.play(d)
+        elif n == 0x58:
+            app.do_sync(d)
+        elif n == 0x54:
+            if any(self.shift):                     # 0.3.180: SHIFT + CUE: the master in the phones
+                app.toggle_cue_mst()
+            else:
+                app.toggle_cue_deck(di)
+        elif n in CTL_PAD_MODES:
+            m = CTL_PAD_MODES[n]
+            self.pop(f"Pads {d.name}: {m}" + (" (not in ZeroJ)" if m == "SAMPLER" else ""), 1.0)
+
+    def mid_button(self, n, on=True):
+        app = self.app
+        shift = any(self.shift)
+        if n == 0x41:                               # BROWSE press: acts on release, unless turned (phones volume)
+            if on:
+                self.bdown, self.bturned, self.bt0 = True, False, time.monotonic()
+                return
+            was = getattr(self, "bdown", False) and not getattr(self, "bturned", False)
+            self.bdown = False
+            if not was:
+                return
+            if app.fxpick is not None:              # 0.3.188: the effect list: pick
+                app.fxpick_key("enter")
+            elif app.mode == "lib":
+                app.go_up() if shift else app.lib_key("enter")
+            elif app.mode == "mix":
+                app.mode = "lib"
+                app.list_dir()
+        elif n in (0x46, 0x47) and on:              # LOAD A / B
+            if app.mode == "lib":
+                app.lib_key("z" if n == 0x46 else "c")
+            else:
+                self.pop("Turn BROWSE to pick a track", 1.2)
+
+    def fx_button(self, di, kind, on=True):
+        """0.3.182: FX1 / FX2 button 1-3 on deck A / B (0.3.183: the effect set in menu FX buttons); the one that is on: off
+        0.3.188: one held and another pressed: the effect list for the held one"""
+        app = self.app
+        d = app.decks[di]
+        held = self.__dict__.setdefault("fx_held", ({}, {}))[di]     # button -> (effect, control set) before it
+        if not on:
+            held.pop(kind, None)
+            return
+        if app.fxpick is not None:
+            if kind in (1, 2):
+                app.fxpick_key("enter" if kind == 1 else "esc")
+            return
+        if held and kind not in held:
+            j = next(iter(held))                    # the button held first: its press is undone
+            d.c.fx, d.c.fx_p_on = held[j]
+            held.clear()
+            app.fxpick_open(di, j - 1)
+            return
+        held[kind] = (d.c.fx, d.c.fx_p_on)
+        kind = app.fx_buttons[kind - 1]
+        if not d.loaded:
+            self.pop(f"Deck {d.name}: load a track first", 1.0)
+            return
+        d.c.fx = 0 if d.c.fx == kind else kind
+        d.c.fx_p_on = 0                         # 0.3.185: a new effect starts at its own control's default
+        app.fx_last = di
+        self.pop(f"Effect {d.name}: {FX_NAMES[d.c.fx] or 'off'}", 1.0)
+
+    def fx_knob(self, di, v, shift=False):
+        """0.3.182: the FX knob: the effect's volume from the bottom up (0.3.185); with SHIFT its own control"""
+        d = self.app.decks[di]
+        v = max(0.0, min(1.0, v))
+        if not shift:
+            v = max(0.0, (v - FX_DEAD) / (1 - FX_DEAD))     # 0.3.186: a dead spot at the bottom
+            d.c.fx_k, d.c.fx_k_on = v, 1
+            return
+        d.c.fx_p, d.c.fx_p_on = v, 1
+        if not d.c.fx_k_on:
+            d.c.fx_k, d.c.fx_k_on = 1.0, 1      # the volume knob not reported yet: full
+        if d.c.fx:
+            self.pop(f"{FX_NAMES[d.c.fx]} {d.name}: {FX_CTRL[d.c.fx]} {round(v * 100)}%", 0.8)
+
+    def browse(self, delta):
+        app = self.app
+        if getattr(self, "bdown", False):           # 0.3.180: push + turn: the phones volume
+            self.bturned = True
+            for _ in range(min(4, abs(delta))):
+                app.pvol_step(1 if delta > 0 else -1)
+            return
+        if app.fxpick is not None:                  # 0.3.188: the effect list
+            if delta:
+                app.fxpick_key("down" if delta > 0 else "up", min(abs(delta), 8))
+            return
+        if app.mode == "mix":
+            app.mode = "lib"
+            app.list_dir()
+            return
+        if app.mode != "lib" or not delta:
+            return
+        k = "down" if delta > 0 else "up"
+        for _ in range(min(abs(delta), 8)):
+            app.lib_key(k)
+
+    def pad(self, di, n):
+        app = self.app
+        d = app.decks[di]
+        grp, shifted, j = n & 0x30, bool(n & 0x08), n & 0x03
+        if grp == 0x00:
+            app.hot_cue(d, j, clear=shifted)
+        elif grp in (0x10, 0x20):
+            if shifted:
+                if j in (1, 2):
+                    app.seek(d, -4 if j == 1 else 4)
+            elif j in (0, 3):
+                app.loop_toggle(d)
+            else:
+                app.loop_size(d, -1 if j == 1 else 1)
+        else:
+            self.pop("Sampler pads: not in ZeroJ", 1.0)
+
+    def knob(self, di, what, v):
+        app = self.app
+        d = app.decks[di]
+        if what == "tempo":
+            if d.sync and di != app.eng.master:
+                self.pop(f"SYNC on: tempo {d.name} follows the other deck", 1.0)
+                return
+            r = RANGES[app.range_i]
+            want = (0.5 - v) * 2 * r                # Pioneer: the far end is minus
+            if abs(want) < r * 0.004:
+                want = 0.0
+            if self.tset[di] is None or abs(d.tempo - self.tset[di]) > 1e-6:
+                self.taken[di] = False              # changed elsewhere (keys, auto match): pick it up again
+            if not self.taken[di]:
+                p = self.tprev[di]
+                if abs(want - d.tempo) <= max(0.05, r * 0.02) or (p is not None and (p - d.tempo) * (want - d.tempo) <= 0):
+                    self.taken[di] = True
+                else:
+                    self.tprev[di] = want
+                    self.pop(f"Tempo {d.name}: slider to {d.tempo:+.2f}% to pick it up", 1.0)
+                    return
+            self.tprev[di] = want
+            app.set_tempo(d, want)
+            self.tset[di] = d.tempo
+            self.pop(app.adj_text(di, "tempo"))
+            return
+        if what == "gain":
+            db = (v - 0.5) * 2 * GAIN_MAX
+            db = 0.0 if abs(db) < 0.3 else round(db * 10) / 10
+            MIX.deck_db[di] = db
+            app.cfg["gains"][di] = db
+            app.cfg_dirty = app.cfg_dirty or time.monotonic()
+            self.pop(app.adj_text(di, "gain"))
+            return
+        if what == "filt":
+            f = (v - 0.5) * 2
+            d.filt = 0.0 if abs(f) < 0.04 else float(max(-1.0, min(1.0, f)))
+            self.pop(app.adj_text(di, "filt"))
+            return
+        if what == "vol":
+            d.vol = float(v)
+            self.pop(app.adj_text(di, "vol"))
+            return
+        i = what                                    # EQ band
+        d.kill[i] = False
+        d.eq[i] = 0.5 if abs(v - 0.5) < 0.02 else float(v)
+        self.pop(app.adj_text(di, "eq", i))
+
+    def jog(self, di, delta, top):
+        """the side ring bends a playing deck; the top, touched, bends harder; paused, either searches.
+        SHIFT + jog skips whole beats (the mix stays in phase)"""
+        app = self.app
+        d = app.decks[di]
+        if not d.loaded or not delta:
+            return
+        if self.shift[di]:
+            self.seek_acc[di] += delta
+            beats = int(self.seek_acc[di] / 12)
+            if beats:
+                self.seek_acc[di] -= beats * 12
+                app.seek(d, beats)
+            return
+        if d.playing:
+            k = 0.03 if top and self.touch[di] else 0.01
+            d.nudge = float(max(-0.5, min(0.5, delta * k)))
+            self.jog_t[di] = time.monotonic()
+            return
+        base = d.jump if d.c.jump_req else d.pos
+        step = SR * (0.004 if top and self.touch[di] else 0.002)
+        d.end = False
+        d.jump = max(0.0, min(d.n - 1.0, base + delta * step))
+        d.c.blip = BLIP
+
+    # -- output
+    def led(self, st, d1, on):
+        if self.lmap is not None:                   # 0.3.190
+            t = self.lled.get((st, d1))
+            if t is None:
+                return
+            st, d1 = t
+        elif not self.ddj:
+            return
+        v = 0x7F if on else 0
+        if self.leds.get((st, d1)) != v:
+            self.leds[(st, d1)] = v
+            self.send(st, d1, v)
+
+    def lights(self):
+        for di, d in enumerate(self.app.decks):
+            self.led(0x90 + di, 0x0B, d.playing)
+            self.led(0x90 + di, 0x0C, d.loaded and (d.preview or not d.playing))
+            self.led(0x90 + di, 0x58, d.sync)
+            self.led(0x90 + di, 0x54, d.pfl)
+            for j in range(3):                      # 0.3.182: the FX buttons show the effect
+                self.led(0x94 + di, 0x47 + j, d.loaded and d.c.fx == self.app.fx_buttons[j])
+            for j in range(4):
+                lit = d.loaded and d.hot[j] is not None
+                self.led(0x97 + di, j, lit)
+                self.led(0x97 + di, 0x08 + j, lit)
+            for g in (0x10, 0x20):
+                self.led(0x97 + di, g, bool(d.loaded and d.loop))
+                self.led(0x97 + di, g + 3, bool(d.loaded and d.loop))
+            lv = int(max(0.0, min(1.0, float(d.level))) * 117) if d.playing or d.preview else 0
+            if self.ddj and self.lmap is None and self.leds.get((0xB0 + di, 2)) != lv:
+                self.leds[(0xB0 + di, 2)] = lv
+                self.send(0xB0 + di, 2, lv)
 
 
 class App:
@@ -5682,6 +6417,8 @@ class App:
         script = os.environ.get("CZDJ_SCRIPT")
         self.keys = ScriptKeys(script, self.screen) if script else EvKeys()
         self.keys.app = self
+        self.ctl = Ctl(self)                 # 0.3.176: a DJ controller
+        self.keys.wake = self.ctl            # its MIDI wakes the key wait
         self.splash(0.3)                 # 0.3.136
         self.down = {}                   # key -> press time
         self.cfg["bt_radio"] = {}        # 0.3.161: old per-output radio choices are dropped
@@ -5697,6 +6434,7 @@ class App:
         stale_temps()
         self.name_key = None                     # Audio outputs > Rename: the output being named
         self.km_ui, self.km_i, self.km_wait = False, 0, False
+        self.cl = None                           # 0.3.190: Set up / Test controller / Edit mapping page
         self.fx_keys = set()             # Del / 0 pressed while a control was active or its key is held
         self.tap_t = {}                  # key -> last tap time (double-tap: EQ kill, filter centre)
         self.mode = "mix"
@@ -5720,6 +6458,7 @@ class App:
         self.vid = VidRec()
         self.popup = None                        # 0.3.101 finished / failed save dialog
         self.quit_ask = None                     # quit while saving / playing: None, 0 = keep open, 1 = quit
+        self.fxpick = None                       # 0.3.188: the effect list: [deck, FX button, effect]
         self.rec_view = False                    # library > Recordings
         self.tags = {}                           # 0.3.114: key -> what to copy to the card
         self.card_copy = None                    # the CardCopy that runs
@@ -5732,6 +6471,13 @@ class App:
             self.rec_start_i = int(self.cfg.get("rec_start", 0)) % len(REC_STARTS)
         except (TypeError, ValueError):
             self.rec_start_i = 0
+        try:                                     # 0.3.183: the effect on each controller FX button
+            self.cfg.pop("fx_buttons", None)     # 0.3.184: new defaults, new key
+            fb = [int(v) for v in self.cfg.get("fx_btn", FXB_DEF)]
+            assert len(fb) == 3 and all(1 <= v < len(FX_NAMES) for v in fb)
+        except (TypeError, ValueError, AssertionError):
+            fb = list(FXB_DEF)
+        self.fx_buttons = fb
         self.rec_arm = None                      # None or {"kind", "mode", "at", "src", "warm"}
         self.xf_jumped = {}              # v / b -> press time of a Shift jump
         self.auto = None                 # auto mix in progress (a dict, see auto_mix)
@@ -5837,7 +6583,7 @@ class App:
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud,
-                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
+                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
         try:
@@ -6969,7 +7715,7 @@ class App:
         """0.3.107: hand the engine a deck's audio in one C call. The caller keeps the old mapping alive until
         this returns, and closes the old fd after it"""
         if reset:                                    # 0.3.135: a new track starts with no effect
-            d.c.fx = d.c.fx_dir = 0
+            d.c.fx = d.c.fx_dir = d.c.fx_p_on = 0    # 0.3.184: the knob stays where it is
         ptr = None if pcm is None else pcm.ctypes.data
         if isinstance(self.eng.lock, _CLock) and hasattr(LIB, "djeng_swap"):
             bg = None if grid is None else (C.c_double * 2)(*grid)
@@ -7557,6 +8303,30 @@ class App:
         if what != "loop":
             self.pop(self.adj_text(di, what, i), 0.8)
 
+    def fxpick_open(self, di, j):
+        """0.3.188: two FX buttons held: all the effects, for FX button j + 1"""
+        self.fxpick = [di, j, self.fx_buttons[j]]
+
+    def fxpick_key(self, k, steps=1):
+        p = self.fxpick
+        if p is None:
+            return
+        n = len(FX_NAMES) - 1
+        if k in ("up", "down"):
+            p[2] = (p[2] - 1 + (steps if k == "down" else -steps)) % n + 1
+        elif k == "enter":
+            di, j, v = p
+            self.fxpick = None
+            self.fx_buttons[j] = v
+            self.cfg["fx_btn"] = list(self.fx_buttons)
+            d = self.decks[di]
+            if d.loaded:                             # on, as a press of that button
+                d.c.fx, d.c.fx_p_on = v, 0
+                self.fx_last = di
+            self.pop(f"FX button {j + 1}: {FX_NAMES[v]}", 1.2)
+        elif k == "esc":
+            self.fxpick = None
+
     def fx_cycle(self, di):
         """0.3.135: Shift+5 / 6: off, JET, ZIP, WAH"""
         d = self.decks[di]
@@ -7756,6 +8526,17 @@ class App:
             if v:
                 self.edit_key(k)
             return
+        if self.fxpick is not None:                  # 0.3.188: the effect list
+            if v:
+                if k in ("up", "down"):
+                    self.fxpick_key(k)
+                elif k in ("left", "right"):
+                    self.fxpick_key("up" if k == "left" else "down", 5)
+                elif k in ("enter", "space"):
+                    self.fxpick_key("enter")
+                elif k in ("esc", "tab", "backspace"):
+                    self.fxpick_key("esc")
+            return
         if self.quit_ask is not None:
             if v:
                 if k in ("left", "up", "z", "f"):
@@ -7815,6 +8596,7 @@ class App:
                 if r == "fx":
                     self.fx_swp.add(k)
                     d = self.decks[self.fx_target()]
+                    d.c.fx_k_on = 0                        # 0.3.184: the keys take over from the knob
                     self.pop(f"{FX_NAMES[d.c.fx]} {d.name} sweep {'up' if k == 'backspace' else 'down'}", 0.8)
                     self.fx_dirs()
                 elif r:
@@ -8283,6 +9065,194 @@ class App:
         elif k in ("esc", "tab", "backspace"):
             self.km_ui = False
 
+    def cl_open(self, ui):
+        """0.3.190: Set up controller (a new map, learned one control at a time), Test controller, Edit mapping"""
+        c = self.ctl
+        if c.fd < 0 or not c.card:
+            self.toast("Plug in a controller first (USB)", 2.0)
+            return
+        self.cl = {"ui": ui, "i": 0, "top": 0, "wait": ui == "setup", "t": 0.0, "log": [], "ign": set(),
+                   "map": {} if ui == "setup" else {k: list(v) for k, v in (c.lprof or {}).items()}}
+
+    def cl_save(self):
+        cl, c = self.cl, self.ctl
+        if not c.card:
+            return
+        prof = self.cfg.setdefault("ctl_prof", {})
+        if cl["map"]:
+            prof[c.card[1]] = {k: list(v) for k, v in cl["map"].items()}
+        else:
+            prof.pop(c.card[1], None)
+        self.cfg_dirty = time.monotonic()
+        c.load_prof()
+
+    def cl_midi(self, st, d1, d2):
+        """0.3.190: (from Ctl.handle) a message while one of the controller pages is open"""
+        cl, kind = self.cl, st & 0xF0
+        if kind == 0x80:
+            kind, d2 = 0x90, 0
+        key = cl_key(st, d1)
+        if cl["ui"] == "test":
+            c = self.ctl
+            if kind == 0xB0 and (key[0], key[1] - 0x20) in (c.lmap or {}):
+                return                              # the low half of a 14-bit control: not shown
+            fid = (c.lmap or {}).get(key)
+            what = CL_BY_ID[fid][1] if fid else "built-in map" if c.ddj and c.lmap is None else "-"
+            line = (cl_text(st, d1, d2), what)
+            if cl["log"] and cl["log"][-1][1] == what and kind != 0x90:
+                cl["log"][-1] = line                # a knob turning: one line
+            else:
+                cl["log"] = (cl["log"] + [line])[-7:]
+            return
+        if not cl["wait"] or cl["i"] < (cl["ui"] == "edit"):
+            return
+        now = time.monotonic()
+        if now < cl["t"] or (cl["ui"] == "setup" and key in cl["ign"]):
+            return
+        f = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")]
+        mode = None
+        if f[2] == "b":
+            mode = "n" if kind == 0x90 and d2 > 0 else "c" if kind == 0xB0 and d2 == 127 else None
+        elif f[2] == "a":
+            mode = "a" if kind == 0xB0 else "p" if kind == 0xE0 else None
+        elif kind == 0xB0 and d2 not in (0, 64):
+            mode = "r64" if 32 < d2 < 96 else "r2"
+        if mode is None:
+            return
+        m = cl["map"]
+        for k2 in [k2 for k2, v in m.items() if cl_key(v[0], v[1]) == key]:
+            del m[k2]                               # one control, one job
+        m[f[0]] = [key[0], key[1], mode, 0]
+        cl["ign"].update({key, (key[0], key[1] + 0x20)})
+        cl["t"] = now + 0.5
+        if cl["ui"] == "edit":
+            cl["wait"] = False
+            self.cl_save()
+            self.toast(f"{f[1]}: {cl_text(*key)}", 1.2)
+            return
+        cl["i"] += 1
+        if cl["i"] >= len(CL_FUNCS):
+            self.cl_done()
+
+    def cl_done(self):
+        cl = self.cl
+        if cl["map"]:
+            self.cl_save()
+            self.toast(f"Controller saved: {len(cl['map'])} of {len(CL_FUNCS)} controls. Try them here", 3.0)
+            self.cl = {"ui": "test", "i": 0, "top": 0, "wait": False, "t": 0.0, "log": [], "ign": set(),
+                       "map": cl["map"]}
+        else:
+            self.cl = None
+
+    def cl_key(self, k):
+        cl = self.cl
+        ui = cl["ui"]
+        back = k in ("esc", "tab", "backspace")
+        if ui == "setup":
+            if back:
+                self.cl_done()
+            elif k in ("right", "c", "enter", "space"):
+                cl["i"] += 1                        # skip: the controller has none
+                if cl["i"] >= len(CL_FUNCS):
+                    self.cl_done()
+            elif k in ("left", "z"):
+                cl["i"] = max(0, cl["i"] - 1)
+                cl["ign"].discard(cl_key(*cl["map"].get(CL_FUNCS[cl["i"]][0], [0, 0])[:2]))
+            return
+        if ui == "test":
+            if back or k in ("enter", "space"):
+                self.cl = None
+            return
+        n = len(CL_FUNCS) + 1                       # edit: row 0: the built-in map / forget
+        if cl["wait"]:
+            if back or k in ("enter", "space"):
+                cl["wait"] = False
+            return
+        if k in ("up", "f"):
+            cl["i"] = (cl["i"] - 1) % n
+        elif k in ("down", "x"):
+            cl["i"] = (cl["i"] + 1) % n
+        elif back:
+            self.cl = None
+        elif k in ("enter", "space"):
+            if cl["i"]:
+                cl["wait"], cl["t"] = True, 0.0
+            else:
+                cl["map"] = {}
+                self.cl_save()
+                self.toast("DDJ-SB2: its built-in map" if self.ctl.ddj else "Controller forgotten", 1.6)
+        elif cl["i"] and k in ("left", "z", "right", "c"):
+            fid = CL_FUNCS[cl["i"] - 1][0]
+            if fid not in cl["map"]:
+                return
+            if k in ("left", "z"):
+                del cl["map"][fid]
+            elif CL_BY_ID[fid][2] in ("a", "r"):
+                cl["map"][fid][3] ^= 1
+            self.cl_save()
+
+    def draw_cl(self, dr):
+        """0.3.190: the controller pages: the list of controls (setup, edit) or the messages (test)"""
+        def lcd(x, y, t, col, cols):
+            dm_text(dr, x, y, t[:cols], cols, col)
+
+        cl, c = self.cl, self.ctl
+        ui = cl["ui"]
+        dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
+        dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
+        lcd(4, 3, {"setup": "SET UP CONTROLLER", "test": "TEST CONTROLLER", "edit": "EDIT MAPPING"}[ui], DECK_COL[0], 17)
+        name = c.cname if c.fd >= 0 else "unplugged"
+        lcd(W - 3 - min(len(name), 14) * 6, 3, name, DIM, 14)
+        y = H - 24
+        if ui == "test":
+            if not cl["log"]:
+                lcd(4, 30, "Press or move a control", TXT, 52)
+            for r, (t, what) in enumerate(cl["log"]):
+                yy = 18 + r * 17
+                last = r == len(cl["log"]) - 1
+                lcd(4, yy + 3, t, (255, 255, 255) if last else DIM, 17)
+                lcd(112, yy + 3, what, CUE_COL if last and what != "-" else DIM, 34)
+            dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+            lcd(4, y + 2, "Nothing acts on this page", TXT, 52)
+            lcd(4, y + 13, "esc back", DIM, 52)
+            return
+        edit = ui == "edit"
+        n, rows = len(CL_FUNCS) + edit, 8
+        cur = cl["i"]
+        top = max(0, min(cur - rows // 2, n - rows))
+        for r in range(rows):
+            i, yy = top + r, 16 + r * 16
+            if i >= n:
+                break
+            sel = i == cur
+            if sel:
+                dr.rectangle((0, yy, W - 1, yy + 15), fill=(36, 52, 86))
+            col = (255, 255, 255) if sel else (170, 200, 225)
+            if edit and not i:
+                lcd(4, yy + 3, "Use the built-in map" if c.ddj else "Forget this controller", col, 30)
+                continue
+            fid, label, fk, _ = CL_FUNCS[i - edit]
+            v = cl["map"].get(fid)
+            if sel and cl["wait"]:
+                t, tc = {"b": "press it", "a": "move it", "r": "turn it"}[fk], CUE_COL
+            elif v:
+                t, tc = cl_text(v[0], v[1]) + (" inv" if v[3] else ""), (255, 255, 255)
+            else:
+                t, tc = ("built in" if c.ddj and edit and not cl["map"] else "-"), DIM
+            lcd(4, yy + 3, label, col, 20)
+            lcd(W - 3 - len(t[:16]) * 6, yy + 3, t, tc, 16)
+        pos = f"{cur + 1 - edit}/{len(CL_FUNCS)}" if cur >= edit else ""
+        dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+        if ui == "setup":
+            lcd(4, y + 2, f"{pos}  press, move or turn it", TXT, 52)
+            lcd(4, y + 13, "c skip  z back  esc save + stop", DIM, 52)
+        elif cl["wait"]:
+            lcd(4, y + 2, "Press, move or turn the control", TXT, 52)
+            lcd(4, y + 13, "esc cancels", DIM, 52)
+        else:
+            lcd(4, y + 2, "enter learn  z clear  c invert", TXT, 52)
+            lcd(4, y + 13, f"esc back  {pos}", DIM, 52)
+
     def draw_km(self, dr):
         def lcd(x, y, t, col, cols):
             dm_text(dr, x, y, t[:cols], cols, col)
@@ -8316,6 +9286,9 @@ class App:
         lcd(4, y + 13, "esc cancels" if self.km_wait else "keys swap places  esc back", DIM, 52)
 
     def menu_key(self, k):
+        if self.cl is not None:
+            self.cl_key(k)
+            return
         if self.km_ui:
             self.km_key(k)
             return
@@ -8396,6 +9369,22 @@ class App:
                 self.aud_refresh()
             elif m == "Resume":
                 self.mode = "mix"
+            elif m == "Controller sound":            # 0.3.190
+                cur = self.ctl.sound()
+                v = CL_SOUND[(CL_SOUND.index(cur) + (-1 if k in ("left", "z") else 1)) % len(CL_SOUND)]
+                self.cfg["ctl_sound"] = v
+                self.cfg_dirty = time.monotonic()
+                self.ctl.sound_set(v)
+                self.toast({"auto": "Sound goes to the controller when it is plugged in",
+                            "manual": "Controller outputs in Audio outputs; nothing switches",
+                            "off": "Sound stays on the Cardputer"}[v], 2.5)
+            elif m in ("Set up controller", "Test controller", "Edit mapping"):
+                self.cl_open({"Set up controller": "setup", "Test controller": "test", "Edit mapping": "edit"}[m])
+            elif m in FXB_ITEMS:
+                j, n = FXB_ITEMS.index(m), len(FX_NAMES) - 1
+                self.fx_buttons[j] = (self.fx_buttons[j] - 1 + (-1 if k in ("left", "z") else 1)) % n + 1
+                self.cfg["fx_btn"] = list(self.fx_buttons)
+                self.cfg_dirty = time.monotonic()
             elif m == "Phones cue":
                 self.phones_cue_step(-1 if k in ("left", "z") else 1)
             elif m == "Phones volume":
@@ -10232,6 +11221,14 @@ class App:
             return "Off (Bluetooth)"
         if m == "Phones cue":
             return self.cue_label()
+        if m in FXB_ITEMS:
+            return FX_NAMES[self.fx_buttons[FXB_ITEMS.index(m)]]
+        if m == "Controller sound":
+            return CL_SOUND_LABELS[self.ctl.sound()]
+        if m in ("Set up controller", "Test controller", "Edit mapping"):
+            if self.ctl.fd < 0:
+                return "none"
+            return self.ctl.cname + (" (learned)" if self.ctl.lmap is not None else "")
         if m == "Phones volume":
             return f"{round(MIX.pvol * 100)}%"
         if m == "BT volume":
@@ -10989,7 +11986,7 @@ class App:
 
     def jog_covered(self):
         """something can lie over the jogs or the titles"""
-        return bool(self.popup is not None or self.quit_ask is not None or self.rec_arm is not None or
+        return bool(self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or
                     self.vid.saving or (self.edit is not None and self.edit[0] == "MixName"))
 
     def jog_free(self):
@@ -12020,6 +13017,23 @@ class App:
             foot = "type, enter to keep, esc to cancel"
         lcd(115, foot, DIM)
 
+    def draw_fxpick(self, dr):
+        """0.3.188: the effect list for an FX button, five lines, the choice in the middle"""
+        di, j, v = self.fxpick
+        n = len(FX_NAMES) - 1
+        dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
+
+        def lcd(y, t, col):
+            t = t[:38]
+            dm_text(dr, (W - len(t) * 6 + 1) // 2, y, t, len(t), col)
+
+        lcd(45, f"FX BUTTON {j + 1}  DECK {self.decks[di].name}", (255, 180, 40))
+        for r in range(-2, 3):
+            e = (v - 1 + r) % n + 1
+            t = f"{e:2d} {FX_NAMES[e]}"
+            lcd(59 + (r + 2) * 11, f"> {t} <" if r == 0 else t, (255, 255, 255) if r == 0 else DIM)
+        lcd(116, "BROWSE turn  FX1 pick  FX2 back", DIM)
+
     def draw_quit_ask(self, dr):
         dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
         head, why = ("QUIT WHILE SAVING?", "The mix is still being written.") if self.vid.saving else             ("QUIT WHILE PLAYING?", "Music will stop.")
@@ -12069,6 +13083,8 @@ class App:
             self.draw_rec_arm(dr)
         if self.quit_ask is not None:
             self.draw_quit_ask(dr)
+        elif self.fxpick is not None:
+            self.draw_fxpick(dr)
         elif self.popup is not None or (self.edit is not None and self.edit[0] == "MixName"):
             self.draw_popup(dr)
         return dr.frame()
@@ -12121,6 +13137,9 @@ class App:
             self.draw_ask(dr)
 
     def draw_menu_page(self, dr):
+        if self.cl is not None:
+            self.draw_cl(dr)
+            return
         if self.km_ui:
             self.draw_km(dr)
             return
@@ -12246,6 +13265,14 @@ class App:
                      " - waits while decks play"
             if self.menu[self.menu_i] == "Remap keys":
                 s2 = "enter: choose which key does what on the mixer"
+            if self.menu[self.menu_i] == "Controller sound":
+                s2 = "Auto: switch when plugged in  Manual: choose"
+            if self.menu[self.menu_i] == "Set up controller":
+                s2 = "enter: learn each control, one by one"
+            if self.menu[self.menu_i] == "Test controller":
+                s2 = "enter: see what each control sends"
+            if self.menu[self.menu_i] == "Edit mapping":
+                s2 = "enter: learn one again, clear, invert"
             if self.menu[self.menu_i] == "Auto mix":
                 s2 = "enter: the presets that space uses"
             if self.menu[self.menu_i] == "BT adaptor":
@@ -12609,7 +13636,7 @@ class App:
         if sc is None:
             return
         show = self.mode == "mix" and bool(self.view) and (not self.rec.active or self.vid.active)    # REC label on a lane
-        if self.popup is not None or self.quit_ask is not None or self.rec_arm is not None or self.vid.saving:
+        if self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or self.vid.saving:
             show = False                        # a dialog or banner can cover the lane
         if self.toast_msg and time.monotonic() < self.toast_t + 0.1:
             show = show and self.TWY + self.WH <= 44                             # a toast starts at row 44
@@ -12669,6 +13696,7 @@ class App:
                 if self.video_play is None:
                     fr = self.draw_lib() if self.mode == "lib" else self.draw_mix()
                     if self.vid.saving or self.popup is not None or self.quit_ask is not None or \
+                            self.fxpick is not None or \
                             self.rec_arm is not None or \
                             (self.edit is not None and self.edit[0] == "MixName"):
                         fr = self.overlay_frame(fr)
@@ -12693,6 +13721,7 @@ class App:
                     self.fps_late += 1
                 for k, v in self.keys.poll(max(0.001, due - now)):
                     self.key(k, v)
+                self.ctl.tick(time.monotonic())
                 now = time.monotonic()
                 self.held(now - last)
                 last = now
@@ -12766,6 +13795,7 @@ class App:
                 self.bt_unpin()
             if self.spk is not None:
                 self.spk.close()
+            self.ctl.close()
             self.eng.close()
             self.keys.close()
             self.screen.close()

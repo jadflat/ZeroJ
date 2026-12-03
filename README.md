@@ -1,4 +1,4 @@
-# ZeroJ 0.6.27
+# ZeroJ 0.6.42
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -45,16 +45,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.6.27_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.6.42_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.6.27_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.6.42_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.6.27_arm64.deb
+   sudo apt install ./cz-dj_0.6.42_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -162,6 +162,110 @@ scroll; the second picture shows the end.
 <tr><td align="center"><img src="docs/help-7.png" alt="Menu" width="420"><br><sub>Menu</sub></td><td align="center"><img src="docs/help-7-end.png" alt="Menu (end)" width="420"><br><sub>Menu (end)</sub></td></tr>
 <tr><td align="center"><img src="docs/help-8.png" alt="USB drives" width="420"><br><sub>USB drives</sub></td></tr>
 </table>
+
+## DJ controller (Pioneer DDJ-SB2)
+
+Plug a DDJ-SB2 into the USB port: ZeroJ finds it within a second. It works the decks, mixer and
+pads, and its sound card: when it is plugged in, the master plays from the controller's MASTER out and
+the phones from its headphone socket (its MASTER LEVEL and HEADPHONES LEVEL knobs set them). Unplug it
+and the outputs chosen before come back. Menu **Controller > Controller sound** chooses this: **Auto**
+(as above), **Manual** (the controller's Master and Phones are in **Audio outputs** to choose; nothing
+switches by itself) or **Off** (the sound stays on the Cardputer).
+
+| Control | Does |
+|---|---|
+| PLAY, CUE, SYNC | As on the keyboard |
+| Jog side | Bend a playing deck; search a paused one |
+| Jog top, touched | Bend harder; search a paused one |
+| SHIFT + jog | Skip whole beats |
+| TEMPO | Tempo (picks up once it reaches the deck's tempo) |
+| Faders, TRIM, EQ, FILTER, crossfader | As on screen |
+| Headphone CUE | That deck in the phones (SHIFT: the master in the phones) |
+| Pads, HOT CUE mode | Set / jump to hot cues A-D; SHIFT + pad clears |
+| Pads, AUTO or MANUAL LOOP mode | Loop on/off, half, double; SHIFT: back / forward 4 beats |
+| BROWSE turn / press | Open the library, move, open a folder (SHIFT: back) |
+| SHIFT + BROWSE turn | Master level (the controller's MASTER LEVEL knob only works on its own outputs) |
+| Push + turn BROWSE | Phones volume |
+| Hold BROWSE | Leave the library |
+| FX1 / FX2 buttons 1, 2, 3 | The effect set in menu **Controller** on deck A / B (press the lit one again: off) |
+| FX1 / FX2 knob | The effect's volume: the bottom 5% is off, turned up more |
+| SHIFT + FX1 / FX2 knob | The effect's own control (below); a new effect starts at its default |
+| LOAD | Load the selected track on that deck |
+
+Menu **Controller > FX button 1-3** sets which effect each button gives (z / c to change; saved). Defaults: JET, CRUSH, ALIEN.
+Or on the controller: hold an FX button and press another one on the same deck. The list of all 50 effects opens for the button you held: turn BROWSE to choose, FX button 1 (or BROWSE press) picks it and switches it on, FX button 2 backs out.
+
+| Effect | What it does | SHIFT + knob |
+|---|---|---|
+| JET | Jet flanger sweeping by itself | Feedback |
+| ZIP | Slows the record down (volume = how far) | Slower or faster |
+| WAH | Resonant filter | Low-pass (down) or high-pass (up) |
+| ECHO | 3/4-beat echo; off: it rings out | Feedback |
+| CRUSH | Fewer bits, lower sample rate | How hard |
+| TRANS | Cuts the sound on the beat | 1/2 to 1/16 beat |
+| PHASER | Four-stage phaser sweeping by itself | Feedback |
+| ROLL | Repeats the part from when it went on (or the knob came up) | 1/16 to 1 beat |
+| ALIEN | Ring modulator, a sci-fi voice | Pitch |
+| FILTER | Gentle filter | Low-pass (down) or high-pass (up) |
+| DELAY | Beat delay, a few repeats; off: it rings out | 1/4, 1/2, 3/4, 1 or 2 beats |
+| DUB ECHO | 3/4-beat echo, darker each repeat | Feedback |
+| SPIRAL | Short repeats building up | 1/16 to 1/2 beat |
+| REVERB | Reverb; off: it rings out | Room size |
+| FLANGER | Flanger swept on the beat | Cycle: 1 to 16 beats |
+| NOISE | Filtered white noise | Tone |
+| PITCH | Pitch shift | -1 to +1 octave (default +6 semitones) |
+| ROBOT | Ringing metal voice | Pitch |
+| BRAKE | The record slows to a stop (the deck plays on underneath) | 0.3 to 3 s |
+| BACKSPIN | The record is thrown back and runs down | How long |
+| REV ROLL | ROLL played backwards | 1/16 to 1 beat |
+| HPF ECHO | Echo, thinner each repeat; rings out | Cutoff |
+| LPF ECHO | Echo, darker each repeat; rings out | Cutoff |
+| CRUSH ECHO | Echo, more crushed each repeat; rings out | How hard |
+| PING PONG | Echo bouncing left and right; rings out | 1/4 to 1 beat |
+| TAPE ECHO | Tape echo: wobbly, warm; rings out | Feedback |
+| UP ECHO | Each repeat higher; rings out | 1 to 12 semitones |
+| DOWN ECHO | Each repeat lower; rings out | 1 to 12 semitones |
+| REV DELAY | Repeats come back reversed; rings out | 1/2, 1 or 2 beats |
+| TREMOLO | Level pulsing on the beat | 4 to 1/4 beat |
+| AUTOPAN | Sound moving left and right on the beat | 4 to 1/4 beat |
+| FILTER LFO | Low-pass sweeping on the beat | 4 to 1/4 beat |
+| NOISE LFO | Noise sweeping on the beat | 4 to 1/4 beat |
+| CHORUS | Thick, doubled sound | Depth |
+| DISTORTION | Overdrive | Drive |
+| GATE COMP | Down: gate (quiet parts cut); up: compressor | Gate or compression |
+| SPACE | Big room; rings out | Darker (down) or thinner (up) |
+| SWEEP | Down: gate; up: band-pass | Gate or band |
+| REVERB UP | Reverb shimmering an octave up; rings out | Shimmer |
+| REVERB DOWN | Reverb an octave down; rings out | Shimmer |
+| SPIRAL UP | SPIRAL, each repeat higher; rings out | 1/16 to 1/2 beat |
+| SPIRAL DOWN | SPIRAL, each repeat lower; rings out | 1/16 to 1/2 beat |
+| MOBIUS SAW | Flanger rising for ever | 16 to 1 beat a sweep |
+| MOBIUS TRI | Flanger rising, then falling | 16 to 1 beat a sweep |
+| ENIGMA JET | JET with an octave-up copy | Feedback |
+| MT DELAY | Taps at 1/4, 1/2, 3/4 and 1 beat; rings out | Feedback |
+| SLICER | The 2 beats from when it went on, cut in 8 and reordered | Pattern (5) |
+| REV GRAIN | The sound reversed in pieces | 1/8 to 1 beat |
+| FORMANT | Vowel filter, a talking sound | A, E, I, O, U |
+| RISER | Thins the bass and sweeps noise up over 1 to 8 bars | 1, 2, 4 or 8 bars |
+
+The sampler pads and the MASTER LEVEL, PHONES LEVEL and headphone MIX knobs are not used (they send
+nothing to ZeroJ).
+
+## Other controllers
+
+Any class-compliant USB MIDI DJ controller can be taught. Plug it in, then menu **Controller**:
+
+- **Set up controller**: ZeroJ asks for each control in turn (PLAY, CUE, SYNC, SHIFT, headphone CUE, jog,
+  jog touch, volume, EQ, gain, tempo, filter, FX buttons and knob, hot cues, loop buttons for each deck;
+  then crossfader, BROWSE and LOAD). Press, move or turn it. c skips one the controller hasn't got,
+  z goes back, esc saves what was learned and stops.
+- **Test controller**: shows what each control sends and the job it has. Nothing acts on this page.
+- **Edit mapping**: enter learns one control again, z clears it, c turns a knob, fader or jog the
+  other way. The top line forgets the controller (on a DDJ-SB2: back to its built-in map).
+
+A learned controller does everything listed for the DDJ-SB2 above, and its buttons light where they
+light from the same note. Its sound card is used as the DDJ-SB2's is: with 4 channels, master on 1/2
+and phones on 3/4; with 2, the master only.
 
 ## Speaker and headphones
 

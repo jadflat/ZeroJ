@@ -64,6 +64,10 @@ typedef struct {
     int32_t fx, fx_dir;                         /* 0.3.135, set by the UI: effect 0 off, 1 JET, 2 ZIP, 3 WAH;
                                                    sweep key held: -1 / 0 / +1 */
     float fx_pos;                               /* written by the engine: the effect's control, -1..1 */
+    int32_t fx_k_on;                            /* 0.3.182, set by the UI: a controller knob holds the control */
+    float fx_k;                                 /*   at fx_k (0.3.185: the effect's volume, 0..1) */
+    int32_t fx_p_on;                            /* 0.3.185, set by the UI: SHIFT + the knob set the effect's control */
+    float fx_p;                                 /*   to fx_p (0..1); else each effect's default */
 } DjDeck;
 
 typedef struct {
@@ -94,6 +98,59 @@ typedef struct { float z1, z2; } St;
 #define FX_JET 1
 #define FX_ZIP 2
 #define FX_WAH 3
+#define FX_ECHO 4                               /* 0.3.183 */
+#define FX_CRUSH 5
+#define FX_TRANS 6
+#define FX_PHASER 7
+#define FX_ROLL 8
+#define FX_ALIEN 9                              /* 0.3.184 */
+#define FX_FILTER 10                            /* 0.3.185 */
+#define FX_DELAY 11
+#define FX_DUB 12
+#define FX_SPIRAL 13
+#define FX_REVERB 14
+#define FX_FLANGER 15
+#define FX_NOISE 16
+#define FX_PITCH 17
+#define FX_ROBOT 18
+/* 0.3.187 */
+#define FX_BRAKE 19
+#define FX_BACKSPIN 20
+#define FX_REVROLL 21
+#define FX_HPECHO 22
+#define FX_LPECHO 23
+#define FX_CRECHO 24
+#define FX_PING 25
+#define FX_TAPE 26
+#define FX_UPECHO 27
+#define FX_DNECHO 28
+#define FX_REVDLY 29
+#define FX_TREM 30
+#define FX_PAN 31
+#define FX_FLFO 32
+#define FX_NLFO 33
+#define FX_CHORUS 34
+#define FX_DIST 35
+#define FX_GATECOMP 36
+#define FX_SPACE 37
+#define FX_SWEEP 38
+#define FX_RVUP 39
+#define FX_RVDN 40
+#define FX_SPUP 41
+#define FX_SPDN 42
+#define FX_MOBS 43
+#define FX_MOBT 44
+#define FX_ENIGMA 45
+#define FX_MT 46
+#define FX_SLICER 47
+#define FX_RGRAIN 48
+#define FX_FORMANT 49
+#define FX_RISER 50
+#define FX_LAST 50
+/* the control's default (0..1) when SHIFT + the knob haven't set it */
+static const float fx_def[FX_LAST + 1] = { 0, 0.4f, 0, 0.25f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f,
+                                           0.25f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.75f, 0.5f,
+                                           0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.75f, 0.5f, 0.75f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.4f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
 #define FX_XF 1200.0f                           /* on / off crossfade, output frames (25 ms) */
 #define JBUF 512                                /* flanger delay line (3 ms = 144 frames) */
 #define ZMAX 44100.0                            /* ZIP: the read head strays at most 1 s from pos */
@@ -107,6 +164,16 @@ typedef struct {
     float wc, ww[2], wz[2][2][2];               /* WAH: smoothed control, weights, [lp/hp][channel] states */
     double zo;                                  /* ZIP: read offset from pos, track frames */
     float sp, wob;                              /* ZIP: smoothed speed ratio, last wander offset */
+    int32_t lr, lw, rp, hc;                     /* 0.3.183 ECHO / ROLL: buffer ready, write, ROLL read; CRUSH hold */
+    float el, ee, tl;                           /* ECHO: smoothed delay, last block's peak, ring-out time */
+    float hv[2], tg, pz[2][4], pfb[2];          /* CRUSH held value; TRANS gate; PHASER all-pass states, feedback */
+    double tb;                                  /* TRANS: beat count without a grid */
+    float amt, a0, rph;                         /* 0.3.184 the knob's depth (0..1), last block's; ALIEN carrier */
+    float par, lp[2], nz[2][2];                 /* 0.3.185 the control (0..1); DUB ECHO low-pass; NOISE filter */
+    uint32_t seed;                              /* NOISE */
+    int32_t kn;                                 /* the knob holds the effect */
+    float tt, pe, sh[2], hp[2], env, ge, cph[3], fz[2][3][2];  /* 0.3.187: time on; shifter; shimmer; high-pass; GATE; CHORUS; FORMANT */
+    int32_t pw, ps;                             /* shifter write; REV DELAY place in the piece */
 } Fx;
 
 typedef struct {
@@ -406,20 +473,40 @@ static float zoff[MAXN], zback[MAXN], zgain[MAXN], zmix[MAXN], bufZ[MAXN * 2];
 static void fx_reset(Fx *f, int type) {
     memset(f, 0, sizeof *f);
     f->type = type; f->idle = 0.8f; f->sp = 1;
+    f->par = type >= 0 && type <= FX_LAST ? fx_def[type] : 0.5f; f->seed = 22222;
+}
+
+static int fx_tail(int t) {                     /* 0.3.185: rings out when switched off */
+    return t == FX_ECHO || t == FX_DELAY || t == FX_DUB || t == FX_SPIRAL || t == FX_REVERB ||
+           (t >= FX_HPECHO && t <= FX_REVDLY) || t == FX_SPACE || (t >= FX_RVUP && t <= FX_SPDN) || t == FX_MT;
 }
 
 /* the controls, once per block of a sounding deck: switching, sweep, return, self-movement */
 static void fx_ctl(DjDeck *d, Fx *f, int n) {
-    int want = d->fx >= FX_JET && d->fx <= FX_WAH ? d->fx : 0;
-    if (want != f->type && f->m <= 0) fx_reset(f, want);
+    int want = d->fx >= FX_JET && d->fx <= FX_LAST ? d->fx : 0;
+    if (want != f->type && f->m <= 0) {
+        if (fx_tail(f->type) && !want && f->ee > 1e-4f && f->tl < 4) f->tl += n / (float)OSR;  /* rings out */
+        else fx_reset(f, want);
+    }
     float to = f->type && want == f->type ? 1.0f : 0.0f;
-    if (f->type == FX_JET && f->age < JBUF / 2) to = 0;     /* fill the delay line first */
+    if ((f->type == FX_JET || f->type == FX_ENIGMA) && f->age < JBUF / 2) to = 0;     /* fill the delay line first */
     if (f->age < JBUF) f->age += n;
     f->m0 = f->m;
     f->m = glide(f->m, to, n / FX_XF);
     float dt = n / (float)OSR;
     int dir = want != f->type ? 0 : d->fx_dir > 0 ? 1 : d->fx_dir < 0 ? -1 : 0;
-    if (dir) {
+    f->a0 = f->amt;
+    if (d->fx_k_on) {               /* 0.3.185: a controller knob: its volume from the bottom; SHIFT: its control */
+        float u = d->fx_k < 0 ? 0 : d->fx_k > 1 ? 1 : d->fx_k;
+        float p = !d->fx_p_on ? (f->type <= FX_LAST ? fx_def[f->type] : 0.5f) : d->fx_p < 0 ? 0 : d->fx_p > 1 ? 1 : d->fx_p;
+        int sw = f->type == FX_JET || f->type == FX_PHASER || f->type == FX_ENIGMA;     /* these sweep by themselves */
+        f->amt = glide(f->amt, u, dt * 8);
+        f->par = glide(f->par, p, dt * 4);
+        f->pos = f->type == FX_ZIP ? f->amt * (2 * f->par - 1) : sw ? 0 : 2 * f->par - 1;
+        f->aut = glide(f->aut, sw ? 1 : 0, dt * 8);
+        f->kn = 1;
+        f->idle = 0;
+    } else if (dir) {
         f->pos = glide(f->pos, (float)dir, dt * 1.4f);      /* full sweep in 0.7 s */
         f->aut = glide(f->aut, 0, dt * 8);
         f->idle = 0;
@@ -428,6 +515,7 @@ static void fx_ctl(DjDeck *d, Fx *f, int n) {
         f->idle += dt;
         if (f->idle > 1) f->aut = glide(f->aut, 1, dt / 1.5f);
     }
+    if (!d->fx_k_on) { f->amt = glide(f->amt, 1, dt * 8); f->kn = 0; }    /* the keys: full depth */
     float hz = f->type == FX_ZIP ? 0.5f : d->bpm > 0 ? (float)(d->bpm * (1 + d->tempo / 100) / 480) : 0.25f;
     f->ph += dt * hz;                                       /* JET / WAH: one cycle in 2 bars */
     f->ph -= floorf(f->ph);
@@ -486,7 +574,9 @@ static double zvoice(const DjDeck *d, const Src *S, double p, double r, int n, f
 
 /* voice(), or ZIP's moved read head */
 static double deck_voice(const DjDeck *d, const Src *S, const Fx *f, double p, double r, int n, float *out) {
-    if (f->type != FX_ZIP) return voice(d, S, p, r, n, out);
+    int tp = f->type == FX_BRAKE || f->type == FX_BACKSPIN;     /* 0.3.187: the knob's volume too */
+    if (f->type != FX_ZIP && !tp) return voice(d, S, p, r, n, out);
+    float a0 = tp ? f->a0 : 1, a1 = tp ? f->amt : 1;
     double p1 = zvoice(d, S, p, r, n, out, zoff);
     int back = 0;
     for (int i = 0; i < n; i++) back |= zmix[i] > 0;
@@ -494,10 +584,10 @@ static double deck_voice(const DjDeck *d, const Src *S, const Fx *f, double p, d
         zvoice(d, S, p, r, n, bufZ, zback);
         for (int i = 0; i < n * 2; i++) out[i] += (bufZ[i] - out[i]) * zmix[i / 2];
     }
-    if (f->m0 < 1 || f->m < 1) {                            /* switching on or off */
+    if (f->m0 * a0 < 1 || f->m * a1 < 1) {                  /* switching on or off */
         voice(d, S, p, r, n, bufZ);
         for (int i = 0; i < n * 2; i++) {
-            float m = f->m0 + (f->m - f->m0) * (i / 2) / n;
+            float m = (f->m0 + (f->m - f->m0) * (i / 2) / n) * (a0 + (a1 - a0) * (i / 2) / n);
             out[i] = bufZ[i] + (out[i] - bufZ[i]) * m;
         }
     }
@@ -506,7 +596,8 @@ static double deck_voice(const DjDeck *d, const Src *S, const Fx *f, double p, d
 
 /* JET: a 0.1..3 ms delay mixed back in, with some feedback (forward: longer) */
 static void jet(DjDeck *d, Fx *f, float *x, int n) {
-    float c = f->pos + 0.5f * f->aut * sinf(f->ph * (float)(2 * M_PI));
+    float c = f->pos + (f->kn ? 1.0f : 0.5f) * f->aut * sinf(f->ph * (float)(2 * M_PI));
+    float fb = f->kn ? 0.15f + 0.45f * f->par : 0.45f;
     c = c > 1 ? 1 : c < -1 ? -1 : c;
     d->fx_pos = c;
     float d1 = (c >= 0 ? 1.0f + 2.0f * c : 1.0f + 0.9f * c) * (float)(OSR / 1000);
@@ -520,8 +611,8 @@ static void jet(DjDeck *d, Fx *f, float *x, int n) {
         for (int ch = 0; ch < 2; ch++) {
             float a = f->jbuf[k & (JBUF - 1)][ch], b = f->jbuf[(k + 1) & (JBUF - 1)][ch];
             float dd = a + (b - a) * t, v = x[i * 2 + ch];
-            f->jbuf[w][ch] = v + 0.55f * dd + 1e-20f;
-            x[i * 2 + ch] = v + (0.5f * v + 0.375f * dd - v) * m;
+            f->jbuf[w][ch] = v + fb * dd + 1e-20f;
+            x[i * 2 + ch] = v + (0.3f * dd - 0.25f * v) * m;
         }
         w = (w + 1) & (JBUF - 1);
     }
@@ -529,11 +620,10 @@ static void jet(DjDeck *d, Fx *f, float *x, int n) {
 }
 
 /* WAH: resonant (Q 2.5) state-variable filters: back = low-pass down to 150 Hz, forward = high-pass up to 4 kHz */
-static void wah(DjDeck *d, Fx *f, float *x, int n) {
+static void wah(DjDeck *d, Fx *f, float *x, int n, float damp, float og) {
     float c = f->pos + 0.45f * f->aut * sinf(f->ph * (float)(2 * M_PI));
     c = c > 1 ? 1 : c < -1 ? -1 : c;
     d->fx_pos = c;
-    const float damp = 0.4f;
     for (int i = 0; i < n; i += 32) {
         int len = n - i < 32 ? n - i : 32;
         f->wc += (c - f->wc) * (1 - expf(-len / (0.006f * (float)OSR)));
@@ -556,10 +646,771 @@ static void wah(DjDeck *d, Fx *f, float *x, int n) {
                     float v3 = in - z[1], v1 = a1[s] * z[0] + a2[s] * v3, v2 = z[1] + a2[s] * z[0] + a3[s] * v3;
                     z[0] = 2 * v1 - z[0]; z[1] = 2 * v2 - z[1];
                     float o = s ? in - damp * v1 - v2 : v2;
-                    y += (0.75f * o - y) * (w0[s] + dw[s] * j);
+                    y += (og * o - y) * (w0[s] + dw[s] * j);
                 }
                 x[(i + j) * 2 + ch] = v + (y - v) * m;
             }
+        }
+    }
+}
+
+/* 0.3.183: five more effects (the controller's FX buttons). ECHO and ROLL share one buffer a deck */
+#define LBUF 65536                              /* 1.36 s */
+static float lbuf[2][LBUF][2];
+
+static float beat_fr(const DjDeck *d) {         /* one beat, output frames */
+    double b = d->bpm > 0 ? d->bpm * (1 + d->tempo / 100) : 120;
+    return (float)(OSR * 60 / (b > 30 ? b : 30));
+}
+
+static float lfo(const Fx *f, float c, float depth) {
+    c += depth * f->aut * sinf(f->ph * (float)(2 * M_PI));
+    return c > 1 ? 1 : c < -1 ? -1 : c;
+}
+
+/* ECHO: 3/4 beat; the knob sets the feedback (back: a repeat or two, forward: a long tail). Off: it rings out */
+static void echo(DjDeck *d, Fx *f, int k, float *x, int n) {
+    float (*b)[2] = lbuf[k & 1];
+    if (!f->lr) { memset(b, 0, sizeof lbuf[0]); f->lr = 1; f->lw = 0; f->el = 0; }
+    float want = beat_fr(d) * 0.75f, c = f->pos, fb = 0.45f + 0.3f * c, pk = 0;
+    if (want > LBUF - 2) want = LBUF - 2;
+    if (f->el <= 0) f->el = want;
+    d->fx_pos = c;
+    int w = f->lw;
+    for (int i = 0; i < n; i++) {
+        f->el += (want - f->el) * 0.0005f;
+        float at = w + LBUF - f->el, m = f->m0 + (f->m - f->m0) * i / n;
+        int j = (int)at;
+        float t = at - j;
+        for (int ch = 0; ch < 2; ch++) {
+            float a = b[j & (LBUF - 1)][ch], e = a + (b[(j + 1) & (LBUF - 1)][ch] - a) * t, v = x[i * 2 + ch];
+            b[w][ch] = 0.6f * v * m + fb * e + 1e-20f;
+            x[i * 2 + ch] = v + 0.6f * e;
+            if (fabsf(e) > pk) pk = fabsf(e);
+        }
+        w = (w + 1) & (LBUF - 1);
+    }
+    f->lw = w;
+    f->ee = pk;
+}
+
+/* CRUSH: fewer bits and a lower sample rate; back: light, forward: 3 bits held 24 frames */
+static void crush(DjDeck *d, Fx *f, float *x, int n) {
+    float c = lfo(f, f->pos, 0.4f), u = (c + 1) / 2;
+    d->fx_pos = c;
+    float q = powf(2, 10 - 7 * u);
+    int hold = 2 + (int)(u * u * 22);
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        if (f->hc <= 0) {
+            f->hc = hold;
+            for (int ch = 0; ch < 2; ch++) f->hv[ch] = roundf(x[i * 2 + ch] * q) / q;
+        }
+        f->hc--;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch];
+            x[i * 2 + ch] = v + (f->hv[ch] - v) * m;
+        }
+    }
+}
+
+/* TRANS: cuts the sound on the beat grid; back: 1/2 beat, then 1/4, 1/8, forward: 1/16 */
+static void trans(DjDeck *d, Fx *f, float *x, int n) {
+    static const float per[4] = { 2, 4, 8, 16 };
+    float c = f->pos;
+    d->fx_pos = c;
+    float g = per[(int)((c + 1) / 2 * 3.999f)];
+    double db = 1.0 / beat_fr(d), b = d->bpm > 0 ? beat(d, d->pos) : f->tb;
+    for (int i = 0; i < n; i++) {
+        double ph = (b + i * db) * g;
+        float to = ph - floor(ph) < 0.5 ? 1.0f : 0.05f, m = f->m0 + (f->m - f->m0) * i / n;
+        f->tg += (to - f->tg) * 0.01f;                  /* ~2 ms edges */
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch];
+            x[i * 2 + ch] = v + (v * f->tg - v) * m;
+        }
+    }
+    f->tb = b + n * db;
+}
+
+/* PHASER: four all-pass stages swept 200 Hz..2 kHz, some feedback */
+static void phaser(DjDeck *d, Fx *f, float *x, int n) {
+    float c = lfo(f, f->pos, 0.6f);
+    d->fx_pos = c;
+    for (int i = 0; i < n; i += 32) {
+        int len = n - i < 32 ? n - i : 32;
+        f->wc += (c - f->wc) * (1 - expf(-len / (0.006f * (float)OSR)));
+        float t = tanf((float)(M_PI / OSR) * 200.0f * powf(10, (f->wc + 1) / 2)), a = (t - 1) / (t + 1);
+        for (int j = 0; j < len; j++) {
+            float m = f->m0 + (f->m - f->m0) * (i + j) / n;
+            for (int ch = 0; ch < 2; ch++) {
+                float v = x[(i + j) * 2 + ch], in = v + (f->kn ? 0.1f + 0.7f * f->par : 0.5f) * f->pfb[ch];
+                for (int s = 0; s < 4; s++) {
+                    float o = a * in + f->pz[ch][s];
+                    f->pz[ch][s] = in - a * o + 1e-20f;
+                    in = o;
+                }
+                f->pfb[ch] = in;
+                x[(i + j) * 2 + ch] = v + (0.5f * (v + in) - v) * m;
+            }
+        }
+    }
+}
+
+/* ALIEN: ring modulation, a sci-fi voice; the carrier (60 Hz..1.9 kHz) warbles a little around the knob */
+static void alien(DjDeck *d, Fx *f, float *x, int n) {
+    float c = f->pos + 0.15f * sinf(f->ph * (float)(4 * M_PI));
+    c = c > 1 ? 1 : c < -1 ? -1 : c;
+    d->fx_pos = f->pos;
+    float w = (float)(2 * M_PI) * 60.0f * powf(32, (c + 1) / 2) / (float)OSR;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n, cr = sinf(f->rph);
+        f->rph += w;
+        if (f->rph > (float)(2 * M_PI)) f->rph -= (float)(2 * M_PI);
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch];
+            x[i * 2 + ch] = v + (v * cr - v) * m;
+        }
+    }
+}
+
+/* 0.3.185 DELAY: 1/4, 1/2, 3/4, 1 or 2 beats, a few repeats. DUB ECHO: 3/4 beat, darker each time; the
+   control sets the feedback. SPIRAL: 1/16..1/2 beat, a long build-up. Off: they ring out */
+static void delay(DjDeck *d, Fx *f, int k, float *x, int n) {
+    static const float dl[5] = { 0.25f, 0.5f, 0.75f, 1, 2 }, sp[4] = { 1.0f / 16, 1.0f / 8, 0.25f, 0.5f };
+    float (*b)[2] = lbuf[k & 1];
+    if (!f->lr) { memset(b, 0, sizeof lbuf[0]); f->lr = 1; f->lw = 0; f->el = 0; }
+    float c = f->pos, u = (c + 1) / 2, want, fb, lc = 0, og = 0.6f;
+    d->fx_pos = c;
+    if (f->type == FX_DELAY) { want = beat_fr(d) * dl[(int)(u * 4.999f)]; fb = 0.35f; }
+    else if (f->type == FX_DUB) { want = beat_fr(d) * 0.75f; fb = 0.5f + 0.42f * u; lc = 0.25f; }
+    else { want = beat_fr(d) * sp[(int)(u * 3.999f)]; fb = 0.72f; og = 0.4f; }
+    if (want > LBUF - 2) want = LBUF - 2;
+    if (f->el <= 0) f->el = want;
+    float pk = 0;
+    int w = f->lw;
+    for (int i = 0; i < n; i++) {
+        f->el += (want - f->el) * 0.0005f;
+        float at = w + LBUF - f->el, m = f->m0 + (f->m - f->m0) * i / n;
+        int j = (int)at;
+        float t = at - j;
+        for (int ch = 0; ch < 2; ch++) {
+            float a = b[j & (LBUF - 1)][ch], e = a + (b[(j + 1) & (LBUF - 1)][ch] - a) * t, v = x[i * 2 + ch];
+            float r = fb * e;
+            if (lc > 0) { f->lp[ch] += (r - f->lp[ch]) * lc; r = tanhf(f->lp[ch]); }
+            b[w][ch] = 0.6f * v * m + r + 1e-20f;
+            x[i * 2 + ch] = v + og * e;
+            if (fabsf(e) > pk) pk = fabsf(e);
+        }
+        w = (w + 1) & (LBUF - 1);
+    }
+    f->lw = w;
+    f->ee = pk;
+}
+
+/* REVERB: four combs and two all-passes a channel (Freeverb's); the control sets the room size */
+static const int rv_cl[4] = { 1116, 1188, 1277, 1356 }, rv_al[2] = { 556, 441 };
+static float rv_c[2][2][4][1400], rv_a[2][2][2][600], rv_s[2][2][4];
+static int rv_ci[2][2][4], rv_ai[2][2][2];
+static void reverb(Fx *f, int k, float *x, int n) {
+    k &= 1;
+    if (!f->lr) {
+        memset(rv_c[k], 0, sizeof rv_c[k]); memset(rv_a[k], 0, sizeof rv_a[k]); memset(rv_s[k], 0, sizeof rv_s[k]);
+        memset(rv_ci[k], 0, sizeof rv_ci[k]); memset(rv_ai[k], 0, sizeof rv_ai[k]); f->lr = 1;
+    }
+    float u = (f->pos + 1) / 2, fb = 0.7f + 0.26f * u, damp = 0.3f, pk = 0;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch], in = v * m * 0.03f, o = 0;
+            for (int j = 0; j < 4; j++) {
+                int len = rv_cl[j] + 23 * ch, *p = &rv_ci[k][ch][j];
+                float y = rv_c[k][ch][j][*p];
+                rv_s[k][ch][j] = y * (1 - damp) + rv_s[k][ch][j] * damp;
+                rv_c[k][ch][j][*p] = in + rv_s[k][ch][j] * fb + 1e-20f;
+                if (++*p >= len) *p = 0;
+                o += y;
+            }
+            for (int j = 0; j < 2; j++) {
+                int len = rv_al[j] + 23 * ch, *p = &rv_ai[k][ch][j];
+                float bo = rv_a[k][ch][j][*p];
+                rv_a[k][ch][j][*p] = o + bo * 0.5f + 1e-20f;
+                if (++*p >= len) *p = 0;
+                o = bo - o;
+            }
+            x[i * 2 + ch] = v + 2.5f * o;
+            if (fabsf(o) > pk) pk = fabsf(o);
+        }
+    }
+    f->ee = pk;
+}
+
+/* FLANGER: 0.5..5 ms swept on the beat, feedback 0.6; the control sets the cycle: 1, 2, 4, 8 or 16 beats */
+static void flanger(DjDeck *d, Fx *f, float *x, int n) {
+    static const float cyc[5] = { 1, 2, 4, 8, 16 };
+    float c = f->pos, u = (c + 1) / 2;
+    d->fx_pos = c;
+    f->rph += n / (beat_fr(d) * cyc[(int)(u * 4.999f)]);
+    f->rph -= floorf(f->rph);
+    float l = 0.5f - 0.5f * cosf(f->rph * (float)(2 * M_PI));
+    float d1 = (0.5f + 4.5f * l) * (float)(OSR / 1000), d0 = f->jd > 0 ? f->jd : d1;
+    f->jd = d1;
+    int w = f->jw;
+    for (int i = 0; i < n; i++) {
+        float at = w + JBUF - (d0 + (d1 - d0) * i / n), m = f->m0 + (f->m - f->m0) * i / n;
+        int j = (int)at;
+        float t = at - j;
+        for (int ch = 0; ch < 2; ch++) {
+            float a = f->jbuf[j & (JBUF - 1)][ch], dd = a + (f->jbuf[(j + 1) & (JBUF - 1)][ch] - a) * t, v = x[i * 2 + ch];
+            f->jbuf[w][ch] = v + 0.6f * dd + 1e-20f;
+            x[i * 2 + ch] = v + (0.5f * dd - 0.4f * v) * m;
+        }
+        w = (w + 1) & (JBUF - 1);
+    }
+    f->jw = w;
+}
+
+/* NOISE: white noise through a band-pass (200 Hz..10 kHz, the control) added to the sound */
+static void noise(Fx *f, float *x, int n) {
+    float u = (f->pos + 1) / 2, g = tanf((float)(M_PI / OSR) * 200.0f * powf(50, u)), q = 0.7f;
+    float a1 = 1 / (1 + g * (g + q)), a2 = g * a1, a3 = g * a2;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        for (int ch = 0; ch < 2; ch++) {
+            f->seed = f->seed * 1664525u + 1013904223u;
+            float in = ((int32_t)f->seed) * (1.0f / 2147483648.0f), *z = f->nz[ch];
+            float v3 = in - z[1], v1 = a1 * z[0] + a2 * v3, v2 = z[1] + a2 * z[0] + a3 * v3;
+            z[0] = 2 * v1 - z[0]; z[1] = 2 * v2 - z[1];
+            x[i * 2 + ch] += 0.6f * v1 * m;
+        }
+    }
+}
+
+/* PITCH: two read heads crossfading over 2048 frames; the control: -1..+1 octave (default +6 semitones) */
+static void pitch(Fx *f, int k, float *x, int n) {
+    const float W = 2048;
+    float (*b)[2] = lbuf[k & 1];
+    if (!f->lr) { memset(b, 0, sizeof lbuf[0]); f->lr = 1; f->lw = 0; f->el = 0; }
+    float r = powf(2, f->pos);
+    int w = f->lw;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        f->el += 1 - r;
+        if (f->el < 0) f->el += W; else if (f->el >= W) f->el -= W;
+        float p2 = f->el + W / 2 >= W ? f->el - W / 2 : f->el + W / 2;
+        float g1 = 1 - fabsf(2 * f->el / W - 1), g2 = 1 - g1;
+        for (int ch = 0; ch < 2; ch++) b[w][ch] = x[i * 2 + ch];
+        for (int ch = 0; ch < 2; ch++) {
+            float y = 0;
+            for (int h = 0; h < 2; h++) {
+                float at = w + LBUF - 4 - (h ? p2 : f->el);
+                int j = (int)at;
+                float t = at - j, a = b[j & (LBUF - 1)][ch];
+                y += (a + (b[(j + 1) & (LBUF - 1)][ch] - a) * t) * (h ? g2 : g1);
+            }
+            float v = x[i * 2 + ch];
+            x[i * 2 + ch] = v + (y - v) * m;
+        }
+        w = (w + 1) & (LBUF - 1);
+    }
+    f->lw = w;
+}
+
+/* ROBOT: a ringing comb tuned to 100..800 Hz (the control), a metal voice */
+static void robot(Fx *f, float *x, int n) {
+    float D = (float)OSR / (100.0f * powf(8, (f->pos + 1) / 2));
+    int w = f->jw;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n, at = w + JBUF - D;
+        int j = (int)at;
+        float t = at - j;
+        for (int ch = 0; ch < 2; ch++) {
+            float a = f->jbuf[j & (JBUF - 1)][ch], dd = a + (f->jbuf[(j + 1) & (JBUF - 1)][ch] - a) * t, v = x[i * 2 + ch];
+            float z = v + 0.85f * dd;
+            f->jbuf[w][ch] = z + 1e-20f;
+            x[i * 2 + ch] = v + (0.4f * z - v) * m;
+        }
+        w = (w + 1) & (JBUF - 1);
+    }
+    f->jw = w;
+}
+
+/* ROLL: repeats the bit from the moment it went on; back: 1/16 beat, 1/8, 1/4, 1/2, forward: 1 beat */
+static void roll(DjDeck *d, Fx *f, int k, float *x, int n) {
+    static const float part[5] = { 1.0f / 16, 1.0f / 8, 0.25f, 0.5f, 1 };
+    float (*b)[2] = lbuf[k & 1];
+    int rev = f->type == FX_REVROLL;                        /* 0.3.187 */
+    if (f->kn && f->amt < 0.01f) f->lr = 0;                 /* the knob down: from the top again */
+    if (!f->lr) { f->lr = 1; f->lw = 0; f->rp = 0; f->hc = 0; }
+    float c = f->pos;
+    d->fx_pos = c;
+    int L = (int)(beat_fr(d) * part[(int)((c + 1) / 2 * 4.999f)]);
+    if (L > LBUF - 1) L = LBUF - 1;
+    if (L < 256) L = 256;
+    if (f->rp >= L) f->rp = 0;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        if (f->lw < LBUF) { b[f->lw][0] = x[i * 2]; b[f->lw][1] = x[i * 2 + 1]; f->lw++; }
+        int r = f->rp, rr = rev && f->hc ? L - 1 - r : r;
+        float a = r < 96 ? r / 96.0f : L - r < 96 ? (L - r) / 96.0f : 1;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch];
+            x[i * 2 + ch] = v + (b[rr][ch] * a - v) * m;
+        }
+        if (r + 1 >= L) { f->rp = 0; f->hc = 1; } else f->rp = r + 1;
+    }
+}
+
+/* ---- 0.3.187: 32 more effects ---- */
+
+static float lget(float (*b)[2], float at, int ch) {    /* lbuf, read between frames */
+    int j = (int)at;
+    float t = at - j, a = b[j & (LBUF - 1)][ch];
+    return a + (b[(j + 1) & (LBUF - 1)][ch] - a) * t;
+}
+
+/* a pitch shifter, a deck: two heads crossfading over W frames (W <= PBUF - 8); io is one stereo frame */
+#define PBUF 4096
+static float pbuf[2][PBUF][2];
+static void shift1(Fx *f, int k, float r, float W, float *io) {
+    float (*b)[2] = pbuf[k & 1];
+    int w = f->pw;
+    b[w][0] = io[0]; b[w][1] = io[1];
+    f->pe += 1 - r;
+    if (f->pe < 0) f->pe += W; else if (f->pe >= W) f->pe -= W;
+    float p2 = f->pe + W / 2 >= W ? f->pe - W / 2 : f->pe + W / 2;
+    float g1 = 1 - fabsf(2 * f->pe / W - 1), g2 = 1 - g1;
+    for (int ch = 0; ch < 2; ch++) {
+        float y = 0;
+        for (int h = 0; h < 2; h++) {
+            float at = w + PBUF - 4 - (h ? p2 : f->pe);
+            int j = (int)at;
+            float t = at - j, a = b[j & (PBUF - 1)][ch];
+            y += (a + (b[(j + 1) & (PBUF - 1)][ch] - a) * t) * (h ? g2 : g1);
+        }
+        io[ch] = y;
+    }
+    f->pw = (w + 1) & (PBUF - 1);
+}
+
+static int fx_once(int t) {                     /* start again from the top each time (and on the knob going up) */
+    return t == FX_ZIP || t == FX_ROLL || t == FX_BRAKE || t == FX_BACKSPIN || t == FX_REVROLL ||
+           t == FX_SLICER || t == FX_RISER;
+}
+
+/* BRAKE: the record slows to a stop (0.3..3 s, the control). BACKSPIN: it is thrown back and runs down
+   (the control: how long). Both move only the head that is heard, as ZIP: the deck plays on underneath */
+static void tape_plan(Fx *f, double r, int n) {
+    if (f->kn && f->amt < 0.01f) { f->tt = 0; f->zo = 0; f->sp = 1; }     /* the knob down: ready again */
+    float u = (f->pos + 1) / 2, dt = 1.0f / (float)OSR;
+    float T = 0.3f * powf(10, u), tau = 0.05f + 0.15f * u;
+    for (int i = 0; i < n; i++) {
+        float t = f->tt += dt;
+        if (f->type == FX_BRAKE) f->sp = t < T ? 1 - t / T : 0;
+        else f->sp = t < 0.06f ? 1 - 4 * t / 0.06f : -3 * expf(-(t - 0.06f) / tau);
+        f->zo += (f->sp - 1) * r;
+        if (f->zo < -1.7 * SR) f->zo = -1.7 * SR;          /* the ring keeps 2 s behind pos */
+        zoff[i] = (float)f->zo; zmix[i] = 0;
+        float g = fabsf(f->sp) / 0.15f;
+        zgain[i] = g > 1 ? 1 : g;
+    }
+}
+
+/* the echo family: one loop a deck in lbuf; what each repeat goes through makes the effect.
+   HPF / LPF ECHO: a filter in the loop (the control: cutoff). CRUSH ECHO: fewer bits each time. PING PONG:
+   left, right, left (1/4..1 beat). TAPE ECHO: wow, darker, saturating (feedback). UP / DOWN ECHO: each repeat
+   1..12 semitones higher / lower. MT DELAY: taps at 1/4, 1/2, 3/4 and 1 beat (feedback). SPIRAL UP / DOWN:
+   SPIRAL with each repeat 2 semitones higher / lower. Off: they ring out */
+static void echo2(DjDeck *d, Fx *f, int k, float *x, int n) {
+    static const float pt[4] = { 0.25f, 0.5f, 0.75f, 1 }, sp[4] = { 1.0f / 16, 1.0f / 8, 0.25f, 0.5f };
+    float (*b)[2] = lbuf[k & 1];
+    int t = f->type;
+    if (!f->lr) {
+        memset(b, 0, sizeof lbuf[0]); memset(pbuf[k & 1], 0, sizeof pbuf[0]);
+        f->lr = 1; f->lw = 0; f->el = 0; f->pw = 0; f->pe = 0;
+    }
+    float c = f->pos, u = (c + 1) / 2, bf = beat_fr(d), want = bf * 0.75f, fb = 0.6f, og = 0.6f;
+    float hc = 0, lc = 0, q = 0, sr = 1, W = 2048;
+    int pp = 0, mt = 0, tape = 0, hold = 0;
+    d->fx_pos = c;
+    if (t == FX_HPECHO) hc = 1 - expf(-2 * (float)M_PI * 100 * powf(40, u) / (float)OSR);
+    else if (t == FX_LPECHO) lc = 1 - expf(-2 * (float)M_PI * 8000 * powf(300.0f / 8000, u) / (float)OSR);
+    else if (t == FX_CRECHO) { q = powf(2, 10 - 7 * u); hold = 1 + (int)(u * 8); }
+    else if (t == FX_PING) { want = bf * pt[(int)(u * 3.999f)]; fb = 0.55f; pp = 1; }
+    else if (t == FX_TAPE) { fb = 0.4f + 0.5f * u; lc = 0.35f; tape = 1; }
+    else if (t == FX_UPECHO || t == FX_DNECHO) {
+        want = bf * 0.5f; fb = 0.55f; sr = powf(2, (t == FX_UPECHO ? 1 : -1) * (1 + 11 * u) / 12);
+    } else if (t == FX_MT) { want = bf; fb = 0.6f * u; og = 0.3f; mt = 1; }
+    else { want = bf * sp[(int)(u * 3.999f)]; fb = 0.7f; og = 0.4f; W = 1024; sr = t == FX_SPUP ? 1.12246f : 0.89090f; }
+    if (want > LBUF - 2) want = LBUF - 2;
+    if (f->el <= 0) f->el = want;
+    float pk = 0, wi = 2 * (float)M_PI * 0.6f / (float)OSR;
+    int w = f->lw;
+    for (int i = 0; i < n; i++) {
+        f->el += (want - f->el) * 0.0005f;
+        float dl = f->el;
+        if (tape) {
+            f->rph += wi;
+            if (f->rph > (float)(2 * M_PI)) f->rph -= (float)(2 * M_PI);
+            dl *= 1 + 0.003f * sinf(f->rph);
+        }
+        float at = w + LBUF - dl, m = f->m0 + (f->m - f->m0) * i / n, e[2], r[2];
+        e[0] = lget(b, at, 0); e[1] = lget(b, at, 1);
+        r[0] = fb * e[pp]; r[1] = fb * e[!pp];
+        for (int ch = 0; ch < 2; ch++) {
+            if (hc > 0) { f->hp[ch] += (r[ch] - f->hp[ch]) * hc; r[ch] -= f->hp[ch]; }
+            if (lc > 0) { f->lp[ch] += (r[ch] - f->lp[ch]) * lc; r[ch] = f->lp[ch]; }
+            if (tape) r[ch] = tanhf(r[ch]);
+        }
+        if (hold) {
+            if (f->hc <= 0) { f->hc = hold; f->hv[0] = roundf(r[0] * q) / q; f->hv[1] = roundf(r[1] * q) / q; }
+            f->hc--;
+            r[0] = f->hv[0]; r[1] = f->hv[1];
+        }
+        if (sr != 1) shift1(f, k, sr, W, r);
+        float v0 = x[i * 2], v1 = x[i * 2 + 1];
+        if (pp) { b[w][0] = 0.3f * (v0 + v1) * m + r[0] + 1e-20f; b[w][1] = r[1] + 1e-20f; }
+        else { b[w][0] = 0.6f * v0 * m + r[0] + 1e-20f; b[w][1] = 0.6f * v1 * m + r[1] + 1e-20f; }
+        for (int ch = 0; ch < 2; ch++) {
+            float y = e[ch];
+            if (mt)
+                y += 0.8f * b[(w + LBUF - (int)(dl * 0.25f)) & (LBUF - 1)][ch]
+                   + 0.6f * b[(w + LBUF - (int)(dl * 0.5f)) & (LBUF - 1)][ch]
+                   + 0.4f * b[(w + LBUF - (int)(dl * 0.75f)) & (LBUF - 1)][ch];
+            x[i * 2 + ch] += og * y;
+            if (fabsf(y) > pk) pk = fabsf(y);
+        }
+        w = (w + 1) & (LBUF - 1);
+    }
+    f->lw = w;
+    f->ee = pk;
+}
+
+/* REV DELAY: each 1/2, 1 or 2 beats comes back reversed, some feedback; rings out. REVERSE GRAIN: the
+   sound itself reversed in 1/8..1 beat pieces */
+static void revfx(DjDeck *d, Fx *f, int k, float *x, int n) {
+    static const float dl[3] = { 0.5f, 1, 2 }, gl[4] = { 0.125f, 0.25f, 0.5f, 1 };
+    float (*b)[2] = lbuf[k & 1];
+    if (!f->lr) { memset(b, 0, sizeof lbuf[0]); f->lr = 1; f->lw = 0; f->ps = 0; }
+    float u = (f->pos + 1) / 2, pk = 0;
+    int g = f->type == FX_RGRAIN;
+    int L = (int)(beat_fr(d) * (g ? gl[(int)(u * 3.999f)] : dl[(int)(u * 2.999f)]));
+    if (L > 32000) L = 32000;
+    if (L < 512) L = 512;
+    d->fx_pos = f->pos;
+    int w = f->lw;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        if (f->ps >= L) f->ps = 0;
+        int q = f->ps, j = (w + LBUF - 1 - 2 * q) & (LBUF - 1);
+        float a = (q < L - q ? q : L - q) / 256.0f;
+        if (a > 1) a = 1;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch], e = b[j][ch] * a;
+            if (g) { b[w][ch] = v; x[i * 2 + ch] = v + (e - v) * m; }
+            else {
+                b[w][ch] = 0.6f * v * m + 0.4f * e + 1e-20f;
+                x[i * 2 + ch] = v + 0.7f * e;
+                if (fabsf(e) > pk) pk = fabsf(e);
+            }
+        }
+        w = (w + 1) & (LBUF - 1);
+        f->ps++;
+    }
+    f->lw = w;
+    f->ee = pk;
+}
+
+/* a beat LFO's step: one cycle in 4, 2, 1, 1/2 or 1/4 beats (the control) */
+static float lfo_inc(DjDeck *d, const Fx *f) {
+    static const float cyc[5] = { 4, 2, 1, 0.5f, 0.25f };
+    return 1 / (beat_fr(d) * cyc[(int)((f->pos + 1) / 2 * 4.999f)]);
+}
+
+/* TREMOLO: the level, AUTOPAN: left and right, FILTER LFO: a low-pass, NOISE LFO: NOISE's band, on a beat LFO */
+static void lfofx(DjDeck *d, Fx *f, float *x, int n) {
+    float c = f->pos, inc = lfo_inc(d, f);
+    int t = f->type;
+    if (t == FX_FLFO || t == FX_NLFO) {
+        float s = sinf(f->rph * (float)(2 * M_PI)), a = f->aut;
+        f->rph += n * inc;
+        f->rph -= floorf(f->rph);
+        f->aut = 0;
+        if (t == FX_FLFO) { f->pos = -0.45f - 0.45f * s; wah(d, f, x, n, 1.41f, 1.0f); }
+        else { f->pos = 0.8f * s; noise(f, x, n); }
+        f->pos = c; f->aut = a; d->fx_pos = c;
+        return;
+    }
+    d->fx_pos = c;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n, l = sinf(f->rph * (float)(2 * M_PI));
+        f->rph += inc;
+        if (f->rph >= 1) f->rph -= 1;
+        float g0, g1;
+        if (t == FX_TREM) g0 = g1 = 1 - 0.9f * (0.5f + 0.5f * l);
+        else { g0 = l > 0 ? 1 - l : 1; g1 = l < 0 ? 1 + l : 1; }
+        x[i * 2] += (x[i * 2] * g0 - x[i * 2]) * m;
+        x[i * 2 + 1] += (x[i * 2 + 1] * g1 - x[i * 2 + 1]) * m;
+    }
+}
+
+/* CHORUS: three slowly moving 12..28 ms copies; the control: how far they move */
+static void chorus(DjDeck *d, Fx *f, int k, float *x, int n) {
+    static const float base[3] = { 12, 17, 23 }, rate[3] = { 0.31f, 0.43f, 0.57f };
+    float (*b)[2] = lbuf[k & 1];
+    if (!f->lr) { memset(b, 0, sizeof lbuf[0]); f->lr = 1; f->lw = 0; }
+    float u = (f->pos + 1) / 2, ms = (float)OSR / 1000, dep = (0.5f + 4.5f * u) * ms;
+    d->fx_pos = f->pos;
+    int w = f->lw;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        b[w][0] = x[i * 2]; b[w][1] = x[i * 2 + 1];
+        for (int j = 0; j < 3; j++) {
+            f->cph[j] += rate[j] / (float)OSR;
+            if (f->cph[j] >= 1) f->cph[j] -= 1;
+        }
+        for (int ch = 0; ch < 2; ch++) {
+            float y = 0, v = x[i * 2 + ch];
+            for (int j = 0; j < 3; j++) {
+                float D = base[j] * ms + dep * (0.5f + 0.5f * sinf((f->cph[j] + 0.25f * ch) * (float)(2 * M_PI)));
+                y += lget(b, w + LBUF - D, ch);
+            }
+            x[i * 2 + ch] = v + (0.55f * v + 0.3f * y - v) * m;
+        }
+        w = (w + 1) & (LBUF - 1);
+    }
+    f->lw = w;
+}
+
+/* DISTORTION: overdrive 1..20 times (the control), the fizz taken off, the level kept */
+static void distort(DjDeck *d, Fx *f, float *x, int n) {
+    float u = (f->pos + 1) / 2, dr = 1 + 19 * u * u, og = 1.0f / (0.6f + 0.4f * sqrtf(dr));
+    d->fx_pos = f->pos;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch], y = tanhf(dr * v) * og;
+            f->lp[ch] += (y - f->lp[ch]) * 0.5f;          /* about 7 kHz */
+            x[i * 2 + ch] = v + (f->lp[ch] - v) * m;
+        }
+    }
+}
+
+/* GATE COMP: control below the middle: a gate (quiet parts cut, more as it goes down); above: a compressor
+   (louder, flatter). SWEEP: below the middle the same gate; above: a band-pass, 150 Hz..6 kHz, narrowing */
+static void gatecomp(DjDeck *d, Fx *f, float *x, int n) {
+    float c = f->pos, ga = c < 0 ? -c : 0, ca = 0, bp = 0;
+    if (f->type == FX_SWEEP) bp = c > 0 ? c : 0; else ca = c > 0 ? c : 0;
+    d->fx_pos = c;
+    float thg = 0.02f + 0.35f * ga, thc = 0.3f - 0.2f * ca, ratio = 1 + 9 * ca, mk = 1 + 1.2f * ca;
+    float at = 1 - expf(-1 / (0.001f * (float)OSR)), rl = 1 - expf(-1 / (0.12f * (float)OSR));
+    float go = 1 - expf(-1 / (0.002f * (float)OSR)), gc = 1 - expf(-1 / (0.04f * (float)OSR));
+    float damp = 0.7f - 0.5f * bp, g = tanf((float)(M_PI / OSR) * 150.0f * powf(40, bp));
+    float a1 = 1 / (1 + g * (g + damp)), a2 = g * a1, a3 = g * a2, wb = bp / 0.15f > 1 ? 1 : bp / 0.15f;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        float a = fabsf(x[i * 2]) > fabsf(x[i * 2 + 1]) ? fabsf(x[i * 2]) : fabsf(x[i * 2 + 1]);
+        f->env += (a - f->env) * (a > f->env ? at : rl);
+        float gn = 1;
+        if (ca > 0) gn = (f->env > thc ? (thc + (f->env - thc) / ratio) / f->env : 1) * mk;
+        float gt = ga > 0 && f->env < thg ? 0.0f : 1.0f;
+        f->ge += (gt - f->ge) * (gt > f->ge ? go : gc);
+        gn *= f->ge;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch], y = v;
+            if (bp > 0) {
+                float *z = f->nz[ch], v3 = v + 1e-20f - z[1], q1 = a1 * z[0] + a2 * v3, q2 = z[1] + a2 * z[0] + a3 * v3;
+                z[0] = 2 * q1 - z[0]; z[1] = 2 * q2 - z[1];
+                y += (1.6f * damp * q1 - y) * wb;
+            }
+            y *= gn;
+            if (ca > 0) y = tanhf(y);
+            x[i * 2 + ch] = v + (y - v) * m;
+        }
+    }
+}
+
+/* REVERB's comb and all-pass network, one frame of one channel */
+static float rv_tick(int k, int ch, float in, float fb, float damp) {
+    float o = 0;
+    for (int j = 0; j < 4; j++) {
+        int len = rv_cl[j] + 23 * ch, *p = &rv_ci[k][ch][j];
+        float y = rv_c[k][ch][j][*p];
+        rv_s[k][ch][j] = y * (1 - damp) + rv_s[k][ch][j] * damp;
+        rv_c[k][ch][j][*p] = in + rv_s[k][ch][j] * fb + 1e-20f;
+        if (++*p >= len) *p = 0;
+        o += y;
+    }
+    for (int j = 0; j < 2; j++) {
+        int len = rv_al[j] + 23 * ch, *p = &rv_ai[k][ch][j];
+        float bo = rv_a[k][ch][j][*p];
+        rv_a[k][ch][j][*p] = o + bo * 0.5f + 1e-20f;
+        if (++*p >= len) *p = 0;
+        o = bo - o;
+    }
+    return o;
+}
+
+/* SPACE: a big room; the control below the middle darkens it, above thins it. REVERB UP / DOWN: the room
+   fed back an octave up / down (a shimmer); the control: how much. Off: they ring out */
+static void reverb2(Fx *f, int k, float *x, int n) {
+    k &= 1;
+    if (!f->lr) {
+        memset(rv_c[k], 0, sizeof rv_c[k]); memset(rv_a[k], 0, sizeof rv_a[k]); memset(rv_s[k], 0, sizeof rv_s[k]);
+        memset(rv_ci[k], 0, sizeof rv_ci[k]); memset(rv_ai[k], 0, sizeof rv_ai[k]); memset(pbuf[k], 0, sizeof pbuf[0]);
+        f->lr = 1; f->pw = 0; f->pe = 0; f->sh[0] = f->sh[1] = 0;
+    }
+    float c = f->pos, u = (c + 1) / 2, pk = 0, fb = 0.86f, hc = 0, lc = 0, gs = 0, sr = 1;
+    if (f->type == FX_SPACE) {
+        fb = 0.9f;
+        if (c < 0) lc = 1 - expf(-2 * (float)M_PI * 8000 * powf(300.0f / 8000, -c) / (float)OSR);
+        else if (c > 0) hc = 1 - expf(-2 * (float)M_PI * 100 * powf(30, c) / (float)OSR);
+    } else { gs = 0.3f + 0.5f * u; sr = f->type == FX_RVUP ? 2.0f : 0.5f; }
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n, o[2];
+        for (int ch = 0; ch < 2; ch++) o[ch] = rv_tick(k, ch, x[i * 2 + ch] * m * 0.03f + 0.03f * gs * f->sh[ch], fb, 0.3f);
+        if (gs > 0) {
+            float s[2] = { o[0], o[1] };
+            shift1(f, k, sr, 2048, s);
+            f->sh[0] = tanhf(s[0]); f->sh[1] = tanhf(s[1]);
+        }
+        for (int ch = 0; ch < 2; ch++) {
+            float y = o[ch];
+            if (lc > 0) { f->lp[ch] += (y - f->lp[ch]) * lc; y = f->lp[ch]; }
+            else if (hc > 0) { f->hp[ch] += (y - f->hp[ch]) * hc; y -= f->hp[ch]; }
+            x[i * 2 + ch] += 2.5f * y;
+            if (fabsf(o[ch]) > pk) pk = fabsf(o[ch]);
+        }
+    }
+    f->ee = pk;
+}
+
+/* MOBIUS SAW: a flanger that rises for ever (three staggered sweeps, a Shepard tone); TRI: up, then down.
+   The control: one sweep in 16, 8, 4, 2 or 1 beats */
+static void mobius(DjDeck *d, Fx *f, float *x, int n) {
+    static const float cyc[5] = { 16, 8, 4, 2, 1 };
+    float u = (f->pos + 1) / 2, inc = 1 / (beat_fr(d) * cyc[(int)(u * 4.999f)]), ms = (float)OSR / 1000;
+    int tri = f->type == FX_MOBT, w = f->jw;
+    d->fx_pos = f->pos;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        f->rph += tri ? inc / 3 : inc;
+        f->rph -= floorf(f->rph);
+        float ph = tri ? 3 * (f->rph < 0.5f ? 2 * f->rph : 2 - 2 * f->rph) : f->rph, D[3], A[3];
+        for (int j = 0; j < 3; j++) {
+            float p = ph + j / 3.0f, s;
+            p -= floorf(p);
+            D[j] = (0.5f + 7.5f * (1 - p)) * ms;
+            s = sinf((float)M_PI * p);
+            A[j] = s * s / 1.5f;
+        }
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch], y = 0;
+            f->jbuf[w][ch] = v + 0.45f * f->pfb[ch] + 1e-20f;
+            for (int j = 0; j < 3; j++) {
+                float at = w + JBUF - D[j];
+                int q = (int)at;
+                float t = at - q, a = f->jbuf[q & (JBUF - 1)][ch];
+                y += (a + (f->jbuf[(q + 1) & (JBUF - 1)][ch] - a) * t) * A[j];
+            }
+            f->pfb[ch] = y;
+            x[i * 2 + ch] = v + (0.6f * (v + y) - v) * m;
+        }
+        w = (w + 1) & (JBUF - 1);
+    }
+    f->jw = w;
+}
+
+/* ENIGMA JET: JET with a copy an octave up */
+static void enigma(Fx *f, int k, float *x, int n) {
+    if (!f->lr) { memset(pbuf[k & 1], 0, sizeof pbuf[0]); f->lr = 1; f->pw = 0; f->pe = 0; }
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n, s[2] = { x[i * 2], x[i * 2 + 1] };
+        shift1(f, k, 2.0f, 2048, s);
+        x[i * 2] += 0.45f * s[0] * m; x[i * 2 + 1] += 0.45f * s[1] * m;
+    }
+}
+
+/* SLICER: the 2 beats from the moment it went on, cut in 8 and played in another order (the control: one
+   of 5 patterns), over and over */
+static void slicer(DjDeck *d, Fx *f, int k, float *x, int n) {
+    static const unsigned char pat[5][8] = { { 0, 1, 2, 3, 0, 1, 2, 3 }, { 0, 0, 2, 2, 4, 4, 6, 6 },
+        { 0, 1, 0, 1, 4, 5, 4, 5 }, { 0, 0, 0, 0, 4, 4, 4, 4 }, { 0, 1, 2, 3, 3, 2, 1, 0 } };
+    float (*b)[2] = lbuf[k & 1];
+    if (f->kn && f->amt < 0.01f) f->lr = 0;
+    if (!f->lr) { f->lr = 1; f->lw = 0; f->rp = 0; }
+    const unsigned char *P = pat[(int)((f->pos + 1) / 2 * 4.999f)];
+    d->fx_pos = f->pos;
+    int S = (int)(beat_fr(d) * 2) / 8;
+    if (S > (LBUF - 8) / 8) S = (LBUF - 8) / 8;
+    if (S < 256) S = 256;
+    int L = S * 8;
+    if (f->rp >= L) f->rp = 0;
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        if (f->lw < LBUF) { b[f->lw][0] = x[i * 2]; b[f->lw][1] = x[i * 2 + 1]; f->lw++; }
+        int r = f->rp, s = r / S, q = r - s * S, j = P[s] * S + q;
+        int ci = s > 0 && P[s - 1] + 1 == P[s], co = s < 7 && P[s + 1] == P[s] + 1;   /* in order: no dip */
+        float a = !ci && q < 64 ? q / 64.0f : !co && S - q < 64 ? (S - q) / 64.0f : 1;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch];
+            x[i * 2 + ch] = v + (b[j][ch] * a - v) * m;
+        }
+        f->rp = r + 1 >= L ? 0 : r + 1;
+    }
+}
+
+/* FORMANT: three resonances between the vowels A E I O U (the control), moving a little on the beat */
+static void formant(DjDeck *d, Fx *f, float *x, int n) {
+    static const float F[5][3] = { { 800, 1150, 2900 }, { 350, 2000, 2800 }, { 270, 2140, 2950 },
+                                   { 450, 800, 2830 }, { 325, 700, 2530 } }, G[3] = { 1, 0.6f, 0.3f };
+    float c = f->pos + 0.2f * sinf(f->ph * (float)(4 * M_PI)), damp = 0.15f;
+    c = c > 1 ? 1 : c < -1 ? -1 : c;
+    d->fx_pos = f->pos;
+    float vw = (c + 1) / 2 * 3.999f, fr = vw - (int)vw, a1[3], a2[3], a3[3];
+    int v0 = (int)vw;
+    for (int j = 0; j < 3; j++) {
+        float fc = F[v0][j] + (F[v0 + 1][j] - F[v0][j]) * fr, g = tanf((float)(M_PI / OSR) * fc);
+        a1[j] = 1 / (1 + g * (g + damp)); a2[j] = g * a1[j]; a3[j] = g * a2[j];
+    }
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        for (int ch = 0; ch < 2; ch++) {
+            float v = x[i * 2 + ch], y = 0;
+            for (int j = 0; j < 3; j++) {
+                float *z = f->fz[ch][j], v3 = v + 1e-20f - z[1], q1 = a1[j] * z[0] + a2[j] * v3, q2 = z[1] + a2[j] * z[0] + a3[j] * v3;
+                z[0] = 2 * q1 - z[0]; z[1] = 2 * q2 - z[1];
+                y += G[j] * damp * q1;
+            }
+            x[i * 2 + ch] = v + (2.2f * y - v) * m;
+        }
+    }
+}
+
+/* RISER: from the moment it goes on, the bass thins out and a noise sweeps up, over 1, 2, 4 or 8 bars */
+static void riser(DjDeck *d, Fx *f, float *x, int n) {
+    static const float bars[4] = { 1, 2, 4, 8 };
+    if (f->kn && f->amt < 0.01f) f->tt = 0;
+    float len = beat_fr(d) * 4 * bars[(int)((f->pos + 1) / 2 * 3.999f)], pr = f->tt / len;
+    if (pr > 1) pr = 1;
+    if (f->tt < 1e7f) f->tt += n;
+    d->fx_pos = f->pos;
+    float A1[2], A2[2], A3[2], dm = 1.2f, nl = 0.3f * pr * pr;
+    for (int j = 0; j < 2; j++) {
+        float g = tanf((float)(M_PI / OSR) * (j ? 1000.0f * powf(10, pr) : 20.0f * powf(100, pr)));
+        A1[j] = 1 / (1 + g * (g + dm)); A2[j] = g * A1[j]; A3[j] = g * A2[j];
+    }
+    for (int i = 0; i < n; i++) {
+        float m = f->m0 + (f->m - f->m0) * i / n;
+        for (int ch = 0; ch < 2; ch++) {
+            f->seed = f->seed * 1664525u + 1013904223u;
+            float v = x[i * 2 + ch], y = 0, in[2] = { v, ((int32_t)f->seed) * (1.0f / 2147483648.0f) };
+            for (int j = 0; j < 2; j++) {
+                float *z = f->fz[ch][j], s = in[j] + 1e-20f, v3 = s - z[1], q1 = A1[j] * z[0] + A2[j] * v3, q2 = z[1] + A2[j] * z[0] + A3[j] * v3;
+                z[0] = 2 * q1 - z[0]; z[1] = 2 * q2 - z[1];
+                y += (s - dm * q1 - q2) * (j ? nl : 1);
+            }
+            x[i * 2 + ch] = v + (y - v) * m;
         }
     }
 }
@@ -584,18 +1435,18 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
     int fx = 0;
     if (a0 == 0 && target == 0) {
         if (d->fx || s->x.type) {                   /* silent: a new choice takes effect at once */
-            int want = d->fx >= FX_JET && d->fx <= FX_WAH ? d->fx : 0;
+            int want = d->fx >= FX_JET && d->fx <= FX_LAST ? d->fx : 0;
             if (want != s->x.type) {
                 fx_reset(&s->x, want);
                 if (want) { s->x.m = 1; s->x.age = JBUF; }
                 d->fx_pos = 0;
-            } else if (want == FX_ZIP) {
+            } else if (fx_once(want)) {
                 fx_reset(&s->x, want);              /* the head is back on pos for the next start */
                 s->x.m = 1; s->x.age = JBUF;
                 d->fx_pos = 0;
             }
             s->x.m0 = s->x.m;
-            if (s->x.type != FX_ZIP) fx = s->x.type;    /* JET / WAH run on: their tail ends without a step */
+            if (!fx_once(s->x.type) && s->x.type != FX_TRANS) fx = s->x.type;    /* JET / WAH run on: their tail ends without a step */
         }
         if (jp >= 0) d->pos = jp;
         if (d->blip > 0) { s->bpos = d->pos; s->bleft = s->btot = d->blip; d->blip = 0; }
@@ -624,6 +1475,7 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
             fx_ctl(d, &s->x, n);
             fx = s->x.type;
             if (fx == FX_ZIP) zip_plan(&s->x, d->fx == fx ? d->fx_dir : 0, r, n);
+            else if (fx == FX_BRAKE || fx == FX_BACKSPIN) tape_plan(&s->x, r, n);
         }
         double p1 = deck_voice(d, &S, &s->x, d->pos, r, n, out);
         if (jp >= 0) {
@@ -680,8 +1532,39 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
             if (a > pk) pk = a;
         }
     }
+    float sm0 = s->x.m0, sm = s->x.m;              /* 0.3.184: the knob's depth scales the mix */
+    s->x.m0 *= s->x.a0; s->x.m *= s->x.amt;
     if (fx == FX_JET) jet(d, &s->x, out, n);       /* after the EQ, before gain and fader */
-    else if (fx == FX_WAH) wah(d, &s->x, out, n);
+    else if (fx == FX_WAH) wah(d, &s->x, out, n, 0.4f, 0.75f);
+    else if (fx == FX_ECHO) echo(d, &s->x, k, out, n);
+    else if (fx == FX_CRUSH) crush(d, &s->x, out, n);
+    else if (fx == FX_TRANS) trans(d, &s->x, out, n);
+    else if (fx == FX_PHASER) phaser(d, &s->x, out, n);
+    else if (fx == FX_ROLL) roll(d, &s->x, k, out, n);
+    else if (fx == FX_ALIEN) alien(d, &s->x, out, n);
+    else if (fx == FX_FILTER) wah(d, &s->x, out, n, 1.41f, 1.0f);
+    else if (fx == FX_DELAY) delay(d, &s->x, k, out, n);
+    else if (fx == FX_DUB) delay(d, &s->x, k, out, n);
+    else if (fx == FX_SPIRAL) delay(d, &s->x, k, out, n);
+    else if (fx == FX_REVERB) reverb(&s->x, k, out, n);
+    else if (fx == FX_FLANGER) flanger(d, &s->x, out, n);
+    else if (fx == FX_NOISE) noise(&s->x, out, n);
+    else if (fx == FX_PITCH) pitch(&s->x, k, out, n);
+    else if (fx == FX_ROBOT) robot(&s->x, out, n);
+    else if (fx == FX_REVROLL) roll(d, &s->x, k, out, n);                   /* 0.3.187 */
+    else if ((fx >= FX_HPECHO && fx <= FX_DNECHO) || fx == FX_SPUP || fx == FX_SPDN || fx == FX_MT) echo2(d, &s->x, k, out, n);
+    else if (fx == FX_REVDLY || fx == FX_RGRAIN) revfx(d, &s->x, k, out, n);
+    else if (fx >= FX_TREM && fx <= FX_NLFO) lfofx(d, &s->x, out, n);
+    else if (fx == FX_CHORUS) chorus(d, &s->x, k, out, n);
+    else if (fx == FX_DIST) distort(d, &s->x, out, n);
+    else if (fx == FX_GATECOMP || fx == FX_SWEEP) gatecomp(d, &s->x, out, n);
+    else if (fx == FX_SPACE || fx == FX_RVUP || fx == FX_RVDN) reverb2(&s->x, k, out, n);
+    else if (fx == FX_MOBS || fx == FX_MOBT) mobius(d, &s->x, out, n);
+    else if (fx == FX_ENIGMA) { jet(d, &s->x, out, n); enigma(&s->x, k, out, n); }
+    else if (fx == FX_SLICER) slicer(d, &s->x, k, out, n);
+    else if (fx == FX_FORMANT) formant(d, &s->x, out, n);
+    else if (fx == FX_RISER) riser(d, &s->x, out, n);
+    s->x.m0 = sm0; s->x.m = sm;
     return pk > 1e-6f || a0 > 0;
 }
 
