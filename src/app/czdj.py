@@ -339,7 +339,8 @@ KILL_COL = (230, 40, 40)
 # 0.3.42: looks, esc > Look. Cyber: neon outlines with a glow, angled corners, beat pulse; Pioneer: the CDJ skin
 LOOKS = ("Pioneer",)    # 0.3.116: the neon Cyber look was removed
 # 0.3.67: esc > View -> Controller (the stacked mix screen) or Twin CDJ (two side-by-side decks)
-VIEWS = ("Controller", "Twin CDJ")
+# 0.8.0: a third view, Twin CDJ Wide: the same CDJ controls, but the waveforms span the whole width
+VIEWS = ("Controller", "Twin CDJ", "Twin CDJ Wide")
 CYBER = True
 # 0.3.115: esc > Display > Colours; each view keeps its own choice. "Default" is the look as it was.
 SCHEMES = (
@@ -365,6 +366,7 @@ SCHEMES = (
      ("Arctic", (235, 245, 255), (80, 185, 255), (0.95, 1.1, 1.25)),
      ("Forest", (110, 200, 80), (235, 200, 110), (0.85, 1.15, 0.75)),
      ("Candy", (255, 105, 190), (90, 225, 255), (1.2, 0.95, 1.3))))
+SCHEMES += (SCHEMES[1],)     # 0.8.0: Twin CDJ Wide shares the Twin CDJ colour sets
 TINT = None                 # the chosen scheme's panel tint (r, g, b), or None
 # 0.3.140: the loop section's colour per scheme, chosen to stand out against it (others: LOOP_AMBER)
 LOOP_AMBER = (255, 190, 0)
@@ -6961,7 +6963,7 @@ class App:
             last.append(p if isinstance(p, str) and p else None)
         if os.environ.get("CZDJ_NULL"):                  # 0.3.174: a silent test never replaces the user's last tracks
             last = self.cfg.get("last_tracks", last)
-        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, col0=self.cols[0], col1=self.cols[1], dir=self.dir,
+        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, col0=self.cols[0], col1=self.cols[1], col2=self.cols[2], dir=self.dir,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
@@ -12054,6 +12056,12 @@ class App:
     TKY = (89, 106, 123, 140)              # knob rows: HI MID LOW filter
     TGY = 72                               # 0.3.94: the gain knobs, above HI
 
+    # 0.8.0 Twin CDJ Wide: the same control row, with two full-width lanes above it (y 0..63)
+    WHY = (0, 32)                          # lane headers: badge, title, BPM, time left
+    WWY = (8, 40)                          # zoomed waveforms, full width, 16 px tall
+    WOY = (24, 56)                         # overviews, 8 px tall (the Twin strips)
+    WWH = 16                               # wide waveform height (the Twin lane is 26)
+
     def put(self, fr, x, y, p, bg=None):
         """0.3.42: a Skin patch at (x, y): RGBA patches are blended over the background once, then cached.
         0.3.67: bg selects the Classic or Twin background (the same patch can sit over either)."""
@@ -12098,7 +12106,7 @@ class App:
         b = self.make_bg_plain()
         if TINT:
             t = np.array(TINT, np.float32)
-            for a in (b, self.bg_twin):
+            for a in (b, self.bg_twin, self.bg_wide):
                 a[:] = np.minimum(255, a * t).astype(np.uint8)
         return b
 
@@ -12110,7 +12118,7 @@ class App:
         self.ov_half = {}                              # 0.3.67: half-width overviews for Twin CDJ
         if not hasattr(self, "jog_a"):
             self.jog_a, self.jog_t = [0.0, 0.0], time.monotonic()
-        Skin.set_jog(56 if self.view else 46)
+        Skin.set_jog(46 if self.view == 0 else 56)      # 0.8.0: Twin CDJ and Wide both use the 56 px jog
         t0 = time.monotonic()                   # 0.3.49: render every jog platter step now, not while playing
         for i in range(Skin.JOG_N):             # (lazy steps cost ~10 ms each on the Pi: the first loops stuttered)
             Skin.jog_lit(i)
@@ -12125,6 +12133,7 @@ class App:
         if CYBER:
             b = self.classic_gaps(self.make_bg_cyber())
             self.bg_twin = self.make_bg_twin(b)
+            self.bg_wide = self.make_bg_wide()          # 0.8.0: the full-width Twin
             return b
         self.sep = np.array((40, 40, 52), np.uint8)
         self.pulse = None
@@ -12170,8 +12179,16 @@ class App:
             (h, W, 3)).astype(np.uint8))
         wb[(h - 1) // 2:(h - 1) // 2 + 1] = (30, 30, 42)            # centre line
         self.wave_bgs = [wb, wb]
+        hw = self.WWH                                       # 0.8.0: the 16-row Twin CDJ Wide lane
+        yw = np.abs(np.arange(hw) - (hw - 1) / 2) / ((hw - 1) / 2)
+        wbw = np.ascontiguousarray(np.broadcast_to(
+            (np.array(WAVE_BG, np.float32) + ((1 - yw) ** 2)[:, None] * (12, 12, 20))[:, None, :],
+            (hw, W, 3)).astype(np.uint8))
+        wbw[(hw - 1) // 2:(hw - 1) // 2 + 1] = (30, 30, 42)
+        self.wave_bgs_wide = [wbw, wbw]
         b = self.classic_gaps(np.array(img))
         self.bg_twin = self.make_bg_twin(b)
+        self.bg_wide = self.make_bg_wide()              # 0.8.0: the full-width Twin
         return b
 
     def classic_gaps(self, b):
@@ -12248,6 +12265,25 @@ class App:
         s, f = "G", F7B
         for cx in (149.5, 170.5):
             lab(cx - dr.textlength(s, font=f) / 2, self.TGY + 2, s, f)
+        return np.array(img)
+
+    def make_bg_wide(self):
+        """0.8.0 Twin CDJ Wide: the Twin's control row from y 64 down is kept as it is; the top gets two
+        full-width lanes (header, 16 px wave, 8 px overview) instead of the two 160 px halves."""
+        arr = self.bg_twin.copy()
+        for di, hy in enumerate(self.WHY):
+            arr[hy:hy + 8, :] = PANEL
+            arr[self.WWY[di]:self.WWY[di] + self.WWH, :] = self.wave_bgs_wide[di]
+            arr[self.WOY[di]:self.WOY[di] + 8, :] = (6, 6, 10)
+        img = Image.fromarray(arr)
+        dr = ImageDraw.Draw(img)
+        for di, hy in enumerate(self.WHY):
+            dr.line((0, hy + 7, W - 1, hy + 7), fill=(44, 44, 58))
+            edge = tuple(int(v * 0.55) for v in DECK_COL[di])
+            y = self.WWY[di]
+            dr.rectangle((0, y, W - 1, y + self.WWH - 1), outline=edge)      # zoomed wave frame
+            oy = self.WOY[di]
+            dr.rectangle((2, oy, W - 3, oy + 7), outline=(32, 32, 42))
         return np.array(img)
 
     def silver_trim(self, img, dr):
@@ -12386,6 +12422,18 @@ class App:
             lane[(h - 1) // 2] = col * 0.22                    # centre line
             self.wave_bgs.append(np.ascontiguousarray(
                 np.broadcast_to(np.minimum(255, lane)[:, None, :], (h, W, 3)).astype(np.uint8)))
+        hw = self.WWH                                       # 0.8.0: the same lane, 16 rows tall
+        yw = np.abs(np.arange(hw) - (hw - 1) / 2) / ((hw - 1) / 2)
+        ew = np.minimum(np.arange(hw), hw - 1 - np.arange(hw)).astype(np.float32)
+        bw = np.array(WAVE_BG, np.float32) + ((1 - yw) ** 2)[:, None] * (5, 4, 12)
+        bw *= np.where(np.arange(hw) % 2, 0.85, 1.0)[:, None]
+        self.wave_bgs_wide = []
+        for di in range(2):
+            col = np.array(DECK_COL[di], np.float32)
+            lane = bw + np.exp(-ew / 0.8)[:, None] * col * 0.28
+            lane[(hw - 1) // 2] = col * 0.22
+            self.wave_bgs_wide.append(np.ascontiguousarray(
+                np.broadcast_to(np.minimum(255, lane)[:, None, :], (hw, W, 3)).astype(np.uint8)))
         f = np.linspace(0, 1, W)[:, None]
         self.sep = ((np.array(DECK_COL[0]) * (1 - f) + np.array(DECK_COL[1]) * f) * 0.45).astype(np.uint8)
         return np.array(img)
@@ -12398,15 +12446,21 @@ class App:
         sh = (0.62 + 0.38 * (1 - yy) ** 0.7)[:, None, None]
         self.wcol = [np.minimum(255, sh * np.array(c, np.float32) + 18 * (1 - yy)[:, None, None]).astype(np.uint8)
                      for c in (LOW_C, MID_C, HIGH_C)]
+        hw = self.WWH                                       # 0.8.0: the 16-row Twin CDJ Wide lane
+        yw = np.abs(np.arange(hw) - (hw - 1) / 2) / ((hw - 1) / 2)
+        shw = (0.62 + 0.38 * (1 - yw) ** 0.7)[:, None, None]
+        self.wcol_wide = [np.minimum(255, shw * np.array(c, np.float32) + 18 * (1 - yw)[:, None, None]).astype(np.uint8)
+                          for c in (LOW_C, MID_C, HIGH_C)]
 
-    def wave(self, fr, d, y0, x0=0, w=W):
+    def wave(self, fr, d, y0, x0=0, w=W, h=None):
         """0.3.67: x0 / w let Twin CDJ draw the same CDJ wave in each 160 px half;
-        the Classic call keeps its defaults and is unchanged."""
-        if CDRAW and self._c_wave(fr, d, y0, x0, w):
+        the Classic call keeps its defaults and is unchanged. 0.8.0: h gives Twin CDJ Wide its shorter lane."""
+        h = self.WH if h is None else h
+        if h == self.WH and CDRAW and self._c_wave(fr, d, y0, x0, w):
             return
-        h = self.WH
+        wb, wc = (self.wave_bgs, self.wcol) if h == self.WH else (self.wave_bgs_wide, self.wcol_wide)
         reg = fr[y0:y0 + h, x0:x0 + w]
-        reg[:] = self.wave_bgs[d.idx][:, x0:x0 + w]
+        reg[:] = wb[d.idx][:, x0:x0 + w]
         if not d.loaded:
             return
         pps = ZOOMS[self.zoom]
@@ -12422,7 +12476,7 @@ class App:
         hm = seg[:, 2] * (half / 255 * 0.8)
         hh = seg[:, 3] * (half / 255 * 0.55)
         yy = np.abs(np.arange(h) - (h - 1) / 2)[:, None]
-        lc, mc, hc = self.wcol
+        lc, mc, hc = wc
         np.copyto(reg, lc, where=(yy <= hl[None, :] + 0.4)[..., None])
         np.copyto(reg, mc, where=(yy <= hm[None, :])[..., None])
         np.copyto(reg, hc, where=(yy <= hh[None, :])[..., None])
@@ -12841,7 +12895,7 @@ class App:
         pm, ok = self.panel_motion()
         if pm is None or not pm.ptitles:
             return
-        show = ok and self.mode == "mix" and bool(self.view) and not self.jog_covered()
+        show = ok and self.mode == "mix" and self.view == 1 and not self.jog_covered()   # 0.8.0: Wide has no twin scroller
         marq = getattr(self, "marq", None)
         for d in self.decks:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
@@ -13180,7 +13234,7 @@ class App:
         self.cover_last = None
         if self.view:                                   # 0.3.67: Twin CDJ; keys and audio are unchanged
             self.dz = None
-            return self.draw_twin()
+            return self.draw_twin(self.view == 2)       # 0.8.0: view 2 = the full-width Twin
         if DIRTY and HIRES and self.mode not in ("menu", "help") and hd_lib() is not None:
             return self.draw_mix_dirty()
         self.dz = None
@@ -13583,37 +13637,61 @@ class App:
             c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
             fr[155:167, hx:hx + hw] = c if d.loaded and d.hot[j] is not None else (28, 28, 34)
 
-    def twin_text(self, dr):
+    def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
         if not hasattr(self, "marq"):
             self.marq = [(None, 0.0), (None, 0.0)]
         for d in self.decks:
             di, x0, x1 = d.idx, d.idx * self.TH, d.idx * self.TH + self.TH - 1
             col = DECK_COL[di]
-            dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
-            dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
-            if d.status:
-                pg = d.progress if d.status == "COPYING" else \
-                    self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0
-                dr.text((x0 + 17, -1), f"{d.status} {int(pg * 100)}%", font=F9B, fill=CUE_COL)
-                dr.rectangle((x0 + 17, 11, x0 + 17 + int(pg * 100), 13), fill=CUE_COL)
-            elif not d.loaded:
-                dr.text((x0 + 17, 4), "empty  -  tab: library", font=F9, fill=DIM)
+            now = time.monotonic()
+            if wide:                                 # 0.8.0: one header line across the full width
+                hy = self.WHY[di]
+                dr.rectangle((2, hy + 1, 10, hy + 6), fill=col)
+                dr.text((3, hy - 1), "AB"[di], font=F7B, fill=(0, 0, 0))
+                if d.status:
+                    pg = (d.progress if d.status == "COPYING" else
+                          (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
+                    dr.text((13, hy - 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
+                    dr.rectangle((13, hy + 6, 13 + int(pg * 120), hy + 7), fill=CUE_COL)
+                elif not d.loaded:
+                    dr.text((13, hy - 1), "empty  -  tab: library", font=F8, fill=DIM)
+                else:
+                    names = (d.title.upper(), (d.artist or "").upper())
+                    if self.marq[di][0] != names:
+                        self.marq[di] = (names, now)
+                    t = names[0] or names[1]
+                    dm_text(dr, 13, hy - 1, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
             else:
-                names = (d.title.upper(), (d.artist or "").upper())
-                now = time.monotonic()
-                if self.marq[di][0] != names:
-                    self.marq[di] = (names, now)
-                for y, t, c in ((0, names[0], SEG_ON), (9, names[1], ARTIST_C)):
-                    dm_text(dr, x0 + 17, y, marquee(t, 23, now - self.marq[di][1]), 23, c)
-            # the bar / beat counter under the wave
+                dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
+                dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
+                if d.status:
+                    pg = (d.progress if d.status == "COPYING" else
+                          (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
+                    dr.text((x0 + 17, -1), f"{d.status} {int(pg * 100)}%", font=F9B, fill=CUE_COL)
+                    dr.rectangle((x0 + 17, 11, x0 + 17 + int(pg * 100), 13), fill=CUE_COL)
+                elif not d.loaded:
+                    dr.text((x0 + 17, 4), "empty  -  tab: library", font=F9, fill=DIM)
+                else:
+                    names = (d.title.upper(), (d.artist or "").upper())
+                    if self.marq[di][0] != names:
+                        self.marq[di] = (names, now)
+                    for y, t, c in ((0, names[0], SEG_ON), (9, names[1], ARTIST_C)):
+                        dm_text(dr, x0 + 17, y, marquee(t, 23, now - self.marq[di][1]), 23, c)
+            # the bar / beat counter: under the Twin wave, on the Wide overview strip
             b = d.beat(d.heard()) if d.loaded else -1.0
             beat = int(b % 4) + 1 if b >= 0 else 0
-            sx = x0 + 3
-            for k in range(4):
-                xx = sx + k * 7
-                dr.rectangle((xx, 56, xx + 4, 62), fill=col if k < beat else (40, 40, 50))
-            if d.loaded and d.c.fx:                  # 0.3.135
+            if wide:
+                oy = self.WOY[di]
+                for k in range(4):
+                    xx = 3 + k * 7
+                    dr.rectangle((xx, oy + 2, xx + 4, oy + 5), fill=col if k < beat else (40, 40, 50))
+            else:
+                sx = x0 + 3
+                for k in range(4):
+                    xx = sx + k * 7
+                    dr.rectangle((xx, 56, xx + 4, 62), fill=col if k < beat else (40, 40, 50))
+            if d.loaded and d.c.fx and not wide:     # 0.3.135
                 self.fx_badge(dr, di, x0 + 87, 54)
             lb = d.loop_beats
             lt = f"LOOP {lb:g}" if lb >= 1 else f"LOOP 1/{round(1 / lb)}"
@@ -13627,7 +13705,10 @@ class App:
             else:
                 label, on = self.ind_net()
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
-            dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
+            if wide:
+                dr.text((W - 4 - lw, self.WHY[di] - 1), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
+            else:
+                dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
             if d.loaded:
                 x = tdx(di, 3)
                 # 0.3.144: top row pitch (left) and time left (right), BPM below
@@ -13658,16 +13739,22 @@ class App:
         """0.3.136: text like the output tag: green when connected, dim when not"""
         dr.text((x, y), label, font=font, fill=(60, 235, 110) if on else (90, 90, 105))
 
-    def draw_twin(self):
-        """0.3.67: the Twin CDJ mix screen: two mirrored 160 px decks around the divider"""
-        fr = self.bg_twin.copy()
+    def draw_twin(self, wide=False):
+        """0.3.67: the Twin CDJ mix screen: two mirrored 160 px decks around the divider.
+        0.8.0 wide: the same control row, but both waveform lanes span the whole 320 px."""
+        fr = (self.bg_wide if wide else self.bg_twin).copy()
         self.hisp = []
         for d in self.decks:
-            x0 = d.idx * self.TH
-            ox, ow = (0, self.TH - 2) if d.idx == 0 else (self.TH + 1, self.TH - 1)    # the gap hides nothing
-            self.overview(fr, d, self.TOY, ox, ow)
-            self.wave(fr, d, self.TWY, x0, self.TH)
-        fr[self.TWY:self.TWY + self.WH, self.TH - 2:self.TH + 1] = 0    # 0.3.79: dark gap between the two
+            if wide:
+                self.overview(fr, d, self.WOY[d.idx], 0, W)
+                self.wave(fr, d, self.WWY[d.idx], 0, W, self.WWH)
+            else:
+                x0 = d.idx * self.TH
+                ox, ow = (0, self.TH - 2) if d.idx == 0 else (self.TH + 1, self.TH - 1)    # the gap hides nothing
+                self.overview(fr, d, self.TOY, ox, ow)
+                self.wave(fr, d, self.TWY, x0, self.TH)
+        if not wide:
+            fr[self.TWY:self.TWY + self.WH, self.TH - 2:self.TH + 1] = 0    # 0.3.79: dark gap between the two
         self.jog_spin()
         now = time.monotonic()                  # 0.3.75: one dt for both meters (deck B's was ~0)
         self.peak_dt, self.peak_t = min(0.2, now - self.peak_t), now
@@ -13715,7 +13802,7 @@ class App:
                 dr.sprite(p, xy)
         for xy, t, f, c in self.twin_labels:             # 0.3.67 HIRES: fader / EQ labels
             dr.text(xy, t, font=f, fill=c)
-        self.twin_text(dr)
+        self.twin_text(dr, wide)
         if self.vid.active:
             self.draw_video_dot(dr)
         elif self.rec.active:
@@ -14413,12 +14500,12 @@ class App:
         sc = getattr(self.screen, "scroll", None)
         if sc is None:
             return
-        show = self.mode == "mix" and bool(self.view) and (not self.rec.active or self.vid.active)    # REC label on a lane
+        show = self.mode == "mix" and self.view == 1 and (not self.rec.active or self.vid.active)    # REC label on a lane
         if self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or self.vid.saving:
             show = False                        # a dialog or banner can cover the lane
         if self.toast_msg and time.monotonic() < self.toast_t + 0.1:
             show = show and self.TWY + self.WH <= 44                             # a toast starts at row 44
-        self.scroll_titles(sc, self.mode == "mix" and bool(self.view))
+        self.scroll_titles(sc, self.mode == "mix" and self.view == 1)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
             if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4 \
