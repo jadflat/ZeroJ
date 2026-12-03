@@ -1,0 +1,15 @@
+label panel-v1-busy
+started 2026-12-03T12:40:58Z
+repo /tmp/opencode/zj-wt-verify
+app /tmp/opencode/zj-wt-verify/src/app/czdj.py
+git 104d409
+python 3.12.10
+hires 0
+view 1
+inline 1
+fps 60
+scale 6
+keys /tmp/opencode/zj-wt-verify/tools/fps60/keys/busy.keys
+music C:/Users/djcli/AppData/Local/Temp/opencode/mixc/music
+cache_src C:/Users/djcli/AppData/Local/Temp/opencode/mixc/cache
+app_rc=0
