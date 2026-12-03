@@ -1,0 +1,6 @@
+# Menu smoke: open the settings menu, move the selection, take a shot, quit.
+2 esc
+3.0 down
+3.2 down
+4 shot menu
+5 quit
