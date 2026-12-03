@@ -1,6 +1,12 @@
 /* Mirror the Cardputer Zero panel to HDMI, integer-scaled and centred. Read-only on the source;
    low-priority user service. Only changed panel rows are written. The framebuffers are found by
-   size (their numbers can swap); CZDJ_MIRROR_SRC / CZDJ_MIRROR_DST override. */
+   size (their numbers can swap); CZDJ_MIRROR_SRC / CZDJ_MIRROR_DST override.
+   Linux-only: the framebuffer discovery, mmap and pacing live here; the portable hot loop is in
+   fb_mirror_core.h (shared with the PC benchmark). */
+#ifndef __linux__
+#error "fb_mirror is a Linux-only program; build fb_mirror_bench.c on a PC instead"
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
@@ -13,6 +19,8 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "fb_mirror_core.h"
 
 static volatile sig_atomic_t stop_flag;
 static void on_signal(int s) { (void)s; stop_flag = 1; }
@@ -48,7 +56,7 @@ int main(void) {
         nap(999999999);
         nap(999999999);
     }
-    double fps = 20.0;
+    double fps = 60.0;                       /* 0.7.7+: a full-speed mirror by default */
     const char *env = getenv("CZDJ_MIRROR_FPS");
     if (env && atof(env) > 0.5) fps = atof(env);
     long period = (long)(1000000000.0 / fps);
@@ -66,24 +74,24 @@ int main(void) {
     }
     int sw = sv.xres, sh = sv.yres, dw = dv.xres, dh = dv.yres;
     int sp = sf_.line_length / 2, dp = df_.line_length / 2;
-    int scale = dw / sw;
-    if (dh / sh < scale) scale = dh / sh;
-    if (scale < 1) scale = 1;
-    int ow = sw * scale, oh = sh * scale;
-    if (ow > dw || oh > dh) { fprintf(stderr, "the HDMI screen is smaller than the panel\n"); return 1; }
-    int ox = (dw - ow) / 2, oy = (dh - oh) / 2;
 
     uint16_t *src = mmap(NULL, sf_.line_length * sh, PROT_READ, MAP_SHARED, sf, 0);
     uint16_t *dst = mmap(NULL, df_.line_length * dh, PROT_READ | PROT_WRITE, MAP_SHARED, df, 0);
     if (src == MAP_FAILED || dst == MAP_FAILED) { perror("mmap"); return 1; }
     memset(dst, 0, df_.line_length * dh);
-    uint16_t *prev = malloc((size_t)sw * sh * 2), *row = malloc((size_t)ow * 2);
+
+    mirror_plan plan;
+    if (mirror_plan_init(&plan, sw, sh, sp, dw, dh, dp, dst) < 0) {
+        fprintf(stderr, "the HDMI screen is smaller than the panel\n"); return 1;
+    }
+    uint16_t *prev = malloc((size_t)sw * sh * 2), *row = malloc((size_t)plan.ow * 2);
     if (!prev || !row) { fprintf(stderr, "malloc failed\n"); return 1; }
     int first = 1;
 
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
-    printf("MIRROR %dx%d -> %dx%d %dx at (%d,%d) %.1ffps\n", sw, sh, dw, dh, scale, ox, oy, fps);
+    printf("MIRROR %dx%d -> %dx%d %dx at (%d,%d) %.1ffps\n",
+           sw, sh, dw, dh, plan.scale, plan.ox, plan.oy, fps);
     fflush(stdout);
     long frames = 0, loops = 0;
     int changed_fb = 0;
@@ -104,26 +112,14 @@ int main(void) {
                 break;
             }
         }
-        int changed = 0;
-        for (int y = 0; y < sh; y++) {
-            uint16_t *p = prev + y * sw;
-            if (!first && !memcmp(src + y * sp, p, (size_t)sw * 2)) continue;
-            memcpy(p, src + y * sp, (size_t)sw * 2);
-            for (int x = 0; x < sw; x++) {
-                uint16_t v = p[x], *q = row + x * scale;
-                for (int k = 0; k < scale; k++) q[k] = v;
-            }
-            for (int k = 0; k < scale; k++)
-                memcpy(dst + (oy + y * scale + k) * dp + ox, row, (size_t)ow * 2);
-            changed = 1;
-        }
+        int changed = mirror_frame(&plan, src, prev, row, first); /* rows written */
         first = 0;
-        frames += changed;
+        frames += (changed != 0);                   /* frames that actually changed */
         struct timespec cur;
         clock_gettime(CLOCK_MONOTONIC, &cur);
         long long due = (long long)next.tv_sec * 1000000000LL + next.tv_nsec;
         long long now = (long long)cur.tv_sec * 1000000000LL + cur.tv_nsec;
-        if (due < now) { next = cur; due = now; }
+        if (due < now) { next = cur; due = now; }   /* free-run: never burst to catch up */
         long long wait = due - now;
         if (wait > 0) nap(wait);
         next.tv_nsec += period;
