@@ -280,9 +280,7 @@ static int find_hdmi_crtc(void) {
         drmModeConnector *cn = drmModeGetConnector(c.fd, c.res->connectors[i]);
         if (!cn) continue;
         int hdmi = cn->connector_type == DRM_MODE_CONNECTOR_HDMIA
-                   || cn->connector_type == DRM_MODE_CONNECTOR_HDMIB
-                   || cn->connector_type == DRM_MODE_CONNECTOR_HDMIC
-                   || cn->connector_type == DRM_MODE_CONNECTOR_HDMID;
+                   || cn->connector_type == DRM_MODE_CONNECTOR_HDMIB;
         if (!hdmi || cn->connection != DRM_MODE_CONNECTED || !cn->count_modes) {
             drmModeFreeConnector(cn);
             continue;
@@ -450,10 +448,9 @@ static void page_flip(int fd, unsigned frame, unsigned sec, unsigned usec, void 
     (void)fd; (void)frame; (void)sec; (void)usec; (void)data;
     c.flip_pending = 0;
 }
-static void page_flip2(int fd, unsigned frame, uint64_t sec, uint64_t usec,
-                       unsigned crtc_id, void *data) {
+static void page_flip2(int fd, unsigned frame, unsigned int sec, unsigned int usec, void *data) {
     (void)fd; (void)frame; (void)sec; (void)usec; (void)data;
-    if (crtc_id == c.crtc_id) c.flip_pending = 0;
+    c.flip_pending = 0;
 }
 
 static void drain_events(int timeout_ms) {
@@ -497,8 +494,7 @@ static int setup_drm(void) {
         c.atomic_capable = 1;
         memset(&evctx, 0, sizeof evctx);
         evctx.version = DRM_EVENT_CONTEXT_VERSION;
-        evctx.page_flip_handler = page_flip;
-        evctx.page_flip_handler2 = page_flip2;
+        evctx.page_flip_handler = page_flip2;
     } else {
         errf("warning: atomic DRM not available: %s", strerror(errno));
     }
@@ -632,14 +628,6 @@ static void cleanup(void) {
                 errf("warning: cannot restore console CRTC: %s", strerror(errno));
         } else {
             errf("warning: no previous console framebuffer to restore");
-        }
-        if (c.saved_plane && c.saved_plane->fb_id && c.saved_plane->crtc_id) {
-            drmModePlane *p = c.saved_plane;
-            uint32_t crtc = p->crtc_id ? p->crtc_id : c.crtc_id;
-            if (drmModeSetPlane(c.fd, c.plane_id, crtc, p->fb_id, 0,
-                                p->crtc_x, p->crtc_y, p->crtc_w, p->crtc_h,
-                                p->src_x, p->src_y, p->src_w, p->src_h))
-                errf("warning: cannot restore original plane state: %s", strerror(errno));
         }
         for (int i = 0; i < c.nbuf; i++) {
             if (c.buf[i]) munmap(c.buf[i], c.map_len[i]);
