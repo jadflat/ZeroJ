@@ -5503,7 +5503,7 @@ RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
-MENU = ["Resume", "303 Lead", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
+MENU = ["Resume", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
         "Display", "Network", "Remap keys", "Keys help", "Quit"]
 # 0.8.0: 303 lead. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
 SYN_STEPS, SYN_PAGE = 64, 16
@@ -10162,9 +10162,6 @@ class App:
             elif m == "Audio outputs":
                 self.menu, self.menu_i = AUDMENU, 0
                 self.aud_refresh()
-            elif m == "303 Lead":
-                if k in ("enter", "space", "right", "c"):
-                    self.syn_open()
             elif m == "Resume":
                 self.mode = "mix"
             elif m == "Controller sound":            # 0.3.190
@@ -11953,10 +11950,6 @@ class App:
                     "Devices": f"{len(b['devs'])} found",
                     "Trust/Pair": short, "Connect": mac, "Disconnect": mac,
                     "Forget": mac}.get(m, "")
-        if m == "303 Lead":
-            s = self.syn
-            state = "PLAY" if (s["play"] and s["on"]) else "On" if s["on"] else "Off"
-            return state + f" {s['bpm']:.0f}"
         if m == "Pop ups":
             return "On" if self.cfg.get("popups", False) else "Off"
         if self.menu is GROUPS["Pop up types"]:
