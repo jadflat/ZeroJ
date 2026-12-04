@@ -11,14 +11,21 @@ nothing). "--remove-settings" takes the WirePlumber files out of the user's sett
 NATIVE 1080 (default) -> CZDJ_HIRES=1 / CZDJ_SCALE=6 (the app draws on the HDMI screen too);
                          needs a connected monitor with a 1920x1080 16 bpp framebuffer,
                          else as MIRROR.
-MIRROR                -> fb_mirror (beside this file) run as our child, at nice 19; restarted when
-                         it ends (it ends when a screen changes). Dies with this process.
+MIRROR                -> hvs_mirror (beside this file, started with --mirror) when it is present
+                         and executable: the VC4 overlay plane, atomic page flips, ~60 fps. It needs
+                         DRM master; if it cannot start or exits 1 (no master / cannot present) we
+                         drop to fb_mirror (CPU) for the rest of this session - never both at once,
+                         restarts still throttled to one per 2 s, and a helper we stop ourselves on
+                         shutdown is not a failure. CZDJ_MIRROR_BIN pins the binary and skips HVS.
+                         Either child is run as ours at nice 19 and dies with this process.
 OFF                   -> HDMI blanked; built-in panel only.
 PANEL (not a setting) -> the chosen mode cannot work here: panel only, HDMI left alone.
 
-Offline tests: CZDJ_WRAPPER_CMD (command hook for systemctl/dd), CZDJ_WRAPPER_PYTHON /
-CZDJ_WRAPPER_APP (fake interpreter / app), CZDJ_LAUNCH_SYS (fake /sys), CZDJ_MIRROR_BIN (fake
-mirror), CZDJ_WP_DIR (the WirePlumber settings folder), CZDJ_LAUNCH_STATE (state file).
+Offline tests: tests/test_czdj_launch.py. Knobs: CZDJ_WRAPPER_CMD (command hook for systemctl/dd),
+CZDJ_WRAPPER_PYTHON / CZDJ_WRAPPER_APP (fake interpreter / app), CZDJ_LAUNCH_SYS (fake /sys),
+CZDJ_MIRROR_BIN (fake mirror, hard override: no HVS preference), CZDJ_FB_BIN / CZDJ_HVS_BIN (move
+the default CPU mirror / HVS helper), CZDJ_WP_DIR (the WirePlumber settings folder),
+CZDJ_LAUNCH_STATE (state file).
 No shell=True anywhere.
 """
 import glob
@@ -115,11 +122,27 @@ def native_ok():
 
 
 def mirror_bin():
-    return os.environ.get("CZDJ_MIRROR_BIN") or os.path.join(HERE, "fb_mirror")
+    """a hard override: one exact helper, no HVS preference"""
+    return os.environ.get("CZDJ_MIRROR_BIN")
+
+
+def hvs_bin():
+    return os.environ.get("CZDJ_HVS_BIN") or os.path.join(HERE, "hvs_mirror")
+
+
+def fb_bin():
+    return os.environ.get("CZDJ_FB_BIN") or os.path.join(HERE, "fb_mirror")
+
+
+def hvs_ok():
+    p = hvs_bin()
+    return os.path.isfile(p) and os.access(p, os.X_OK)
 
 
 def has_mirror():
-    return os.path.isfile(mirror_bin())
+    if mirror_bin():
+        return os.path.isfile(mirror_bin())
+    return os.path.isfile(fb_bin()) or hvs_ok()
 
 
 def _die_with_parent():
@@ -130,20 +153,39 @@ def _die_with_parent():
         pass
 
 
-def start_mirror():
-    """the child process, or None"""
-    path = mirror_bin()
-    argv = [sys.executable, "-B", path] if path.lower().endswith(".py") else [path]
+def mirror_log():
+    p = os.environ.get("CZDJ_MIRROR_LOG")
+    if p:
+        return p
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return os.path.join(base, "cz-dj-mirror.log")
+
+
+def start_mirror(path, args=()):
+    """the child process, or None. Its output goes to mirror_log() (fps / plane / errors)."""
+    argv = [path] + list(args)
+    if path.lower().endswith(".py"):
+        argv = [sys.executable, "-B", path] + list(args)
     kw = {}
     if sys.platform.startswith("linux"):
         kw["preexec_fn"] = _die_with_parent
         if os.path.exists("/usr/bin/nice"):
             argv = ["/usr/bin/nice", "-n", "19"] + argv
+    log = None
     try:
-        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, **kw)
+        log = open(mirror_log(), "ab", buffering=0)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        log.write((f"[{stamp}] " + " ".join(argv) + "\n").encode())
+    except OSError:
+        log = None
+    try:
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
+                                stderr=log or subprocess.DEVNULL, **kw)
     except OSError:
         return None
+    finally:
+        if log is not None:
+            log.close()
 
 
 def stop_mirror(p):
@@ -355,10 +397,23 @@ def main():
         if mode != "MIRROR":
             return child[0].wait()
         last = -MIRROR_EVERY
+        # 0.8.1: prefer the HVS overlay plane; a hard CZDJ_MIRROR_BIN override skips the choice.
+        # HVS exit 1 (no DRM master / cannot present) or a failed start drops to the CPU mirror for
+        # the rest of the session. A clean exit (a screen changed) restarts the same helper.
+        use_hvs = not mirror_bin() and hvs_ok()
         while True:
             if (mirror is None or mirror.poll() is not None) and time.monotonic() - last >= MIRROR_EVERY:
+                if use_hvs and mirror is not None and mirror.returncode not in (0, None):
+                    use_hvs = False                     # HVS refused: CPU mirror from here on
                 last = time.monotonic()
-                mirror = start_mirror()
+                if mirror_bin():
+                    mirror = start_mirror(mirror_bin())
+                elif use_hvs:
+                    mirror = start_mirror(hvs_bin(), ("--mirror",))
+                    if mirror is None:
+                        use_hvs, mirror = False, start_mirror(fb_bin())
+                else:
+                    mirror = start_mirror(fb_bin())
             try:
                 return child[0].wait(0.5)
             except subprocess.TimeoutExpired:

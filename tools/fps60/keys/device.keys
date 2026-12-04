@@ -1,0 +1,24 @@
+# Device run: 30 s, library load of two tracks, both playing, a jog nudge and a crossfade.
+# Loads use the same steps as the PC harness, so a music folder with exactly two tracks works.
+2 tab
+2.5 down
+2.7 down
+3.0 z
+7 say after A
+8 tab
+8.4 down
+8.8 c
+12 say after B
+12.5 w
+13 o
+18 shot device-A
+20 x down
+20.8 x up
+21.5 m down
+22.2 m up
+23 b
+23.2 b
+23.4 b
+25 shot device-busy
+27.5 shot device-cross
+30 quit

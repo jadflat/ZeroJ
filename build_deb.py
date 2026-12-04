@@ -25,7 +25,7 @@ APP_FILES = ("czdj.py", "czdj_launch.py", "cz.py", "djanalyze.py", "djbt.py", "d
 # library: (source, extra compiler flags)
 LIBS = {"libdjeng.so": ("djeng.c", ["-ffast-math"]), "libczhdmi.so": ("czhdmi.c", ["-ffast-math"]),
         "libczmix.so": ("czmix.c", [])}
-PROGRAMS = {"fb_mirror": "fb_mirror.c"}
+PROGRAMS = {"fb_mirror": "fb_mirror.c", "hvs_mirror": "hvs_mirror.c"}
 # (package path, path under src/ or bin/, mode)
 FILES = ([(f"{LIB_DIR}/{n}", f"app/{n}", 0o644) for n in APP_FILES] +
          [(f"{LIB_DIR}/60-cz-dj.conf", "app/60-cz-dj.conf", 0o644)] +
@@ -104,7 +104,7 @@ def policy(files, scripts):
             bad.append(f"{path}: mode {mode:o}")
         if path.endswith((".service", ".rules", ".timer", ".socket", ".pyc")) or "/sudoers" in path:
             bad.append(f"{path}: kind not shipped by this edition")
-        if path.endswith((".so", "fb_mirror")):
+        if path.endswith((".so", "fb_mirror", "hvs_mirror")):
             if data[:4] != b"\x7fELF" or data[18:20] != b"\xb7\x00":
                 bad.append(f"{path}: not an aarch64 ELF file")
     if scripts:
