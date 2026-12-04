@@ -2,6 +2,14 @@
 
 ## 0.8.2
 
+- **Wide header:** one fixed A/B tag (clean coloured tag, letter in the LCD dot font), then
+  `ARTIST  -  TRACK` with the artist in pink; the line only scrolls past the full 50-cell width.
+- **60 fps on HDMI NATIVE:** the scroller drives the two waveform lanes and an overflowing title
+  line; the rest of the screen keeps composing at the app rate.
+- **CDJ display:** elapsed time counts up under the remaining time; the pitch decimal lines up with
+  the BPM; the display carries the same ghost-dot grid as the track names.
+- **CUE/PLAY** sit 2 px lower in the Wide layout; the jog hub shows only the headphone cue.
+- `CZDJ_AUTOPLAY=1` starts the restored decks playing for a launch (not saved).
 - **One view:** the split Twin CDJ screen is removed. Twin CDJ Wide (full-width waveforms) is the
   only mix screen; the Display menu no longer offers View.
 - The deck tag's A / B uses the same dot font and size as the track names (bare dots over the
