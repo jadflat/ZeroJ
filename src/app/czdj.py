@@ -13599,11 +13599,20 @@ class App:
         cy, py = (103, 131) if wide else (106, 131)
         self.put_hi(fr, tdx(di, 20), cy, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
         self.put_hi(fr, tdx(di, 20), py, Skin.disc("play", bool(play), 20), self.bg_twin)
-        # four hot-cue pads
-        for j in range(4):
-            hx, hw = twin_pad(di, j)
-            c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
-            fr[155:167, hx:hx + hw] = c if d.loaded and d.hot[j] is not None else (28, 28, 34)
+        # four hot-cue pads: drawn by pbutton in twin_text (same rubber look as SYNC / LOOP)
+
+    TAG_GLYPHS = {
+        "A": ("010", "101", "111", "101", "101"),
+        "B": ("110", "101", "110", "101", "110"),
+    }
+
+    def tag_letter(self, dr, x, y, ch):
+        """0.8.1: a 3x5 block letter for the deck tag: crisp at 1x, exact on the 6x grid, and it paints
+        only its on-pixels, so it never eats the tag's fill (dm_text would paint its off-dots too)."""
+        for r, row in enumerate(self.TAG_GLYPHS[ch]):
+            for c, on in enumerate(row):
+                if on == "1":
+                    dr.rectangle((x + c, y + r, x + c, y + r), fill=(0, 0, 0))
 
     def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
@@ -13617,8 +13626,8 @@ class App:
                 hy = self.WHY[di]
                 tagw = int(dr.textlength("AB"[di], font=F8B)) + 4   # 0.8.0: the tag fits the letter
                 dr.rectangle((1, hy, tagw, hy + 8), fill=col)
-                dr.text((3, hy - 1), "AB"[di], font=F8B, fill=(0, 0, 0))   # ink sits 1 px in from each edge
-                tx0 = tagw + 3
+                self.tag_letter(dr, 4, hy + 2, "AB"[di])                   # 3x5 block glyph, centred in the tag
+                tx0 = tagw + 6                                   # a little air before the title
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
@@ -13687,15 +13696,11 @@ class App:
                 rt = f"-{mmssf(left)}"
                 clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
                 seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
-            for j in range(4):
+            for j in range(4):                       # 0.8.1: the pads use pbutton's rubber look
                 hx, hw = twin_pad(di, j)
                 c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
                 on = d.loaded and d.hot[j] is not None
-                dr.rectangle((hx, 155, hx + hw - 1, 166), fill=c if on else (28, 28, 34),
-                             outline=c if on else (55, 55, 68))
-                s = "ABCD"[j]
-                dr.text((hx + hw / 2 - dr.textlength(s, font=F8B) / 2, 156), s, font=F8B,
-                        fill=(10, 10, 10) if on else DIM)
+                self.pbutton(dr, hx, 155, hw, 12, "ABCD"[j], on, c, F8B)
             if wide:                                 # 0.8.0: SYNC stays clear of the tempo fader
                 self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
             else:
