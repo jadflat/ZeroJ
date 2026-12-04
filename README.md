@@ -1,6 +1,8 @@
-# ZeroJ 0.8.2
+# ZeroJ 0.8.3
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
+
+![ZeroJ start-up](docs/splash.gif)
 
 <p align="center"><img src="docs/zeroj-photo.jpg" alt="ZeroJ running on a Cardputer Zero, with DJ headphones"></p>
 
@@ -47,16 +49,16 @@ levels, equaliser, pitch step, view) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.8.2_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.8.3_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.8.2_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.8.3_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.8.2_arm64.deb
+   sudo apt install ./cz-dj_0.8.3_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
