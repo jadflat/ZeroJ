@@ -1,4 +1,4 @@
-# 303 Lead smoke: menu > 303 Lead (index 1), take two shots, quit.
+# DISABLED in 0.8.3: the 303 Lead menu entry is removed (synth code dormant); menu index 1 no longer opens it.
 2 esc
 2.5 down
 3 enter
