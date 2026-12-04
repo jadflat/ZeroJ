@@ -13632,8 +13632,10 @@ class App:
         play = d.playing or (d.loaded and not d.playing and blink)
         jx = tdx(di, self.TJX)
         self.jog(fr, d, jx, self.TJY + dj, self.bg_twin)
-        self.put_hi(fr, tdx(di, 20), 106 + dd, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
-        self.put_hi(fr, tdx(di, 20), 131 + dd, Skin.disc("play", bool(play), 20), self.bg_twin)
+        # 0.8.0 wide: CUE and PLAY sit symmetrically inside the jog's height (2 px in at each end)
+        cy, py = (102, 130) if wide else (106, 131)
+        self.put_hi(fr, tdx(di, 20), cy, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
+        self.put_hi(fr, tdx(di, 20), py, Skin.disc("play", bool(play), 20), self.bg_twin)
         # four hot-cue pads
         for j in range(4):
             hx, hw = twin_pad(di, j)
