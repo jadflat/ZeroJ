@@ -444,6 +444,7 @@ class FastDraw(ImageDraw.ImageDraw):
             self._pil = None
             self.img = img
             self.ov = self.fr = self.basearr = None
+            self.panel_only = []        # 0.8.3: strips only the built-in panel sees (the HDMI clock lane draws those)
             self.palette = None
             self._image = None
             self.im = None
@@ -456,6 +457,7 @@ class FastDraw(ImageDraw.ImageDraw):
         super().__init__(img)
         self.img = img
         self.ov = self.fr = self.basearr = None
+        self.panel_only = []        # 0.8.3: strips only the built-in panel sees (the HDMI clock lane draws those)
         self._np = None
         self._npp = None
         self._pil = img
@@ -740,7 +742,11 @@ class FastDraw(ImageDraw.ImageDraw):
         if self.ov is None:
             return np.asarray(self.img)
         self.basearr = np.asarray(self.img)
-        if not self.ov:
+        po = self.panel_only
+        if po:                                     # 0.8.3: the HDMI clock lane owns these boxes: basearr stays clean
+            for pos, src in po:                    # the panel frame gets its LCD digits, the HDMI overlays never see them
+                self.img.paste(src, pos)
+        if not self.ov and not po:
             self.fr = self.basearr
             return self.fr
         for o in self.ov:
@@ -4932,6 +4938,16 @@ class Scroller:
                           None if p is None else p.ctypes.data, 0 if p is None else panel.s.stride // 2, W, H,
                           self.jstats))
                 self.jthread.start()
+        # 0.8.3: the CDJ clock LCDs have their own 60 fps lane (CZDJ_CLOCK60=0: drawn by Python as before).
+        # An older libczhdmi (hd_version < 12) has no clock symbols: the lane stays off, nothing changes.
+        self.ckeep = [None, None]
+        self.clocks = bool(out is not None and getattr(L, "hd_clock_set", None) is not None and
+                           L.hd_version() >= 12 and os.environ.get("CZDJ_CLOCK60", "1") != "0")
+        if self.clocks:
+            L.hd_clock_set.argtypes = [i, i, vp, vp, vp, vp]
+            L.hd_clock_set.restype = None
+            L.hd_clock_draw.argtypes = [C.c_double, i, vp, i, i, i, i, i]
+            L.hd_clock_draw.restype = i
         L.hd_scroll_start()
         self.thread = None
         if fd is not None:                       # None: tests call hd_scroll_draw themselves
@@ -4981,6 +4997,24 @@ class Scroller:
         self.L.hd_text_set(k, ints, dbl, strip.ctypes.data)
         box = (x // SCALE, y // SCALE, -(-(x + w) // SCALE), -(-(y + h) // SCALE))
         self.tkeep[k] = (box, strip)             # alive while C may read it
+
+    def clock(self, k, v=None, d=None, bg=None, tiles=None, refs=None):
+        """0.8.3: hand a deck's CDJ clock LCD to the clock thread, or take it back (v None).
+        v: (x0, y0, fresh) low-res px; d: (pos, speed, t0, la, lb, dur, tempo, eff_bpm) in seconds / %;
+        bg: (18*SCALE, 100*SCALE) and tiles: (4 colours, 16 chars, 9*SCALE, 6*SCALE) uint16 RGB565,
+        kept alive by refs while C may read them."""
+        old = self.ckeep[k]
+        if v is None:
+            if old is not None:
+                self.L.hd_clock_set(k, SCALE, None, None, None, None)
+                self.out.redraw.append(old[0])           # the compositor takes the box back
+                self.ckeep[k] = None
+            return
+        if old is None:
+            self.out.sync()                      # a frame still being copied must not land on top
+        ints, dbl = (C.c_int32 * 3)(*v), (C.c_double * 8)(*d)
+        self.L.hd_clock_set(k, SCALE, ints, dbl, _ptr(bg), _ptr(tiles))
+        self.ckeep[k] = ((v[0], v[1], v[0] + 100, v[1] + 18), refs)    # alive while C may read them
 
     def jog(self, k, v=None, d=None, ptrs=None, cols=None, box=None, refs=None):
         """0.3.108: hand a deck's jog wheel to the jog thread (JogHi.cargs), or take it back"""
@@ -5046,6 +5080,8 @@ class Scroller:
             self.jthread.join(1.0)
         for k in (0, 1):
             self.jog(k)
+        for k in (0, 1):
+            self.clock(k)
         for k in (0, 1):
             self.lane(k)
         for k in (0, 1):
@@ -12872,6 +12908,13 @@ class App:
         return bool(HIRES and CDRAW and sc is not None and sc.jogs and JogHi.lib() and JogHi.fast and
                     Skin.JOG * SCALE <= 384 and self.mode == "mix" and not self.jog_covered())
 
+    def clock_free(self):
+        """0.8.3: the clock lane may own the HDMI LCD boxes: a mix screen with nothing that can cover
+        them, the dot-matrix numbers the tiles are packed from, and a version 12 libczhdmi lane"""
+        sc = getattr(self.screen, "scroll", None)
+        return bool(HIRES and CDRAW and sc is not None and sc.clocks and SEG_DM and
+                    self.mode == "mix" and not self.jog_covered())
+
     def panel_motion(self):
         """0.3.110: (the Scroller that can write the built-in panel or None, the panel is still its own)"""
         sc = getattr(self.screen, "scroll", None)
@@ -13651,10 +13694,17 @@ class App:
                     hi[r * S:(r + 1) * S, c * S:(c + 1) * S, 3] = dot
             dr.dm_patch(("tag", ch, tuple(col)), Image.new("RGBA", (5, 7)), hi, (x, y))
 
+    def panel_clock(self, dr, x, y, text, col):
+        """0.8.3: one clock field for the built-in panel only (the HDMI clock lane paints its own copy):
+        the same dm_strip the seg_text path pastes, queued for FastDraw.frame() to paste after basearr"""
+        lo = dm_strip(text, len(text), col)[0]
+        dr.panel_only.append(((int(x), int(y)), lo))
+
     def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
         if not hasattr(self, "marq"):
             self.marq = [(None, 0.0), (None, 0.0)]
+        clk = self.clock_free()          # 0.8.3: the clock lane draws the LCD on HDMI: the digits go to the panel only
         for d in self.decks:
             di, x0, x1 = d.idx, d.idx * self.TH, d.idx * self.TH + self.TH - 1
             col = DECK_COL[di]
@@ -13739,13 +13789,26 @@ class App:
                 # 0.8.2: put the pitch's decimal point exactly under the BPM's
                 bpm_s = f"{d.eff_bpm():.2f}"
                 px0 = x + 3 + seg_width(bpm_s.split(".")[0], 9) - seg_width(pt.split(".")[0], 9)
-                seg_text(dr, px0, 66, pt, 9, SEG_ON)
                 left = (d.n - d.heard()) / SR
                 rt = f"-{mmssf(left)}"
-                clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
-                seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
                 el = mmssf(d.heard() / SR)             # 0.8.2: elapsed, counting up under the remaining
-                seg_text(dr, x + 95 - seg_width(el, 9), 75, el, 9, (70, 80, 100))
+                if clk:
+                    # 0.8.3: the C clock lane paints these boxes on HDMI at 60 fps (same strings, same
+                    # places): the strips only reach the panel frame, never the overlays or basearr.
+                    # The remaining time keeps clock_text's two-strip split (head + ff), so the column
+                    # between them stays the baked ghost dot, exactly as the pasted overlays paint it
+                    self.panel_clock(dr, px0, 66, pt, SEG_ON)
+                    rx, rhead = x + 95 - seg_width(rt, 9), rt[:-2]
+                    rc = SEG_RED if left < 30 else SEG_ON
+                    self.panel_clock(dr, rx, 66, rhead, rc)
+                    self.panel_clock(dr, rx + len(rhead) * 6, 66, rt[-2:], rc)
+                    self.panel_clock(dr, x + 3, 75, bpm_s, col)
+                    self.panel_clock(dr, x + 95 - seg_width(el, 9), 75, el, (70, 80, 100))
+                else:
+                    seg_text(dr, px0, 66, pt, 9, SEG_ON)
+                    clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
+                    seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
+                    seg_text(dr, x + 95 - seg_width(el, 9), 75, el, 9, (70, 80, 100))
             for j in range(4):                       # 0.8.1: the pads use pbutton's rubber look
                 hx, hw = twin_pad(di, j)
                 c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
@@ -14499,6 +14562,8 @@ class App:
 
     scroll_key = None
     scroll_names = {}
+    clock_keys = [None, None]           # 0.8.3: what the clock lane was last given per deck
+    clock_assets_cache = None           # (look, scale, colour) -> (LCD background, glyph tiles), RGB565
 
     def scroll_titles(self, sc, show):
         """0.8.2: the Wide title line is the scroller's when it overflows its 34 cells, so it moves at
@@ -14523,10 +14588,65 @@ class App:
                 strip = self.scroll_names[key] = np.ascontiguousarray(np.concatenate([a, b], axis=1))
             sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (50 * 6 - 1) * SCALE, t0)
 
+    def clock_assets(self, di):
+        """0.8.3: the clock lane's pixels for a deck, cached by (deck, look, scale, colour): the LCD rows
+        of the baked Wide background (18 x 100 low-res, rows 66..83) nearest-upscaled by SCALE, and one
+        tile per character of "0123456789+-.:% " for each of the four readout colours (SEG_ON, SEG_RED,
+        the elapsed grey, the deck colour) — both contiguous uint16 RGB565 for C to stamp directly."""
+        key = (di, id(self.bg_wide), SCALE, tuple(DECK_COL[di]), SEG_DM)   # per deck: the crops differ
+        ca = self.clock_assets_cache
+        if ca is None:
+            ca = App.clock_assets_cache = {}
+        e = ca.get(key)
+        if e is not None:
+            return e
+        if len(ca) > 8:
+            ca.clear()
+
+        def pack(a):
+            a = a.astype(np.uint16)
+            return ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+
+        s = SCALE
+        bg = np.ascontiguousarray(pack(np.repeat(np.repeat(
+            self.bg_wide[66:84, tdx(di, 0):tdx(di, 100)], s, 0), s, 1)))
+        chars = "0123456789+-.:% "
+        t = np.empty((4 * len(chars), 9 * s, 6 * s), np.uint16)
+        for ci, col in enumerate((SEG_ON, SEG_RED, (70, 80, 100), DECK_COL[di])):
+            for gi, g in enumerate(chars):
+                t[ci * len(chars) + gi] = pack(_dm_tile(dm_fold(g), col)[..., :3])
+        e = ca[key] = (bg, np.ascontiguousarray(t))
+        return e
+
+    def scroll_clocks(self, sc, show):
+        """0.8.3: a loaded deck's CDJ clock LCD goes to the clock lane (60 fps) while nothing covers it
+        (the frames where twin_text queues the digits for the panel only); else hand the box back.
+        fresh (hd_clock_set's v[2]) is sent when the look/colours or the track changed (a new bg/tiles
+        identity) and when NativeOut is about to compose the whole frame from scratch (out.first, e.g.
+        after its reset()): that pass paints over the lane's box, so C must stamp all of it again.
+        Scroller.clock's first-set path calls out.sync() so no compose is in flight when the box is armed."""
+        show = show and self.clock_free()
+        for d in self.decks:
+            di = d.idx
+            if not (show and d.loaded):
+                sc.clock(di)
+                self.clock_keys[di] = None
+                continue
+            bg, tiles = self.clock_assets(di)
+            key = (id(bg), id(tiles), id(d.pcm))          # look, colours and track: C stamps all over
+            fresh = self.clock_keys[di] != key or bool(sc.out.first)
+            self.clock_keys[di] = key
+            run, lp = d.playing or d.preview, d.loop
+            t0 = d.vis_t if d.vis is not None else time.monotonic()
+            sc.clock(di, (tdx(di, 0), 66, int(fresh)),
+                     (d.heard() / SR, d.rate_now if run else 0.0, t0,
+                      lp[0] / SR if lp else 0.0, lp[1] / SR if lp else 0.0,
+                      d.n / SR, d.tempo, d.eff_bpm()), bg, tiles, (bg, tiles))
+
     def scroll_lanes(self):
         """0.8.2: the HDMI scroller draws the two full-width waveform lanes at its own 60 fps, while the
-        rest of the NATIVE screen is composed at the app's rate. Only the zoomed waves; titles, LCDs and
-        the overview strips stay with the app."""
+        rest of the NATIVE screen is composed at the app's rate. Only the zoomed waves; 0.8.3 adds the
+        clock lane for the two CDJ LCDs (scroll_clocks); the overview strips stay with the app."""
         sc = getattr(self.screen, "scroll", None)
         if sc is None:
             return
@@ -14536,6 +14656,7 @@ class App:
         if self.toast_msg and time.monotonic() < self.toast_t:
             show = False                        # 0.8.2: the toast would be painted over by the 60 fps lanes
         self.scroll_titles(sc, show)
+        self.scroll_clocks(sc, show)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
             if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4                     or not arr.flags.c_contiguous:
