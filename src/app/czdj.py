@@ -12219,6 +12219,9 @@ class App:
             arr[64:170, x0:x1 + 1] = DECK_BG
             x = tdx(di, 3)
             arr[65:86, x:x + 98] = LCD_BG
+        for gx in (3, 219):                                       # 0.8.2: LCD dot grid
+            for gy in range(67, 85, 2):
+                arr[gy, gx + 2:gx + 96:2] = (14, 24, 34)
         arr[:, 159:161] = (60, 60, 74)                            # the divider
         arr[self.TWY:self.TOY + 8, self.TH - 2:self.TH + 1] = 0   # 0.3.80: black down both waveform rows
         arr[self.TWY + self.WH:self.TOY] = 0                      # and between them
@@ -13593,6 +13596,24 @@ class App:
         self.put_hi(fr, tdx(di, 20), py, Skin.disc("play", bool(play), 20), self.bg_twin)
         # four hot-cue pads: drawn by pbutton in twin_text (same rubber look as SYNC / LOOP)
 
+    def tag_letter(self, dr, x, y, ch, col):
+        """0.8.2: A / B on the same dot grid as the track names: dim ghost dots behind, black lit dots"""
+        dim = tuple(int(c * 0.55) for c in col)
+        rows = DM_FONT[ch]
+        for r in range(7):
+            for c in range(5):
+                on = rows[r][c] == "1"
+                dr.rectangle((x + c, y + r, x + c, y + r), fill=(0, 0, 0) if on else dim)
+        if HIRES and getattr(dr, "ov", None) is not None:
+            S, dot = SCALE, _dm_dot()
+            hi = np.zeros((7 * S, 5 * S, 4), np.uint8)
+            for r in range(7):
+                for c in range(5):
+                    on = rows[r][c] == "1"
+                    hi[r * S:(r + 1) * S, c * S:(c + 1) * S, :3] = (0, 0, 0) if on else dim
+                    hi[r * S:(r + 1) * S, c * S:(c + 1) * S, 3] = dot
+            dr.dm_patch(("tag", ch, tuple(col)), Image.new("RGBA", (5, 7)), hi, (x, y))
+
     def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
         if not hasattr(self, "marq"):
@@ -13605,8 +13626,7 @@ class App:
                 hy = self.WHY[di]
                 # 0.8.2: one fixed tag for both decks, so the titles start on the same x
                 dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
-                # clear=True paints only the lit dots, so the tag's fill shows between them
-                dm_text(dr, 4, hy + 1, "AB"[di], 1, (0, 0, 0), clear=True)
+                self.tag_letter(dr, 4, hy + 1, "AB"[di], col)
                 tx0 = 17
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
@@ -13620,7 +13640,7 @@ class App:
                     if self.marq[di][0] != names:
                         self.marq[di] = (names, now)
                     t = names[0] or names[1]
-                    dm_text(dr, tx0, hy + 1, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
+                    dm_text(dr, tx0, hy + 1, marquee(t, 34, now - self.marq[di][1]), 50, SEG_ON)
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
                 dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
