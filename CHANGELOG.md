@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.5
+
+- **Warm video capture:** the capture now starts before you press Record, so the H.264 encoder
+  opens while the app is idle. On this board CMA is nearly full when the recorder starts, and the
+  encoder's ~28 MB of buffers made the audio thread fault for a moment and the picture stall.
+  Measured with two decks playing: the xruns at the record start went from 2 to 0.
+
 ## 0.8.4
 
 - **Looks:** 20 new skins in Display > Look, after Pioneer: 14 tinted dark looks and 6 light ones

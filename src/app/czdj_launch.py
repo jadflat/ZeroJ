@@ -341,6 +341,11 @@ def cleanup():
 def child_env(mode):
     env = os.environ.copy()
     env["CZDJ_HDMI_MODE"] = mode                       # informational; the app uses HIRES/SCALE
+    # 0.8.5: start the video capture before the user asks for it. The H.264 encoder
+    # needs ~28 MB of CMA when it opens, and CMA is nearly full on this board, so
+    # starting it at the Record press made the audio thread fault and the picture
+    # stall for a moment. The warm capture pays that cost while the app is idle.
+    env["CZDJ_E_VIDEO_WARM"] = "1"
     if mode == "NATIVE 1080":
         env["CZDJ_HIRES"] = "1"
         env["CZDJ_SCALE"] = "6"
