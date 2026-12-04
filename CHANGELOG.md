@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.4
+
+- **Looks:** 20 new skins in Display > Look, after Pioneer: 14 tinted dark looks and 6 light ones
+  (Ivory, Frost, Paper, Mint, Blush, Silver) with a light panel and dark text. The whole screen
+  follows the look: panels, LCDs, jog, labels, buttons, library, dialogs and the waveform
+  background. Existing looks and saved indices are unchanged (Pioneer stays 0).
+- **Waveform colours:** 20 more palettes, including near-white White, Paper, Ivory, Pearl, Ash and
+  Platinum for the dark lanes.
+- **Knobs:** the rings round the knobs are gone; the pointer shows the value and the knob being
+  adjusted gets a brighter body.
+
 ## 0.8.3
 
 - **60 fps CDJ display on HDMI NATIVE:** a C clock lane draws pitch, BPM, remaining and elapsed

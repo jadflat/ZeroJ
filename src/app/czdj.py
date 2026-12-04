@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written 303 lead-tune bank
 
-VERSION = "0.8.3"
+VERSION = "0.8.4"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -335,12 +335,166 @@ WAVE_PALS = [("Classic", ((25, 95, 255), (255, 150, 30), (245, 245, 255))),
              ("Crimson", ((125, 10, 35), (235, 40, 60), (255, 190, 190))),
              ("Toxic", ((135, 0, 190), (85, 240, 20), (240, 255, 110))),
              ("Vapor", ((255, 55, 175), (135, 100, 255), (60, 240, 255))),
-             ("Tropic", ((0, 135, 150), (255, 115, 40), (255, 235, 75)))]
+             ("Tropic", ((0, 135, 150), (255, 115, 40), (255, 235, 75))),
+             # 0.3.191: appended only (saved cfg stores the index)
+             ("Glacier", ((105, 205, 255), (70, 145, 230), (245, 250, 255))),
+             ("Rose Gold", ((160, 55, 40), (240, 135, 95), (255, 228, 205))),
+             ("Mint Ice", ((0, 130, 95), (75, 235, 195), (225, 255, 245))),
+             ("Lavender", ((95, 60, 170), (175, 145, 255), (240, 232, 255))),
+             ("Ember", ((150, 25, 10), (255, 115, 25), (255, 235, 185))),
+             ("Lagoon", ((0, 85, 130), (30, 205, 225), (200, 255, 255))),
+             ("Lemon", ((130, 115, 0), (235, 220, 45), (255, 252, 190))),
+             ("Bubblegum", ((195, 25, 115), (255, 125, 195), (255, 232, 246))),
+             ("Steel", ((45, 60, 78), (115, 145, 180), (235, 245, 255))),
+             ("Copper", ((125, 50, 12), (225, 125, 45), (255, 228, 195))),
+             ("Ultraviolet", ((75, 0, 125), (155, 65, 255), (225, 195, 255))),
+             ("Seafoam", ((0, 100, 75), (60, 205, 155), (210, 255, 232))),
+             ("Rust", ((115, 30, 15), (205, 85, 45), (255, 205, 165))),
+             ("Sky", ((25, 95, 195), (85, 175, 255), (238, 250, 255))),
+             ("White", ((195, 198, 210), (238, 240, 246), (255, 255, 255))),
+             ("Paper", ((172, 165, 148), (226, 220, 202), (255, 255, 248))),
+             ("Ivory", ((188, 172, 126), (240, 230, 188), (255, 255, 238))),
+             ("Pearl", ((168, 178, 200), (220, 228, 240), (255, 255, 255))),
+             ("Ash", ((112, 117, 128), (182, 188, 198), (250, 252, 255))),
+             ("Platinum", ((150, 156, 168), (212, 218, 228), (255, 255, 255)))]
 LOW_C, MID_C, HIGH_C = (np.array(c, np.uint8) for c in WAVE_PALS[0][1])
 WAVE_BG = np.array((10, 10, 16), np.uint8)
 KILL_COL = (230, 40, 40)
-# 0.3.42: looks, esc > Look. Cyber: neon outlines with a glow, angled corners, beat pulse; Pioneer: the CDJ skin
-LOOKS = ("Pioneer",)    # 0.3.116: the neon Cyber look was removed
+# 0.3.191: looks, esc > Display > Look. A look is a colour table now: the chrome, the panels, the LCD, the
+# jog's unlit ring, the wave background, the text and the accents. Appended only: a saved cfg stores the index,
+# and Pioneer (index 0) is the skin exactly as it was. Light looks use a light panel with dark text; the LCD,
+# the jog and the waveform stay dark so every palette (and every wave form) still reads.
+_DARK = dict(bg=(8, 8, 12), panel=(22, 22, 30), line=(50, 50, 64),
+             txt=(232, 232, 240), dim=(135, 135, 155), faint=(70, 70, 86),
+             deck=(27, 28, 33), mix=(14, 14, 17), lcd=(4, 7, 10), lcd_edge=(62, 64, 76),
+             ring=(50, 50, 58), wave=(10, 10, 16), acc=(40, 170, 255),
+             seg=(92, 178, 255), seg_red=(255, 72, 60), artist=(120, 170, 200), hdr=(92, 178, 255),
+             hdr_red=(255, 72, 60),
+             sel=(36, 52, 86), sel_txt=(255, 255, 255), sub=(170, 200, 225),
+             pop=(12, 14, 22), over=(16, 16, 24), toast=(20, 20, 28), scan_sel=(40, 60, 100),
+             good=(150, 230, 160), good_txt=(10, 10, 10), fold=(240, 210, 120), link=(120, 200, 255),
+             bad=(255, 90, 90), warn=(255, 180, 40),
+             mix_lab=(150, 150, 165), lab=(120, 120, 138), dark_txt=(135, 135, 155),
+             ind=(175, 175, 185), ind_off=(90, 90, 105), bt=(80, 160, 255), hp=(60, 235, 110),
+             cue=(255, 140, 0), play=(40, 220, 90), sync=(60, 150, 255), loop=(255, 190, 0),
+             edge=(6, 6, 8), strip=(12, 12, 18), grid=(22, 22, 30), acc_txt=(0, 0, 0),
+             loop_txt=(255, 190, 0), group=(28, 40, 64), trim=True,
+             cell=(15, 15, 22), cell_on=(26, 34, 52), cell_sel=(255, 255, 255), cell_line=(72, 86, 112),
+             key=(18, 18, 26), key_on=(30, 70, 45))
+# the light chrome: a near-white panel, dark text, and colours dark enough to read on it
+_LIGHT = dict(bg=(246, 247, 250), panel=(222, 224, 231), line=(130, 133, 145),
+              txt=(18, 20, 26), dim=(84, 88, 100), faint=(120, 124, 136),
+              deck=(235, 236, 241), mix=(214, 216, 223), lcd=(8, 10, 16), lcd_edge=(96, 99, 110),
+              ring=(112, 115, 126), wave=(12, 13, 20), acc=(30, 95, 175),
+              seg=(92, 178, 255), seg_red=(255, 72, 60), artist=(70, 92, 120), hdr=(16, 52, 96),
+              hdr_red=(190, 30, 30),
+              sel=(206, 220, 242), sel_txt=(12, 14, 20), sub=(58, 62, 74),
+              pop=(247, 247, 250), over=(247, 247, 250), toast=(233, 235, 242), scan_sel=(206, 220, 242),
+              good=(20, 110, 52), good_txt=(250, 252, 250), fold=(140, 96, 0), link=(20, 78, 170),
+              bad=(180, 24, 24), warn=(160, 86, 0),
+              mix_lab=(66, 70, 82), lab=(62, 66, 78), dark_txt=(168, 170, 180),
+              ind=(84, 88, 100), ind_off=(104, 108, 118), bt=(20, 80, 190), hp=(0, 140, 60),
+              cue=(196, 88, 0), play=(0, 140, 60), sync=(30, 110, 220), loop=(255, 190, 0),
+              edge=(204, 206, 213), strip=(222, 224, 230), grid=(178, 181, 190), acc_txt=(255, 255, 255),
+              loop_txt=(140, 96, 0), group=(214, 226, 216), trim=False,
+              cell=(226, 229, 236), cell_on=(196, 214, 238), cell_sel=(30, 60, 120),
+              cell_line=(150, 160, 180), key=(226, 229, 236), key_on=(190, 226, 200))
+
+
+def _look(name, light=False, **kw):
+    """one row of THEMES: the dark or light defaults, then this look's own colours"""
+    t = dict(_LIGHT if light else _DARK)
+    t.update(kw)
+    t["name"], t["light"] = name, light
+    if light:
+        t["hdr"] = kw.get("hdr") or tuple(int(v * 0.55) for v in t["acc"])
+    return t
+
+
+THEMES = (
+    _look("Pioneer"),
+    # dark looks, tinted and a little lifted
+    _look("Midnight", bg=(8, 10, 20), panel=(24, 28, 44), line=(56, 62, 86), deck=(30, 36, 54),
+          mix=(16, 20, 32), lcd=(4, 6, 14), lcd_edge=(64, 74, 104), ring=(54, 60, 82),
+          wave=(8, 10, 22), acc=(70, 150, 255), sel=(40, 58, 96), strip=(14, 18, 30), edge=(8, 10, 18)),
+    _look("Tide", bg=(6, 16, 18), panel=(20, 38, 40), line=(46, 74, 76), deck=(26, 48, 50),
+          mix=(12, 26, 28), lcd=(3, 10, 12), lcd_edge=(54, 96, 98), ring=(46, 74, 76),
+          wave=(6, 16, 20), acc=(40, 210, 190), sel=(32, 66, 68), strip=(10, 26, 28), edge=(6, 14, 16)),
+    _look("Plum", bg=(16, 8, 22), panel=(38, 24, 50), line=(78, 50, 96), deck=(46, 30, 60),
+          mix=(26, 16, 34), lcd=(8, 4, 12), lcd_edge=(96, 64, 118), ring=(70, 50, 86),
+          wave=(16, 8, 24), acc=(200, 110, 255), sel=(66, 44, 92), strip=(26, 16, 36), edge=(14, 8, 20)),
+    _look("Graphite", bg=(18, 19, 22), panel=(42, 44, 49), line=(78, 81, 88), deck=(50, 52, 58),
+          mix=(30, 31, 35), lcd=(8, 9, 11), lcd_edge=(100, 104, 112), ring=(72, 75, 82),
+          wave=(16, 17, 20), acc=(120, 190, 255), sel=(66, 70, 80), strip=(28, 30, 34), edge=(16, 17, 20)),
+    _look("Espresso", bg=(20, 14, 10), panel=(46, 34, 26), line=(86, 66, 50), deck=(54, 40, 30),
+          mix=(32, 23, 17), lcd=(10, 7, 4), lcd_edge=(108, 84, 62), ring=(80, 62, 48),
+          wave=(20, 14, 10), acc=(255, 170, 90), sel=(78, 58, 44), strip=(32, 24, 18), edge=(18, 12, 8)),
+    _look("Evergreen", bg=(6, 16, 10), panel=(20, 40, 28), line=(44, 80, 56), deck=(24, 50, 34),
+          mix=(12, 28, 18), lcd=(3, 10, 6), lcd_edge=(52, 104, 70), ring=(44, 78, 56),
+          wave=(6, 16, 12), acc=(90, 220, 120), sel=(30, 66, 44), strip=(12, 28, 20), edge=(6, 14, 10)),
+    _look("Merlot", bg=(18, 8, 12), panel=(44, 22, 28), line=(86, 46, 56), deck=(52, 28, 36),
+          mix=(30, 16, 20), lcd=(9, 4, 6), lcd_edge=(108, 58, 70), ring=(82, 48, 58),
+          wave=(20, 8, 12), acc=(255, 110, 130), sel=(80, 40, 52), strip=(30, 16, 22), edge=(16, 8, 12)),
+    _look("Slate", bg=(20, 24, 30), panel=(44, 50, 60), line=(80, 88, 102), deck=(52, 58, 70),
+          mix=(30, 35, 44), lcd=(8, 10, 14), lcd_edge=(104, 112, 128), ring=(74, 82, 96),
+          wave=(18, 22, 30), acc=(120, 190, 235), sel=(70, 80, 98), strip=(30, 35, 44), edge=(18, 22, 28)),
+    _look("Indigo", bg=(10, 10, 26), panel=(30, 30, 58), line=(62, 62, 100), deck=(38, 38, 70),
+          mix=(20, 20, 40), lcd=(4, 4, 14), lcd_edge=(76, 76, 124), ring=(60, 60, 98),
+          wave=(10, 10, 28), acc=(130, 130, 255), sel=(52, 52, 92), strip=(20, 20, 42), edge=(8, 8, 22)),
+    _look("Ember", bg=(24, 12, 10), panel=(52, 30, 24), line=(94, 58, 44), deck=(60, 36, 28),
+          mix=(34, 20, 16), lcd=(10, 5, 4), lcd_edge=(116, 70, 54), ring=(88, 56, 44),
+          wave=(24, 12, 10), acc=(255, 140, 70), sel=(88, 52, 40), strip=(34, 22, 18), edge=(20, 10, 8)),
+    _look("Steel", bg=(26, 30, 36), panel=(52, 58, 68), line=(92, 100, 112), deck=(60, 66, 78),
+          mix=(36, 42, 50), lcd=(10, 12, 16), lcd_edge=(112, 120, 134), ring=(84, 92, 106),
+          wave=(24, 28, 36), acc=(130, 200, 255), sel=(80, 92, 110), strip=(36, 42, 52), edge=(24, 28, 34)),
+    _look("Bronze", bg=(26, 20, 12), panel=(54, 44, 26), line=(96, 80, 50), deck=(62, 50, 32),
+          mix=(36, 28, 18), lcd=(11, 8, 4), lcd_edge=(118, 100, 64), ring=(90, 76, 50),
+          wave=(26, 20, 14), acc=(235, 180, 80), sel=(90, 72, 44), strip=(36, 28, 18), edge=(22, 18, 10)),
+    _look("Aurora", bg=(10, 20, 24), panel=(28, 46, 54), line=(56, 86, 98), deck=(34, 56, 66),
+          mix=(18, 32, 38), lcd=(4, 10, 12), lcd_edge=(68, 110, 126), ring=(54, 84, 96),
+          wave=(8, 22, 26), acc=(70, 230, 210), sel=(46, 80, 94), strip=(18, 34, 42), edge=(8, 18, 22)),
+    _look("Dusk", bg=(24, 18, 26), panel=(48, 40, 54), line=(86, 74, 96), deck=(56, 46, 64),
+          mix=(32, 26, 38), lcd=(10, 7, 12), lcd_edge=(106, 92, 120), ring=(82, 70, 92),
+          wave=(24, 18, 28), acc=(210, 150, 255), sel=(82, 66, 96), strip=(32, 26, 40), edge=(22, 16, 24)),
+    # light looks: near-white panels, dark text
+    _look("Ivory", light=True, bg=(250, 248, 242), panel=(232, 226, 210), line=(150, 138, 110),
+          deck=(244, 240, 230), mix=(226, 220, 204), lcd=(14, 11, 6), lcd_edge=(120, 104, 74),
+          ring=(120, 110, 90), wave=(18, 16, 12), acc=(170, 110, 20), edge=(212, 204, 186),
+          strip=(238, 232, 216), sel=(228, 214, 180)),
+    _look("Frost", light=True, bg=(244, 248, 252), panel=(218, 228, 240), line=(120, 140, 165),
+          deck=(235, 242, 250), mix=(210, 220, 232), lcd=(6, 10, 16), lcd_edge=(90, 108, 130),
+          ring=(120, 132, 150), wave=(10, 16, 24), acc=(30, 95, 175), edge=(200, 212, 226),
+          strip=(228, 236, 246), sel=(200, 220, 246)),
+    _look("Paper", light=True, bg=(248, 246, 238), panel=(230, 226, 212), line=(148, 142, 120),
+          deck=(242, 239, 229), mix=(222, 218, 204), lcd=(14, 13, 8), lcd_edge=(112, 106, 84),
+          ring=(124, 118, 98), wave=(20, 19, 14), acc=(120, 95, 40), edge=(210, 206, 190),
+          strip=(236, 232, 218), sel=(226, 218, 190)),
+    _look("Mint", light=True, bg=(240, 249, 244), panel=(214, 234, 222), line=(118, 154, 132),
+          deck=(232, 245, 237), mix=(208, 228, 216), lcd=(5, 12, 8), lcd_edge=(84, 124, 100),
+          ring=(112, 140, 122), wave=(8, 20, 14), acc=(0, 120, 80), edge=(198, 220, 206),
+          strip=(226, 242, 233), sel=(196, 232, 212)),
+    _look("Blush", light=True, bg=(252, 244, 246), panel=(240, 218, 226), line=(172, 130, 146),
+          deck=(250, 236, 240), mix=(232, 210, 218), lcd=(16, 6, 10), lcd_edge=(130, 92, 106),
+          ring=(140, 112, 124), wave=(24, 10, 16), acc=(175, 50, 95), edge=(226, 202, 210),
+          strip=(246, 230, 236), sel=(246, 208, 222)),
+    _look("Silver", light=True, bg=(240, 242, 245), panel=(216, 220, 226), line=(130, 134, 142),
+          deck=(232, 235, 240), mix=(206, 210, 218), lcd=(10, 11, 14), lcd_edge=(100, 104, 112),
+          ring=(120, 124, 132), wave=(16, 17, 20), acc=(60, 90, 140), edge=(194, 198, 206),
+          strip=(226, 229, 235), sel=(210, 218, 230)))
+LOOKS = tuple(t["name"] for t in THEMES)
+# 0.3.191: the look's colours, set by set_look(); the values here are Pioneer's so imports see the old skin
+HDR_C, HDR_RED = (92, 178, 255), (255, 72, 60)
+SEL_BG, SEL_TXT, SUB_TXT = (36, 52, 86), (255, 255, 255), (170, 200, 225)
+POP_BG, OVER_BG, TOAST_BG, SCAN_SEL = (12, 14, 22), (16, 16, 24), (20, 20, 28), (40, 60, 100)
+GOOD_C, GOOD_TXT, FOLD_C, LINK_C = (150, 230, 160), (10, 10, 10), (240, 210, 120), (120, 200, 255)
+BAD_C, WARN_C = (255, 90, 90), (255, 180, 40)
+MIX_LAB, LAB_C, DARK_TXT = (150, 150, 165), (120, 120, 138), (135, 135, 155)
+IND_C, IND_OFF_C, BT_C = (175, 175, 185), (90, 90, 105), (80, 160, 255)
+EDGE, STRIP, GRID, ACC_TXT, LOOP_TXT = (6, 6, 8), (12, 12, 18), (22, 22, 30), (0, 0, 0), (255, 190, 0)
+GROUP_BG = (28, 40, 64)
+CELL_OFF, CELL_ON, CELL_SEL, CELL_LINE = (15, 15, 22), (26, 34, 52), (255, 255, 255), (72, 86, 112)
+KEY_OFF, KEY_ON = (18, 18, 26), (30, 70, 45)
+LIGHT, DM_CLEAR, TRIM = False, False, True
 # 0.3.67: esc > View -> the CDJ screen. 0.8.0: the classic Controller view was removed;
 # the two layouts are Twin CDJ (two side-by-side decks) and Twin CDJ Wide (full-width waveforms).
 VIEWS = ("Twin CDJ Wide",)
@@ -957,8 +1111,9 @@ def seg_width(text, h):
     return sum(_seg_w(c, h) for c in text) + max(0, len(text) - 1)
 
 
-def seg_text(dr, x, y, text, h, col=SEG_ON):
+def seg_text(dr, x, y, text, h, col=None):
     """paste text as 7-segment glyphs with (x, y) the top-left of the first cell; returns the end x"""
+    col = SEG_ON if col is None else col
     img = getattr(dr, "img", None)
     if SEG_DM and img is not None:                     # 0.3.66: the dot-matrix font instead
         dm_text(dr, int(round(x)), int(y) + (h - 9) // 2, text, len(text), col)
@@ -1144,7 +1299,8 @@ def _fill_rgb(fill, lcd):
         if len(_FILL_RGB) > 500:
             _FILL_RGB.clear()
         rgb = tuple(int(c) for c in fill[:3])
-        v = _FILL_RGB[k] = (rgb, (not lcd) or max(fill[:3]) < 64)   # dark text sits on a coloured box
+        v = _FILL_RGB[k] = (rgb, (not lcd) or (DM_CLEAR and max(rgb) < 230)
+                            or max(fill[:3]) < 64)   # dark text sits on a coloured box
     return v
 
 
@@ -1227,8 +1383,11 @@ def dm_strip(text, cols, col=SEG_ON, clear=False):
     return v
 
 
-def dm_text(dr, x, y, text, cols, col=SEG_ON, clear=False):
+def dm_text(dr, x, y, text, cols, col=None, clear=False):
     """an LCD strip at (x, y) (top-left, low res): the panel pastes it, NATIVE 1080 overlays its twin"""
+    col = SEG_ON if col is None else col
+    if DM_CLEAR and max(col[:3]) < 230:              # 0.3.191: a light look: dark dots straight on the panel
+        clear = True
     if cols <= 0:
         return
     lo, hi, arr, ptr = dm_strip(text, cols, col, clear)
@@ -1337,30 +1496,25 @@ class Skin:
 
     @classmethod
     def knob(cls, q, col, ring, kill, lit=False, uni=False):
-        """13x13 DJM knob; q in -20..20 (0 = centre detent), col the value arc, ring the track;
-        lit (0.3.65): the control F / X adjust, a bright full ring"""
+        """13x13 DJM knob; q in -20..20 (0 = centre detent) turns the pointer; 0.3.191: no arcs round
+        it, col is the control's colour and lit (F / X adjust) makes the body and its outline brighter"""
         k = ("knob", q, col, ring, kill, lit, uni)
         p = cls.cache.get(k)
         if p is None:
             def paint(dr, s):
                 def bright(c):
                     return tuple(int(v * 0.7 + 255 * 0.3) for v in c)
-                bcol = col and bright(col)                           # the value arc / indicator, 30% toward white
-                if lit:
-                    c, r1 = 6.5 * s, 6.3 * s
-                    dr.ellipse((c - r1, c - r1, c + r1, c + r1), outline=ring, width=int(1.0 * s))
                 if CYBER:
-                    return cls._knob_cyber(dr, s, q, bcol, ring, kill, uni)
-                c, r1, r2 = 6.5 * s, 6.0 * s, 4.1 * s
-                box = (c - r1, c - r1, c + r1, c + r1)
-                _arc(dr, box, 135, 405, fill=ring, width=int((1.4 if lit else 1.3) * s))
-                a, a0 = 270 + q / 20 * 135, 135 if uni else 270      # uni (0.3.66): the arc from the minimum
-                if col and (q > -20 if uni else q) and not kill:
-                    _arc(dr, box, min(a0, a), max(a0, a), fill=bcol, width=int(1.6 * s))
-                dr.ellipse((c - r2, c - r2, c + r2, c + r2), fill=(160, 22, 22) if kill else (62, 62, 70),
-                           outline=(110, 110, 122), width=max(1, s // 2))
+                    return cls._knob_cyber(dr, s, q, col and bright(col), ring, kill, uni, lit)
+                # 0.3.191: no arcs round the knob: the pointer alone shows the value, `lit` brightens the body
+                c, r2 = 6.5 * s, 4.1 * s
+                a = 270 + q / 20 * 135                              # uni is kept in the signature, unused
+                dr.ellipse((c - r2, c - r2, c + r2, c + r2),
+                           fill=(160, 22, 22) if kill else (86, 86, 96) if lit else (62, 62, 70),
+                           outline=bright(ring) if lit and not kill else (110, 110, 122), width=max(1, s // 2))
                 h = 2.2 * s
-                dr.ellipse((c - h - s, c - h - s, c + h - s, c + h - s), fill=(205, 40, 40) if kill else (78, 78, 88))
+                dr.ellipse((c - h - s, c - h - s, c + h - s, c + h - s),
+                           fill=(205, 40, 40) if kill else (105, 105, 118) if lit else (78, 78, 88))
                 ra = math.radians(a)
                 dr.line((c + 1.0 * s * math.cos(ra), c + 1.0 * s * math.sin(ra),
                          c + r2 * math.cos(ra), c + r2 * math.sin(ra)), fill=bright((250, 250, 252)), width=int(1.2 * s))
@@ -1368,15 +1522,14 @@ class Skin:
         return p
 
     @staticmethod
-    def _knob_cyber(dr, s, q, col, ring, kill, uni=False):
-        c, r1, r2 = 6.5 * s, 6.0 * s, 3.9 * s
-        box = (c - r1, c - r1, c + r1, c + r1)
-        _arc(dr, box, 135, 405, fill=ring, width=int(1.1 * s))
-        a, a0 = 270 + q / 20 * 135, 135 if uni else 270
-        if col and (q > -20 if uni else q) and not kill:
-            _arc(dr, box, min(a0, a), max(a0, a), fill=col, width=int(1.9 * s))
-        dr.ellipse((c - r2, c - r2, c + r2, c + r2), fill=(150, 15, 60) if kill else (18, 16, 34),
-                   outline=(255, 60, 110) if kill else (84, 70, 135), width=max(1, s // 2))
+    def _knob_cyber(dr, s, q, col, ring, kill, uni=False, lit=False):
+        """0.3.191: the neon value arc is gone; the pointer shows the value and `lit` brightens the body"""
+        c, r2 = 6.5 * s, 3.9 * s
+        a = 270 + q / 20 * 135
+        dr.ellipse((c - r2, c - r2, c + r2, c + r2),
+                   fill=(150, 15, 60) if kill else (46, 40, 82) if lit else (18, 16, 34),
+                   outline=(255, 60, 110) if kill else tuple(min(255, int(v * 0.6 + 110)) for v in ring)
+                   if lit else (84, 70, 135), width=max(1, s // 2))
         ra = math.radians(a)
         pc = tuple(int(v * 0.7 + 255 * 0.3) for v in (225, 250, 255))
         dr.line((c + 0.6 * s * math.cos(ra), c + 0.6 * s * math.sin(ra),
@@ -1756,7 +1909,7 @@ def tdx(di, x):
 HOT_KEYS = {k: (i // 4, i % 4) for i, k in enumerate("12347890")}
 HOT_HOLD = 2.0
 HOT_TAP = 0.5            # a set pad let go within this jumps
-HOT_COLS = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))      # pads A-D
+HOT_COLS = [CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255)]      # pads A-D (set_look recolours A/B)
 
 
 def twin_pad(di, j):
@@ -1976,27 +2129,45 @@ class JogHi:
 
 
 def set_look(i, sc=("Default", None, None, None)):
-    """0.3.42: switch the panel colours (Skin patches are redrawn; the caller rebuilds the background)"""
-    global CYBER, DECK_BG, MIX_BG, LCD_BG, LCD_EDGE, RING_OFF, WAVE_BG
-    CYBER = LOOKS[i] == "Cyber"
-    if CYBER:
-        DECK_BG, MIX_BG = (13, 11, 26), (8, 7, 17)
-        LCD_BG, LCD_EDGE = (3, 4, 10), (40, 150, 180)
-        RING_OFF = (46, 38, 78)
-        WAVE_BG = np.array((5, 4, 13), np.uint8)
-        DECK_COL[:] = [(46, 196, 222), (46, 196, 222)]
-    else:
-        DECK_BG, MIX_BG = (27, 28, 33), (14, 14, 17)
-        LCD_BG, LCD_EDGE = (4, 7, 10), (62, 64, 76)
-        RING_OFF = (50, 50, 58)
-        WAVE_BG = np.array((10, 10, 16), np.uint8)
-        DECK_COL[:] = [(40, 170, 255), (40, 170, 255)]
-    global TINT, LOOP_COL
+    """0.3.191: switch the panel colours from THEMES (Skin patches are redrawn; the caller rebuilds the background)"""
+    global CYBER, BG, PANEL, LINE, TXT, DIM, FAINT, DECK_BG, MIX_BG, LCD_BG, LCD_EDGE, RING_OFF, WAVE_BG
+    global TINT, LOOP_COL, CUE_COL, PLAY_COL, SYNC_COL, SEG_ON, SEG_RED, ARTIST_C, HDR_C, HDR_RED
+    global SEL_BG, SEL_TXT, SUB_TXT, POP_BG, OVER_BG, TOAST_BG, SCAN_SEL, GOOD_C, GOOD_TXT, FOLD_C, LINK_C
+    global BAD_C, WARN_C, MIX_LAB, LAB_C, DARK_TXT, IND_C, IND_OFF_C, BT_C, HP_ADJ
+    global EDGE, STRIP, GRID, ACC_TXT, LOOP_TXT, GROUP_BG, LIGHT, DM_CLEAR, TRIM
+    th = THEMES[i % len(THEMES)]
+    CYBER = False
+    LIGHT, DM_CLEAR, TRIM = th["light"], th["light"], th["trim"]
+    BG, PANEL, LINE = th["bg"], th["panel"], th["line"]
+    TXT, DIM, FAINT = th["txt"], th["dim"], th["faint"]
+    DECK_BG, MIX_BG = th["deck"], th["mix"]
+    LCD_BG, LCD_EDGE = th["lcd"], th["lcd_edge"]
+    RING_OFF = th["ring"]
+    WAVE_BG = np.array(th["wave"], np.uint8)
+    SEG_ON, SEG_RED = th["seg"], th["seg_red"]
+    ARTIST_C, HDR_C, HDR_RED = th["artist"], th["hdr"], th["hdr_red"]
+    SEL_BG, SEL_TXT, SUB_TXT = th["sel"], th["sel_txt"], th["sub"]
+    POP_BG, OVER_BG, TOAST_BG, SCAN_SEL = th["pop"], th["over"], th["toast"], th["scan_sel"]
+    GOOD_C, GOOD_TXT, FOLD_C, LINK_C = th["good"], th["good_txt"], th["fold"], th["link"]
+    BAD_C, WARN_C = th["bad"], th["warn"]
+    MIX_LAB, LAB_C, DARK_TXT = th["mix_lab"], th["lab"], th["dark_txt"]
+    IND_C, IND_OFF_C, BT_C, HP_ADJ = th["ind"], th["ind_off"], th["bt"], th["hp"]
+    CUE_COL, PLAY_COL, SYNC_COL = th["cue"], th["play"], th["sync"]
+    EDGE, STRIP, GRID, ACC_TXT, LOOP_TXT = th["edge"], th["strip"], th["grid"], th["acc_txt"], th["loop_txt"]
+    GROUP_BG = th["group"]
+    global CELL_OFF, CELL_ON, CELL_SEL, CELL_LINE, KEY_OFF, KEY_ON
+    CELL_OFF, CELL_ON, CELL_SEL = th["cell"], th["cell_on"], th["cell_sel"]
+    CELL_LINE, KEY_OFF, KEY_ON = th["cell_line"], th["key"], th["key_on"]
+    DECK_COL[:] = [th["acc"], th["acc"]]
+    HOT_COLS[:] = [CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255)]
     TINT = sc[3]
-    LOOP_COL = LOOP_COLS.get(sc[0], LOOP_AMBER)
+    LOOP_COL = LOOP_COLS.get(sc[0], th["loop"])
     push_loop_col()
     if sc[1]:
-        DECK_COL[:] = [sc[1], sc[1]]
+        c = sc[1]
+        if LIGHT and max(c) > 165:                  # a bright scheme colour would vanish on a light panel
+            c = tuple(int(v * 165 / max(1, max(c))) for v in c)
+        DECK_COL[:] = [c, c]
     Skin.cache.clear()
     Skin.paints.clear()
     Skin.hic.clear()
@@ -2006,6 +2177,7 @@ def set_look(i, sc=("Default", None, None, None)):
     JogHi.pb.clear()
     _LOW.clear()
     _JCOL.clear()
+    _FILL_RGB.clear()                               # 0.8.4: the clear flag follows the look
 
 
 def set_wave_pal(i):
@@ -5725,7 +5897,7 @@ GROUPS = {
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
     "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Reset devices",
                   "Back"],
-    "Display": ["Colours", "Waveform colours", "Pop ups", "Pop up types", "Back"],
+    "Display": ["Look", "Colours", "Waveform colours", "Pop ups", "Pop up types", "Back"],
     "Pop up types": ["All", *POPUP_KINDS, "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
@@ -5942,7 +6114,7 @@ HELP = [
         ("Outputs", "Audio outputs, HDMI output"),
         ("", "Reset devices: restart Bluetooth, asks"),
         ("Bluetooth", "Speaker, volume, codec, buffer"),
-        ("Display", "View, colours, waves, pop ups"),
+        ("Display", "Look, colours, waves, pop ups"),
         ("Network", "NAS: find, user, password, share")]),
     ("303 LEAD", [
         ("ESC > 303", "Open the lead page"),
@@ -6795,7 +6967,7 @@ class App:
         self.zoom = int(self.cfg.get("zoom", 1)) % len(ZOOMS)
         self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
         set_wave_pal(self.wpal)
-        self.look = int(self.cfg.get("look", 1)) % len(LOOKS)   # 0.3.44: Pioneer by default
+        self.look = int(self.cfg.get("look", 0)) % len(LOOKS)   # 0.3.44: Pioneer (0) by default
         # 0.8.2: one view only, Twin CDJ Wide (the split Twin screen is gone). The saved view is
         # ignored; the Wide colours were col2 on older builds, or col1 on a view2 cfg.
         self.view = 0
@@ -7108,6 +7280,8 @@ class App:
         if os.environ.get("CZDJ_HDMI_TEST"):     # silent scripted tests print this with 'say'
             out.append(f"HDMI mode={self.hdmi_mode} sub={int(self.menu is HDMI_MENU)} "
                        f"toast={self.toast_msg or '-'}")
+        out.append(f"LOOK {LOOKS[self.look]} ({self.look}/{len(LOOKS)}) "
+                   f"WAVE {WAVE_PALS[self.wpal][0]} ({self.wpal}/{len(WAVE_PALS)})")
         if self.mode == "lib":
             out.append(f"LIB sel={self.sel} top={self.top} n={len(self.entries)} "
                        f"row={self.entries[self.sel][0] if self.entries else ''}")
@@ -9681,7 +9855,7 @@ class App:
             for r, (t, what) in enumerate(cl["log"]):
                 yy = 18 + r * 17
                 last = r == len(cl["log"]) - 1
-                lcd(4, yy + 3, t, (255, 255, 255) if last else DIM, 17)
+                lcd(4, yy + 3, t, SEL_TXT if last else DIM, 17)
                 lcd(112, yy + 3, what, CUE_COL if last and what != "-" else DIM, 34)
             dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
             lcd(4, y + 2, "Nothing acts on this page", TXT, 52)
@@ -9697,8 +9871,8 @@ class App:
                 break
             sel = i == cur
             if sel:
-                dr.rectangle((0, yy, W - 1, yy + 15), fill=(36, 52, 86))
-            col = (255, 255, 255) if sel else (170, 200, 225)
+                dr.rectangle((0, yy, W - 1, yy + 15), fill=SEL_BG)
+            col = SEL_TXT if sel else SUB_TXT
             if edit and not i:
                 lcd(4, yy + 3, "Use the built-in map" if c.ddj else "Forget this controller", col, 30)
                 continue
@@ -9707,7 +9881,7 @@ class App:
             if sel and cl["wait"]:
                 t, tc = {"b": "press it", "a": "move it", "r": "turn it"}[fk], CUE_COL
             elif v:
-                t, tc = cl_text(v[0], v[1]) + (" inv" if v[3] else ""), (255, 255, 255)
+                t, tc = cl_text(v[0], v[1]) + (" inv" if v[3] else ""), SEL_TXT
             else:
                 t, tc = ("built in" if c.ddj and edit and not cl["map"] else "-"), DIM
             lcd(4, yy + 3, label, col, 20)
@@ -9741,8 +9915,8 @@ class App:
             i, y = top + r, 16 + r * 16
             sel = i == self.km_i
             if sel:
-                dr.rectangle((0, y, W - 1, y + 15), fill=(36, 52, 86))
-            col = (255, 255, 255) if sel else (170, 200, 225)
+                dr.rectangle((0, y, W - 1, y + 15), fill=SEL_BG)
+            col = SEL_TXT if sel else SUB_TXT
             if not i:
                 lcd(4, y + 3, "Reset all keys", col, 26)
                 continue
@@ -9750,7 +9924,7 @@ class App:
             key = km_key_of(table, action)
             text = "press a key" if sel and self.km_wait else KM_NAMES.get(key, key.upper())
             lcd(4, y + 3, label, col, 26)
-            lcd(220, y + 3, text, (255, 255, 255) if key != action else CUE_COL, 15)
+            lcd(220, y + 3, text, SEL_TXT if key != action else CUE_COL, 15)
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
         lcd(4, y + 2, "Press the new key" if self.km_wait else "f/x pick  enter change", TXT, 52)
@@ -10016,10 +10190,10 @@ class App:
             p, y = SYN_PRESETS[j], y0 + r * rh
             sel = j == i
             if sel:
-                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=SEL_BG)
             dr.text((4, y + 3), f"{j + 1:02d}", font=F7B, fill=DIM)
             dr.text((24, y + 2), fit_text(dr, p["name"], F9B, 180), font=F9B,
-                    fill=(255, 255, 255) if sel else (190, 210, 230))
+                    fill=SEL_TXT if sel else SUB_TXT)
             np = len(p["notes"])
             for st in range(np):
                 on = p["gates"][st]
@@ -10069,8 +10243,8 @@ class App:
             x = x0 + k * cw
             on = bool(s["gates"][i])
             sel = i == self.syn_step
-            dr.rectangle((x, y0, x + cw - 2, y0 + ch - 1), fill=(26, 34, 52) if on else (15, 15, 22),
-                         outline=(255, 255, 255) if sel else (72, 86, 112))
+            dr.rectangle((x, y0, x + cw - 2, y0 + ch - 1), fill=CELL_ON if on else CELL_OFF,
+                         outline=CELL_SEL if sel else CELL_LINE)
             if i == cur:
                 dr.rectangle((x + 1, y0 + 1, x + cw - 3, y0 + 3), fill=PLAY_COL)
             dr.text((x + 1, y0 + 2), f"{i + 1:02d}", font=F7B, fill=DIM)
@@ -10090,7 +10264,7 @@ class App:
             yy = y + r * 10
             sel = self.syn_row == r + 1
             if sel:
-                dr.rectangle((0, yy - 1, W - 1, yy + 8), fill=(36, 52, 86))
+                dr.rectangle((0, yy - 1, W - 1, yy + 8), fill=SEL_BG)
             dr.text((4, yy - 1), label, font=F8, fill=TXT if sel else DIM)
             val = s[field]
             frac = (val - 40) / 260 if field == "bpm" else val
@@ -10107,7 +10281,7 @@ class App:
             x = i * 20
             note = self.syn_live_oct + off
             held = bool(m.syn_live_on) and m.syn_live_note == note
-            dr.rectangle((x, ky, x + 18, ky + 17), fill=(30, 70, 45) if held else (18, 18, 26),
+            dr.rectangle((x, ky, x + 18, ky + 17), fill=KEY_ON if held else KEY_OFF,
                          outline=PLAY_COL if held else LINE)
             dr.text((x + 2, ky + 1), k.upper(), font=F7B, fill=PLAY_COL if held else TXT)
             dr.text((x + 2, ky + 9), SYN_NAMES[note % 12], font=F7B, fill=DIM)
@@ -10481,7 +10655,7 @@ class App:
             j, y = top + r, y0 + r * rh
             sel = j == i
             if sel:
-                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=SEL_BG)
             if j == self.cfg["automix_i"]:
                 dm_text(dr, 4, y + 3, "\u2713", 1, HP_ADJ)
             if sel and self.edit is not None:
@@ -10494,7 +10668,7 @@ class App:
                 name = self.mq_cut("am_row", j, name, 30)
             elif len(name) > 30:
                 name = name[:29] + "\u2026"
-            dm_text(dr, 16, y + 3, name, 30, (255, 255, 255) if sel else (170, 200, 225))
+            dm_text(dr, 16, y + 3, name, 30, SEL_TXT if sel else SUB_TXT)
             st = ps[j]["steps"]
             t = f"{len(st):2d} step{' ' if len(st) == 1 else 's'} {sum(b for b, _ in st):4d} bars"
             dm_text(dr, W - 12 - len(t) * 6, y + 3, t, len(t), CUE_COL)
@@ -10512,13 +10686,13 @@ class App:
         for r in range(min(rows, n - top)):
             j, y = top + r, y0 + r * rh
             if j == sel:
-                dr.rectangle((0, y, 106, y + rh - 1), fill=(36, 52, 86))
+                dr.rectangle((0, y, 106, y + rh - 1), fill=SEL_BG)
             t = f"{j + 1:2d} {st[j][0]:3d} bar{' ' if st[j][0] == 1 else 's'} {st[j][1]:3d}%"
-            dm_text(dr, 4, y + 3, t, 16, (255, 255, 255) if j == sel else (170, 200, 225))
+            dm_text(dr, 4, y + 3, t, 16, SEL_TXT if j == sel else SUB_TXT)
         x0, x1, ya, yb = 138, 312, 24, 118                 # the graph: bars across, 0..100 % up
         for t, y in (("100%", ya), (" 50%", (ya + yb) // 2), ("  0%", yb)):
             dm_text(dr, 112, y - 3, t, 4, DIM)
-            dr.rectangle((x0, y, x1, y), fill=PANEL)
+            dr.rectangle((x0, y, x1, y), fill=GRID)
         total = sum(b for b, _ in st)
         j, t0, p0, prev = 0, 0, 0, yb
         for x in range(x0, x1 + 1):
@@ -10534,7 +10708,7 @@ class App:
         xa, xb = (x0 + (x1 - x0) * v // total for v in (a, a + st[sel][0]))
         dr.rectangle((xa, yb + 5, max(xa + 1, xb), yb + 6), fill=CUE_COL)
         t = f"total {total} bars"
-        dm_text(dr, (x0 + x1 - len(t) * 6) // 2, 133, t, len(t), TXT)
+        dm_text(dr, (x0 + x1 - len(t) * 6) // 2, 133, t, len(t), SEL_TXT)
 
     def geq_names(self):
         """the cycle: ten presets, then Custom once a hand-edited curve exists"""
@@ -10619,8 +10793,8 @@ class App:
             x = 25 + b * 14 + 4
             y = mid - v * half // 12
             sel = b == i
-            dr.rectangle((x + 3, mid - half, x + 4, mid + half), fill=(36, 52, 86))
-            col = (255, 255, 255) if sel else DECK_COL[0] if on else DIM
+            dr.rectangle((x + 3, mid - half, x + 4, mid + half), fill=SEL_BG)
+            col = SEL_TXT if sel else DECK_COL[0] if on else DIM
             if v:
                 dr.rectangle((x + 1, min(y, mid), x + 6, max(y, mid)), fill=col if on else DIM)
             dr.rectangle((x - 1, y - 1, x + 8, y + 1), fill=col)
@@ -11670,7 +11844,7 @@ class App:
                 t = t[:-1]
             return t
 
-        dr.rounded_rectangle((x0, y0, x0 + w, y0 + h), 5, fill=(16, 16, 24), outline=DECK_COL[0])
+        dr.rounded_rectangle((x0, y0, x0 + w, y0 + h), 5, fill=OVER_BG, outline=DECK_COL[0])
         dr.text((x0 + 10, y0 + 3), "FIND A NAS", font=F10B, fill=DECK_COL[0])
         if sc["sub"]:
             sub = self.mq_fit("scansub", 0, dr, sc["sub"], F9, 120)
@@ -11687,7 +11861,7 @@ class App:
             what, hh = rows[top + r]
             yy = y0 + 28 + r * 15
             if top + r == i:
-                dr.rectangle((x0 + 3, yy - 1, x0 + w - 3, yy + 12), fill=(40, 60, 100))
+                dr.rectangle((x0 + 3, yy - 1, x0 + w - 3, yy + 12), fill=SCAN_SEL)
             if what == "host":
                 ip, name = hh
                 use = ip == self.net.get("host")
@@ -11710,7 +11884,7 @@ class App:
         if not sc["done"]:
             msg, col = f"Scanning\u2026 {int(sc['prog'] * 100)}%" + (f"  {nh} found" if nh else ""), TXT
         elif sc["err"]:
-            msg, col = sc["err"], (255, 90, 90)
+            msg, col = sc["err"], BAD_C
         else:
             msg, col = (f"{nh} found: enter to use one" if nh else "None found: is the NAS on this network?"), TXT
         dr.text((x0 + 10, yy), fit(msg, F9, w - 20), font=F9, fill=col)
@@ -12220,7 +12394,7 @@ class App:
         img = Image.new("RGB", (W, H), BG)
         dr = ImageDraw.Draw(img)           # plain draw: in HIRES the FastDraw layer would lose it
         PY = self.PY
-        dr.rectangle((0, PY, W - 1, H - 1), fill=(6, 6, 8))
+        dr.rectangle((0, PY, W - 1, H - 1), fill=EDGE)
         n = H - PY
         for i in range(1, n):                                  # 0.3.38: lit from above, darker to the bottom
             f = 1.0 + 0.28 * (1 - i / n) ** 2
@@ -12235,7 +12409,7 @@ class App:
             dr.rectangle((x0 + 1, PY + 3, x0 + 100, PY + 17), fill=LCD_BG, outline=LCD_EDGE)   # tempo LCD
             dr.line((x0 + 2, PY + 4, x0 + 99, PY + 4), fill=tuple(v + 10 for v in LCD_BG))  # glass sheen
         dr.line((105, PY + 1, 214, PY + 1), fill=(56, 56, 66))                                 # DJM mixer
-        self.mix_names(dr, (150, 150, 165))
+        self.mix_names(dr, MIX_LAB)
         for c in self.FX:                                      # fader slots and their scale
             dr.rectangle((c - 1, self.FY0 - 3, c, self.FY1 + 3), fill=(0, 0, 0))
             for k in range(11):
@@ -12249,7 +12423,8 @@ class App:
             dr.line((x, self.XFY - 3, x, self.XFY - 2), fill=(70, 70, 80) if k % 4 else (120, 120, 135))
         self.bg_text(dr, (109, 159), "A", F8B, DECK_COL[0])
         self.bg_text(dr, (206, 159), "B", F8B, DECK_COL[1])
-        self.silver_trim(img, dr)
+        if TRIM:                                         # 0.3.191: light looks stay flat
+            self.silver_trim(img, dr)
         # 0.3.38 waveform lanes: a soft vertical glow behind, and band colours shaded brighter at the centre
         h = self.WH
         yy = np.abs(np.arange(h) - (h - 1) / 2) / ((h - 1) / 2)              # 0 centre .. 1 edge
@@ -12286,7 +12461,7 @@ class App:
             arr[0:self.TWY, x0:x1 + 1] = PANEL
             arr[self.TWY:self.TWY + self.WH, x0:x1 + 1] = self.wave_bgs[di][:, :self.TH]
             arr[self.TOY:self.TOY + 8, x0:x1 + 1] = (6, 6, 10)
-            arr[54:64, x0:x1 + 1] = (12, 12, 18)
+            arr[54:64, x0:x1 + 1] = STRIP
             arr[64:170, x0:x1 + 1] = DECK_BG
             x = tdx(di, 3)
             arr[65:86, x:x + 98] = LCD_BG
@@ -12998,7 +13173,7 @@ class App:
                 if not use or len(names[j]) <= 23:
                     pm.ptext(k)
                     continue
-                key = ("lo", names[j], ARTIST_C if j else SEG_ON)
+                key = ("lo", names[j], ARTIST_C if j else HDR_C)
                 strip = self.scroll_names.get(key)
                 if strip is None:
                     if len(self.scroll_names) >= 16:
@@ -13113,14 +13288,14 @@ class App:
         if on:
             dr.rectangle((x, y, x + w - 1, y + h - 1), fill=col)
             dr.line((x + 1, y, x + w - 2, y), fill=tuple(min(255, c + 60) for c in col))
-            tc = (12, 12, 14)
+            tc = (12, 12, 14) if 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2] >= 140 else (250, 250, 252)
         elif CYBER:
             dr.rectangle((x, y, x + w - 1, y + h - 1), fill=(12, 10, 24), outline=tuple(int(c * 0.5) for c in col))
             tc = tuple(int(c * 0.8) for c in col)
         else:
             dr.rectangle((x, y, x + w - 1, y + h - 1), fill=(40, 40, 46), outline=(12, 12, 14))
             dr.line((x + 1, y + 1, x + w - 2, y + 1), fill=(62, 62, 70))
-            tc = tuple(int(c * 0.75) for c in col)
+            tc = tuple(min(255, int(c * 0.8 + 45)) for c in col) if LIGHT else tuple(int(c * 0.75) for c in col)
         tw = dr.textlength(label, font=f)
         dr.text((x + (w - tw) / 2, y + (h - 9) / 2), label, font=f, fill=tc)
 
@@ -13162,7 +13337,7 @@ class App:
         what, wi, keys = self.pad_target(di)
         lab = {"tempo": "TEMPO", "eq": "EQ " + ("LOW", "MID", "HI")[wi or 0], "filt": "FILTER", "vol": "VOLUME",
                "loop": "LOOP SIZE", "gain": f"G {MIX.deck_db[di]:+g}"}[what]
-        col = DECK_COL[di] if what != "tempo" else (120, 120, 138)
+        col = DECK_COL[di] if what != "tempo" else LAB_C
         if what == "tempo":                 # 0.3.115: eight letters fit beside the jog
             r = f"\u00b1{RANGES[self.range_i]}"
             lab = f"TEMPO {r}" if len(r) < 3 else f"TMP {r}"
@@ -13174,13 +13349,15 @@ class App:
             lab, col = "BEND " + ("\u25c0" if d.nudge < 0 else "\u25b6"), CUE_COL
         dr.text((x0 + 3, y), lab, font=F8, fill=col)
         lab, on, col = self.sync_state(d)                      # 0.3.75: SYNC's label; discs() draws its key
-        tc = (12, 12, 14) if on else tuple(int(c * (0.8 if CYBER else 0.75)) for c in col)
+        tc = ((12, 12, 14) if 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2] >= 140 else (250, 250, 252)) \
+            if on else tuple(min(255, int(c * 0.85 + 45)) for c in col) if LIGHT else \
+            tuple(int(c * (0.8 if CYBER else 0.75)) for c in col)
         kw = max(20, int(round(F8B.getlength(lab))) + 8)       # 0.8.0: same box width as discs()
         dr.text((x0 + 28 - dr.textlength(lab, font=F8B) / 2, self.PY + 34), lab, font=F8B, fill=tc)
 
     def draw_indicators_classic(self, dr, y, right):
         tag = self.ind_tag
-        col = (80, 160, 255) if tag == "BT" else (175, 175, 185)
+        col = BT_C if tag == "BT" else IND_C
         tw = dr.textlength(tag, font=F8B)
         tx = right - tw - 10
         dr.text((tx, y - 1), tag, font=F8B, fill=col)
@@ -13198,7 +13375,7 @@ class App:
     def info(self, dr, d, y, clock=True):
         di = d.idx
         dr.rounded_rectangle((0, y, 10, y + 8), 2, fill=DECK_COL[di])
-        dr.text((3, y - 2), d.name, font=F10B, fill=(0, 0, 0))
+        dr.text((3, y - 2), d.name, font=F10B, fill=ACC_TXT)
         ind_r = W - 2
         if di == 1:
             rt_w = seg_width("-00:00:00", 9)
@@ -13217,7 +13394,7 @@ class App:
         rt = f"-{mmssf(left)}"
         x2 = W - 2 - seg_width(rt, 9)
         if clock:
-            clock_text(dr, x2, y, rt, SEG_RED if left < 30 else SEG_ON)
+            clock_text(dr, x2, y, rt, HDR_RED if left < 30 else HDR_C)
         # 0.3.62: the title on a 5x7 dot-matrix LCD strip, "TITLE / ARTIST"
         title = (d.title + (f" / {d.artist}" if d.artist else "")).upper()
         right = ind_r if di == 1 else x2
@@ -13227,7 +13404,7 @@ class App:
         cols = max(1, (right - 18) // 6)
         if len(title) > cols:
             title = title[:cols - 1].rstrip() + "\u2026"
-        dm_text(dr, 14, y, title, cols, clear=True)
+        dm_text(dr, 14, y, title, cols, HDR_C, clear=True)
 
     def _cmix_overview(self, cmix, fr, d, y0):
         if CDRAW:
@@ -13713,7 +13890,7 @@ class App:
                 hy = self.WHY[di]
                 # 0.8.2: one fixed tag for both decks, so the titles start on the same x
                 dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
-                dm_text(dr, 4, hy + 1, "AB"[di], 1, (0, 0, 0), clear=True)
+                dm_text(dr, 4, hy + 1, "AB"[di], 1, ACC_TXT, clear=True)
                 tx0 = 17
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
@@ -13734,11 +13911,11 @@ class App:
                         win, off = marquee_win(line, 50, now - self.marq[di][1])
                         loop = len(line) + len(MARQ_GAP)
                         for i, ch in enumerate(win):
-                            c = ART_PINK if (off + i) % loop < len(art) else SEG_ON
+                            c = (ARTIST_C if LIGHT else ART_PINK) if (off + i) % loop < len(art) else HDR_C
                             dm_text(dr, tx0 + i * 6, hy + 1, ch, 1, c)
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
-                dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
+                dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=ACC_TXT)
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
@@ -13750,7 +13927,7 @@ class App:
                     names = (d.title.upper(), (d.artist or "").upper())
                     if self.marq[di][0] != names:
                         self.marq[di] = (names, now)
-                    for y, t, c in ((0, names[0], SEG_ON), (9, names[1], ARTIST_C)):
+                    for y, t, c in ((0, names[0], HDR_C), (9, names[1], ARTIST_C)):
                         dm_text(dr, x0 + 17, y, marquee(t, 23, now - self.marq[di][1]), 23, c)
             # the bar / beat counter: under the Twin wave, on the Wide overview strip
             b = d.beat(d.heard()) if d.loaded else -1.0
@@ -13770,7 +13947,7 @@ class App:
                 tag = self.ind_tag
                 tw = dr.textlength(tag, font=F7B)
                 dr.text((max(105, int(fx - tw / 2)), 71), tag, font=F7B,
-                        fill=(80, 160, 255) if tag == "BT" else (175, 175, 185))
+                        fill=BT_C if tag == "BT" else IND_C)
             else:
                 label, on = self.ind_net()
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
@@ -13779,7 +13956,8 @@ class App:
                 bw = max(30, int(dr.textlength(lab, font=F7B)) + 6)
                 self.pbutton(dr, 101 + di * 216 - bw, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
             else:
-                dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
+                dr.text((x0 + 157 - lw, 54), lt, font=F8,
+                    fill=(LOOP_TXT if LIGHT else LOOP_COL) if d.loop else DIM)
             if d.loaded:
                 x = tdx(di, 3)
                 # 0.3.144: top row pitch (left) and time left (right), BPM below
@@ -13825,7 +14003,7 @@ class App:
 
     def draw_ind_net(self, dr, x, y, label, on, font):
         """0.3.136: text like the output tag: green when connected, dim when not"""
-        dr.text((x, y), label, font=font, fill=(60, 235, 110) if on else (90, 90, 105))
+        dr.text((x, y), label, font=font, fill=HP_ADJ if on else IND_OFF_C)
 
     def draw_twin(self, wide=False):
         """0.3.67: the Twin CDJ mix screen: two mirrored 160 px decks around the divider.
@@ -13912,17 +14090,17 @@ class App:
 
     def draw_ask(self, dr):
         """0.3.97 the confirm dialog over the menu"""
-        dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
-        for y, t, c in ((46, "RESET DEVICES?", (255, 255, 255)), (63, "Bluetooth restarts: sound drops.", TXT),
+        dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
+        for y, t, c in ((46, "RESET DEVICES?", SEL_TXT), (63, "Bluetooth restarts: sound drops.", TXT),
                         (79, "The speaker is connected again.", TXT)):
             dr.text(((W - dr.textlength(t, font=F9B)) / 2, y), t, font=F9B, fill=c)
         for i, t in enumerate(("NO", "YES")):
             bx = 90 + i * 90
             on = self.ask == i
-            dr.rectangle((bx, 98, bx + 50, 116), fill=(150, 20, 20) if on and i else (36, 52, 86) if on else BG,
-                         outline=(255, 255, 255) if on else DIM)
+            dr.rectangle((bx, 98, bx + 50, 116), fill=(150, 20, 20) if on and i else SEL_BG if on else BG,
+                         outline=SEL_TXT if on else DIM)
             dr.text((bx + 25 - dr.textlength(t, font=F10B) / 2, 101), t, font=F10B,
-                    fill=(255, 255, 255) if on else DIM)
+                    fill=SEL_TXT if on else DIM)
 
     def draw_save_banner(self, dr):
         """0.3.101: a thin top strip: visible, but it leaves the decks and controls alone"""
@@ -13934,7 +14112,7 @@ class App:
 
     def draw_popup(self, dr):
         """0.3.113: dot matrix, like the menu"""
-        dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
+        dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
 
         def lcd(y, t, col):                          # centred, cut with ... at 38 cells
             if len(t) > 38:
@@ -13943,7 +14121,7 @@ class App:
                 dm_text(dr, (W - len(t) * 6 + 1) // 2, y, t, len(t), col)
 
         if self.popup is not None and self.popup[0] == "ok":
-            lcd(47, "MIX SAVED", (150, 230, 160))
+            lcd(47, "MIX SAVED", GOOD_C)
             lcd(64, self.popup[1], TXT)
             lcd(80, "Length " + self.popup[2], DIM)
             foot = "enter / esc close   n rename"
@@ -13958,7 +14136,7 @@ class App:
         else:
             head = self.popup[1] if self.popup is not None else "SAVE FAILED"
             kept = self.popup[2] if self.popup is not None and len(self.popup) > 2 else "files kept"
-            lcd(47, "SAVE FAILED", (255, 90, 90))
+            lcd(47, "SAVE FAILED", BAD_C)
             lcd(64, head, TXT)
             lcd(80, kept, DIM)
             foot = "enter / esc close"
@@ -13974,33 +14152,33 @@ class App:
         """0.3.188: the effect list for an FX button, five lines, the choice in the middle"""
         di, j, v = self.fxpick
         n = len(FX_NAMES) - 1
-        dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
+        dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
 
         def lcd(y, t, col):
             t = t[:38]
             dm_text(dr, (W - len(t) * 6 + 1) // 2, y, t, len(t), col)
 
-        lcd(45, f"FX BUTTON {j + 1}  DECK {self.decks[di].name}", (255, 180, 40))
+        lcd(45, f"FX BUTTON {j + 1}  DECK {self.decks[di].name}", WARN_C)
         for r in range(-2, 3):
             e = (v - 1 + r) % n + 1
             t = f"{e:2d} {FX_NAMES[e]}"
-            lcd(59 + (r + 2) * 11, f"> {t} <" if r == 0 else t, (255, 255, 255) if r == 0 else DIM)
+            lcd(59 + (r + 2) * 11, f"> {t} <" if r == 0 else t, TXT if r == 0 else DIM)
         lcd(116, "BROWSE turn  FX1 pick  FX2 back", DIM)
 
     def draw_quit_ask(self, dr):
-        dr.rectangle((40, 40, W - 41, 128), fill=(12, 14, 22), outline=CUE_COL)
+        dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
         head, why = ("QUIT WHILE SAVING?", "The mix is still being written.") if self.vid.saving else             ("QUIT WHILE PLAYING?", "Music will stop.")
-        for y, t, f, c in ((44, head, F12B, (255, 180, 40)),
+        for y, t, f, c in ((44, head, F12B, WARN_C),
                            (62, why, F10, TXT),
                            (79, "Enter / esc keeps the app open.", F9, DIM)):
             dr.text(((W - dr.textlength(t, font=f)) / 2, y), t, font=f, fill=c)
         for i, t in enumerate(("KEEP OPEN", "QUIT ANYWAY")):
             bx = 51 + i * 112
             on = self.quit_ask == i
-            dr.rectangle((bx, 98, bx + 105, 116), fill=(150, 20, 20) if on and i else (36, 52, 86) if on else BG,
-                         outline=(255, 255, 255) if on else DIM)
+            dr.rectangle((bx, 98, bx + 105, 116), fill=(150, 20, 20) if on and i else SEL_BG if on else BG,
+                         outline=SEL_TXT if on else DIM)
             dr.text((bx + 53 - dr.textlength(t, font=F9B) / 2, 102), t, font=F9B,
-                    fill=(255, 255, 255) if on else DIM)
+                    fill=SEL_TXT if on else DIM)
 
     def draw_rec_arm(self, dr):
         """an armed recorder is NOT recording: a blinking label or a countdown on both outputs"""
@@ -14051,7 +14229,7 @@ class App:
             msg = self.toast_msg if len(self.toast_msg) <= 50 else self.toast_msg[:49] + "…"
             tw = dr.textlength(msg, font=F10B)
             x = (W - tw) / 2
-            dr.rounded_rectangle((x - 8, 44, x + tw + 8, 62), 4, fill=(20, 20, 28), outline=CUE_COL)
+            dr.rounded_rectangle((x - 8, 44, x + tw + 8, 62), 4, fill=TOAST_BG, outline=CUE_COL)
             dr.text((x, 47), msg, font=F10B, fill=TXT)
 
     mq_now, mq_old = {}, {}     # 0.3.133: scrolling slot -> [what it shows, since when]
@@ -14135,14 +14313,14 @@ class App:
             i = top + r
             m, y = self.menu[i], y0 + r * rh
             if i == self.menu_i:
-                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=SEL_BG)
             sub_m = (m in GROUPS or m in ("Network", "Audio outputs", "Bluetooth audio", "HDMI output")) and not (net or btmenu or hdmi or aud)
             white = i == self.menu_i
             label = ("> " if sub_m else "") + m
             if white:
                 label = self.mq_cut("label", (id(self.menu), i), label, 26)
             lcd(4, y + 3, label,
-                (255, 255, 255) if white else (240, 210, 120) if sub_m else (170, 200, 225), 26)
+                SEL_TXT if white else FOLD_C if sub_m else SUB_TXT, 26)
             if self.edit is not None and (net and self.edit[0] == m or aud and m == "Rename"):
                 t = "*" * len(self.edit[1]) if m == "Password" else self.edit[1]
                 cursor = "_" if int(time.monotonic() * 2) % 2 else " "
@@ -14253,7 +14431,7 @@ class App:
         for d in self.decks:
             x = 4 + d.idx * 162
             dr.rectangle((x, y + 2, x + 8, y + 10), fill=DECK_COL[d.idx])
-            dr.text((x + 2, y + 1), d.name, font=F9B, fill=(0, 0, 0))
+            dr.text((x + 2, y + 1), d.name, font=F9B, fill=ACC_TXT)
             t = d.status or (f"{d.eff_bpm():.2f} {d.title}" if d.loaded else "empty")
             while t and dr.textlength(t, font=F9) > 138:
                 t = t[:-1]
@@ -14278,7 +14456,7 @@ class App:
                 t = t[:-1]
             return t
 
-        dr.rounded_rectangle((x0, y0, x0 + w, y0 + h), 5, fill=(16, 16, 24), outline=DECK_COL[0])
+        dr.rounded_rectangle((x0, y0, x0 + w, y0 + h), 5, fill=OVER_BG, outline=DECK_COL[0])
         dr.text((x0 + 10, y0 + 3), "BLUETOOTH SCAN" if scanning else "BLUETOOTH DEVICES",
                 font=F10B, fill=DECK_COL[0])
         if scanning:
@@ -14296,7 +14474,7 @@ class App:
             what, d = rows[top + r]
             yy = y0 + 28 + r * 15
             if top + r == i:
-                dr.rectangle((x0 + 3, yy - 1, x0 + w - 3, yy + 12), fill=(40, 60, 100))
+                dr.rectangle((x0 + 3, yy - 1, x0 + w - 3, yy + 12), fill=SCAN_SEL)
             if what == "dev":
                 mark = "\u2713 " if d["connected"] else ("\u2605 " if d["paired"] else "\u00b7 ")
                 f = F10B if d["connected"] else F10
@@ -14341,11 +14519,11 @@ class App:
             k, t = rows[i]
             y = y0 + r * rh
             if i == sel:
-                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=SEL_BG)
             if k:
                 lcd(4, y + 3, k, CUE_COL, HELP_KEYS)
             lcd(4 + (HELP_KEYS + 1) * 6, y + 3, t,
-                (255, 255, 255) if i == sel else (170, 200, 225) if k else DIM, HELP_TEXT)
+                SEL_TXT if i == sel else SUB_TXT if k else DIM, HELP_TEXT)
         if top > 0:
             dr.polygon(((W - 9, y0 + 5), (W - 5, y0 + 1), (W - 1, y0 + 5)), fill=DIM)
         if top + shown < n:
@@ -14389,9 +14567,9 @@ class App:
 
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
         if rb_on:
-            dr.rectangle((3, 2, 22, 12), fill=(150, 230, 160))   # little RB badge
-            dr.text((7, 2), "RB", font=F9B, fill=(10, 10, 10))
-            dr.text((26, 0), "LIBRARY", font=F12B, fill=(150, 230, 160))
+            dr.rectangle((3, 2, 22, 12), fill=GOOD_C)   # little RB badge
+            dr.text((7, 2), "RB", font=F9B, fill=GOOD_TXT)
+            dr.text((26, 0), "LIBRARY", font=F12B, fill=GOOD_C)
         else:
             dr.text((4, 0), "LIBRARY", font=F12B, fill=DECK_COL[0])
         relx = 74 if rb_on else 52
@@ -14409,7 +14587,7 @@ class App:
         m = self.decks[self.eng.master] if self.decks[self.eng.master].loaded else None
         if self.net_path is not None and n <= 1 and (self.net_busy or self.net_err):
             dr.text((10, 45), fit("Connecting\u2026" if self.net_busy else "NAS: " + self.net_err, F13, W - 20),
-                    font=F13, fill=TXT if self.net_busy else (255, 90, 90))
+                    font=F13, fill=TXT if self.net_busy else BAD_C)
             if self.net_err:
                 dr.text((10, 65), "esc > Network to check the settings", font=F11, fill=DIM)
         elif self.net_path is None and self.at_top() and not self.browse_mode and \
@@ -14446,25 +14624,25 @@ class App:
             e = self.flat_rows[i] if (self.browse_mode and i < len(self.flat_rows)) else None
             p = e.path if (e is not None and e.source != "NAS") else self.path_of(name)
             if i == self.sel:
-                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(36, 52, 86))
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=SEL_BG)
             if isdir == "group":
-                dr.rectangle((0, y, W - 1, y + rh - 1), fill=(28, 40, 64))
-                dr.text((4, y + 2), name_fit(name.upper(), F9B, W - 8), font=F9B, fill=(150, 230, 160))
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=GROUP_BG)
+                dr.text((4, y + 2), name_fit(name.upper(), F9B, W - 8), font=F9B, fill=GOOD_C)
                 continue
             if isdir == "net":
                 lab = f"\u25b8 NAS  {self.net['host']}/{self.net['share']}" if self.net_ready() else \
                     "\u25b8 NAS  (set up: esc > Network)"
-                dr.text((4, y), name_fit(lab, F12B, W - 8), font=F12B, fill=(120, 200, 255))
+                dr.text((4, y), name_fit(lab, F12B, W - 8), font=F12B, fill=LINK_C)
                 continue
             if isdir == "usb":
                 u = next((x for x in self.usb if x[0] == name), (name, name, "", ""))
                 sw = dr.textlength(u[2], font=F10)
                 lab = name_fit(f"\u25b8 USB  {u[1]}", F12B, W - 16 - sw)
-                dr.text((4, y), lab, font=F12B, fill=(150, 230, 160))
+                dr.text((4, y), lab, font=F12B, fill=GOOD_C)
                 dr.text((W - 4 - sw, y + 1), u[2], font=F10, fill=DIM)
                 continue
             if isdir == "rec":
-                dr.text((4, y), name_fit("\u25b8 " + REC_LABEL, F12B, W - 8), font=F12B, fill=(150, 230, 160))
+                dr.text((4, y), name_fit("\u25b8 " + REC_LABEL, F12B, W - 8), font=F12B, fill=GOOD_C)
                 continue
             if it is not None:
                 st = self.tag_state(it["key"])
@@ -14475,7 +14653,7 @@ class App:
                 if dr.log is not None:
                     dr.log.append(("tick", y, st))
             if isdir:
-                dr.text((tx0, y), name_fit("\u25b8 " + name, F12B, W - 4 - tx0), font=F12B, fill=(240, 210, 120))
+                dr.text((tx0, y), name_fit("\u25b8 " + name, F12B, W - 4 - tx0), font=F12B, fill=FOLD_C)
                 continue
             if self.rec_view and not isdir:
                 ri = rec_info(self.rec_map.get(name) or {})
@@ -14497,7 +14675,7 @@ class App:
             fmt = os.path.splitext(p)[1][1:].upper()[:4]
             if fmt:
                 dr.text((W - 4 - dr.textlength(fmt, font=F9), y + 2), fmt, font=F9,
-                        fill=(150, 230, 160) if fmt in ("WAV", "FLAC", "AIF", "AIFF") else DIM)
+                        fill=GOOD_C if fmt in ("WAV", "FLAC", "AIF", "AIFF") else DIM)
             for d in self.decks:
                 if d.path == p:
                     dr.rectangle((W - 14 - 12 * (1 - d.idx), y + 1, W - 5 - 12 * (1 - d.idx), y + rh - 2),
@@ -14583,8 +14761,8 @@ class App:
             if strip is None:
                 if len(self.scroll_names) >= 8:
                     self.scroll_names = {}
-                a = title_strip(art, ART_PINK)                     # artist in pink
-                b = title_strip("  -  " + tit, SEG_ON)             # then the track
+                a = title_strip(art, ARTIST_C if LIGHT else ART_PINK)     # artist
+                b = title_strip("  -  " + tit, HDR_C)              # then the track
                 strip = self.scroll_names[key] = np.ascontiguousarray(np.concatenate([a, b], axis=1))
             sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (50 * 6 - 1) * SCALE, t0)
 
