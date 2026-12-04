@@ -14473,35 +14473,32 @@ class App:
                 sc.text(k, strip, x * SCALE, j * 9 * SCALE, (23 * 6 - 1) * SCALE, t0)
 
     def scroll_lanes(self):
-        """0.3.94: which Twin CDJ waveform lanes the HDMI scroller draws from this frame on"""
+        """0.8.2: the HDMI scroller draws the two full-width waveform lanes at its own 60 fps, while the
+        rest of the NATIVE screen is composed at the app's rate. Only the zoomed waves; titles, LCDs and
+        the overview strips stay with the app."""
         sc = getattr(self.screen, "scroll", None)
         if sc is None:
             return
-        show = False                                    # 0.8.2: Wide has no scroll lanes
-        if self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or self.vid.saving:
-            show = False                        # a dialog or banner can cover the lane
-        if self.toast_msg and time.monotonic() < self.toast_t + 0.1:
-            show = show and self.TWY + self.WH <= 44                             # a toast starts at row 44
+        show = self.mode == "mix"
+        if self.popup is not None or self.quit_ask is not None or self.fxpick is not None                 or self.rec_arm is not None or self.vid.saving:
+            show = False                        # a dialog or banner can cover a lane
         self.scroll_titles(sc, False)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
-            if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4 \
-                    or not arr.flags.c_contiguous:
+            if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4                     or not arr.flags.c_contiguous:
                 sc.lane(k)
                 continue
             if self.scroll_key is not self.wcol:
                 self.scroll_key = self.wcol
                 self.scroll_rgb = np.ascontiguousarray(np.concatenate(
-                    [np.broadcast_to(c, (self.WH, 1, 3)) for c in self.wcol]), np.uint8)
+                    [np.broadcast_to(c, (self.WWH, 1, 3)) for c in self.wcol]), np.uint8)
                 self.scroll_cue = np.array(CUE_LIGHT, np.uint8)
-            x0 = k * self.TH
-            xa, xb = (x0, self.TH - 2) if k == 0 else (self.TH + 1, W)     # the dark gap between the two
             t0 = d.vis_t if d.vis is not None else time.monotonic()
             run, lp = d.playing or d.preview, d.loop
-            sc.lane(k, (xa, xb, x0 + self.TH // 2, self.TWY, self.WH, W, len(arr), ZOOMS[self.zoom]),
+            sc.lane(k, (0, W, W // 2, self.WWY[k], self.WWH, W, len(arr), ZOOMS[self.zoom]),
                     (d.heard() / SR, d.rate_now if run else 0.0, t0, lp[0] / SR if lp else 0.0,
                      lp[1] / SR if lp else 0.0, d.grid0, 60.0 / d.bpm, d.cue / SR),
-                    (arr, np.ascontiguousarray(self.wave_bgs[k]), self.scroll_rgb, self.scroll_cue))
+                    (arr, np.ascontiguousarray(self.wave_bgs_wide[k]), self.scroll_rgb, self.scroll_cue))
 
     # -- main loop
     def moving(self):
