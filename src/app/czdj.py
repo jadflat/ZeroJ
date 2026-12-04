@@ -12058,9 +12058,9 @@ class App:
 
     # 0.8.0 Twin CDJ Wide: the same control row, with two full-width lanes above it (y 0..63)
     WHY = (0, 32)                          # lane headers: badge, title, BPM, time left
-    WWY = (8, 40)                          # zoomed waveforms, full width, 16 px tall
+    WWY = (9, 41)                          # zoomed waveforms, full width, 15 px tall
     WOY = (24, 56)                         # overviews, 8 px tall (the Twin strips)
-    WWH = 16                               # wide waveform height (the Twin lane is 26)
+    WWH = 15                               # wide waveform height (the Twin lane is 26)
 
     def put(self, fr, x, y, p, bg=None):
         """0.3.42: a Skin patch at (x, y): RGBA patches are blended over the background once, then cached.
@@ -12273,13 +12273,12 @@ class App:
         full-width lanes (header, 16 px wave, 8 px overview) instead of the two 160 px halves."""
         arr = self.bg_twin.copy()
         for di, hy in enumerate(self.WHY):
-            arr[hy:hy + 8, :] = PANEL
+            arr[hy:hy + 9, :] = PANEL
             arr[self.WWY[di]:self.WWY[di] + self.WWH, :] = self.wave_bgs_wide[di]
             arr[self.WOY[di]:self.WOY[di] + 8, :] = (6, 6, 10)
         img = Image.fromarray(arr)
         dr = ImageDraw.Draw(img)
         for di, hy in enumerate(self.WHY):
-            dr.line((0, hy + 7, W - 1, hy + 7), fill=(44, 44, 58))
             edge = tuple(int(v * 0.55) for v in DECK_COL[di])
             y = self.WWY[di]
             dr.rectangle((0, y, W - 1, y + self.WWH - 1), outline=edge)      # zoomed wave frame
@@ -13651,20 +13650,21 @@ class App:
             now = time.monotonic()
             if wide:                                 # 0.8.0: one header line across the full width
                 hy = self.WHY[di]
-                dr.text((2, hy), "AB"[di], font=F7B, fill=col)     # 0.8.0: a coloured letter, as Controller does
+                dr.rectangle((1, hy, 9, hy + 8), fill=col)         # 0.8.0: coloured deck tag
+                dr.text((2, hy + 1), "AB"[di], font=F7B, fill=(0, 0, 0))
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
                     dr.text((13, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
                     dr.rectangle((13, hy + 6, 13 + int(pg * 120), hy + 7), fill=CUE_COL)
                 elif not d.loaded:
-                    dr.text((13, hy), "empty  -  tab: library", font=F8, fill=DIM)
+                    dr.text((13, hy + 1), "empty  -  tab: library", font=F8, fill=DIM)
                 else:
                     names = (d.title.upper(), (d.artist or "").upper())
                     if self.marq[di][0] != names:
                         self.marq[di] = (names, now)
                     t = names[0] or names[1]
-                    dm_text(dr, 13, hy, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
+                    dm_text(dr, 13, hy + 1, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
                 dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
@@ -13703,8 +13703,8 @@ class App:
             else:
                 label, on = self.ind_net()
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
-            if wide:                                  # 0.8.0: LOOP opposite SYNC, inside the deck panel
-                dr.text((101 + di * 216 - lw, 91), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
+            if wide:                                  # 0.8.0: LOOP is a button opposite SYNC
+                self.pbutton(dr, 63 + di * 216, 88, 38, 13, lt, bool(d.loop), LOOP_COL, F7B)
             else:
                 dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
             if d.loaded:
@@ -13727,7 +13727,10 @@ class App:
                 s = "ABCD"[j]
                 dr.text((hx + hw / 2 - dr.textlength(s, font=F8B) / 2, 156), s, font=F8B,
                         fill=(10, 10, 10) if on else DIM)
-            self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
+            if wide:                                 # 0.8.0: SYNC matches the LOOP button's width
+                self.sync_button(dr, d, tdx(di, 7), 88, 38, 13, F7B)
+            else:
+                self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
 
     def ind_net(self):
         """0.3.139: one word: LAN while a cable is up, else WIFI (dim when not connected)"""
