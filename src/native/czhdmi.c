@@ -765,17 +765,14 @@ static double sc_pos(lane_t *l, double now)
        change / fb redraw: forces one full re-render even if the numbers did not move).
      d (double[8]): pos, speed, t0, loop a, loop b (lane_t, advanced by sc_pos() exactly like the wave
        lanes, so nothing drifts), dur (track length, s), tempo (d.tempo, %), bpm (d.eff_bpm()).
-     bg: (CLK_H * s) x (CLK_W * s) RGB565, the pre-scaled LCD background without the digits (it carries
-       the baked ghost-dot grid and the LCD edge, so it is restored as a whole box, never per cell).
+     bg: (CLK_H * s) x (CLK_W * s) RGB565, the pre-scaled LCD background without the digits (the baked
+       ghost-dot grid and the LCD edge are part of it, and the box is restored as a whole: the strips
+       the app pastes are opaque over their whole len * 6 - 1 span, so a cell's 6th column and its flat
+       rows are stamped too, erasing the baked ghost dots under the strip just like the panel's paste).
      tiles: 4 * 16 glyphs of (9 * s) x (6 * s) RGB565: the colours SEG_ON, SEG_RED, (70, 80, 100) and
        DECK_COL[deck] in that order, the chars "0123456789+-.:% " in that order.
    s is the caller's scale (HDMI px per low-res px); the box lands at (ox + x0 * s, oy + y0 * s) in fb
-   and hd_clock_draw must be called with the same s as hd_clock_set. The glyph ink is drawn one design
-   row above the cell's top (the app's strips draw at y - 1), so a cell's dots cover design rows
-   y .. y + 6 and only the tile's rows s .. 9s - 1 are stamped: its flat top row would land above the
-   box. Like the app's pastes, only the 5 ink columns of a cell are stamped: the 6th column keeps the
-   background, so the baked ghost dot at every cell gap survives as it does on the panel. The readouts
-   re-render only when
+   and hd_clock_draw must be called with the same s as hd_clock_set. The readouts re-render only when
    the 5-tuple {elapsed frames, frames left, red, round(tempo*100), round(bpm*100)} changes (the centi
    rounds are Python "%.2f"'s: one exact rounding, ties to even); when only the frame digits (ff) moved, just their four glyph tiles are stamped straight over the framebuffer
    (the box is ours alone, so its fb pixels survive between draws) instead of the whole 129.6 KB box.
@@ -834,19 +831,18 @@ static int clock_glyph(char ch)
 static long long clock_centi(double v) { return (long long)nearbyintl((long double)v * 100.0L); }
 
 /* stamp chars [i0, i1) of txt at low-res column xs, row r of the box into dst (the box's top-left
-   pixel, stride px per row). The ink goes one design row above the cell's top (the app's strips draw
-   at y - 1), so the tile's flat top row would land above the box and is not stamped: the dots cover
-   design rows r .. r + 6. Only the 5 ink columns of a cell are stamped (the app's pastes do the
-   same): the 6th column keeps the background, so the baked ghost dot at every cell gap survives. */
+   pixel, stride px per row). A strip's last glyph keeps only 5 columns (seg_width), and in the time
+   strings the ':' before the ff too (clock_text draws head and ff as two strips). */
 static void clock_stamp(const uint16_t *tiles, int s, uint16_t *dst, int stride,
-                        const char *txt, int xs, int r, int col, int i0, int i1)
+                        const char *txt, int xs, int r, int col, int i0, int i1, int colon5)
 {
     int L = (int)strlen(txt), TH = 9 * s, TW = 6 * s;
     for (int i = i0; i < i1 && i < L; i++) {
         const uint16_t *t = tiles + (size_t)(col * 16 + clock_glyph(txt[i])) * TH * TW;
+        int w = i + 1 < L && !(colon5 && i == L - 3) ? TW : 5 * s;
         int X = (xs + i * 6) * s;
-        for (int ty = s; ty < TH; ty++)
-            memcpy(dst + (size_t)((r - 1) * s + ty) * stride + X, t + (size_t)ty * TW, (size_t)5 * s * 2);
+        for (int ty = 0; ty < TH; ty++)
+            memcpy(dst + (size_t)(r * s + ty) * stride + X, t + (size_t)ty * TW, (size_t)w * 2);
     }
 }
 
@@ -898,15 +894,15 @@ static int clock_one(int k, double now, uint16_t *fb, int stride, int ox, int oy
     if (!c->force && key[0] / 75 == c->key[0] / 75 && key[1] / 75 == c->key[1] / 75 &&
         key[2] == c->key[2] && key[3] == c->key[3] && key[4] == c->key[4]) {
         /* ff only: the seconds, the pitch and the BPM are on the screen, stamp the four ff tiles over fb */
-        clock_stamp(c->tiles, s, dst, stride, rt, rx, 0, key[2] ? 1 : 0, Lr - 2, Lr);
-        clock_stamp(c->tiles, s, dst, stride, el, ex, 9, 2, Le - 2, Le);
+        clock_stamp(c->tiles, s, dst, stride, rt, rx, 0, key[2] ? 1 : 0, Lr - 2, Lr, 1);
+        clock_stamp(c->tiles, s, dst, stride, el, ex, 9, 2, Le - 2, Le, 0);
     } else {
         for (int Y = 0; Y < H; Y++)
             memcpy(buf + (size_t)Y * W, c->bg + (size_t)Y * W, (size_t)W * 2);
-        clock_stamp(c->tiles, s, buf, W, pt, px, 0, 0, 0, Lp);
-        clock_stamp(c->tiles, s, buf, W, rt, rx, 0, key[2] ? 1 : 0, 0, Lr);
-        clock_stamp(c->tiles, s, buf, W, bpm, 6, 9, 3, 0, Lb);
-        clock_stamp(c->tiles, s, buf, W, el, ex, 9, 2, 0, Le);
+        clock_stamp(c->tiles, s, buf, W, pt, px, 0, 0, 0, Lp, 0);
+        clock_stamp(c->tiles, s, buf, W, rt, rx, 0, key[2] ? 1 : 0, 0, Lr, 1);
+        clock_stamp(c->tiles, s, buf, W, bpm, 6, 9, 3, 0, Lb, 0);
+        clock_stamp(c->tiles, s, buf, W, el, ex, 9, 2, 0, Le, 0);
         for (int Y = 0; Y < H; Y++)
             memcpy(fb + (size_t)(oy + c->y0 * s + Y) * stride + ox + c->x0 * s, buf + (size_t)Y * W,
                    (size_t)W * 2);
