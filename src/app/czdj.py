@@ -13600,11 +13600,11 @@ class App:
             now = time.monotonic()
             if wide:                                 # 0.8.0: one header line across the full width
                 hy = self.WHY[di]
-                tagw = int(dr.textlength("AB"[di], font=F8B)) + 4   # 0.8.0: the tag fits the letter
-                dr.rectangle((1, hy, tagw, hy + 8), fill=col)
+                # 0.8.2: one fixed tag for both decks, so the titles start on the same x
+                dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
                 # clear=True paints only the lit dots, so the tag's fill shows between them
-                dm_text(dr, 3, hy + 1, "AB"[di], 1, (0, 0, 0), clear=True)
-                tx0 = tagw + 6                                   # a little air before the title
+                dm_text(dr, 4, hy + 1, "AB"[di], 1, (0, 0, 0), clear=True)
+                tx0 = 17
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
