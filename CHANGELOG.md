@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2
+
+- **One view:** the split Twin CDJ screen is removed. Twin CDJ Wide (full-width waveforms) is the
+  only mix screen; the Display menu no longer offers View.
+- The deck tag's A / B uses the same dot font and size as the track names (bare dots over the
+  coloured tag).
+- Colour choice follows the saved Wide colours.
+
 ## 0.8.1
 
 - **Views:** the classic Controller screen is removed. Two layouts remain: Twin CDJ and

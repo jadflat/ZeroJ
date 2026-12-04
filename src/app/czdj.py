@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.0: the written 303 lead-tune bank
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -342,7 +342,7 @@ KILL_COL = (230, 40, 40)
 LOOKS = ("Pioneer",)    # 0.3.116: the neon Cyber look was removed
 # 0.3.67: esc > View -> the CDJ screen. 0.8.0: the classic Controller view was removed;
 # the two layouts are Twin CDJ (two side-by-side decks) and Twin CDJ Wide (full-width waveforms).
-VIEWS = ("Twin CDJ", "Twin CDJ Wide")
+VIEWS = ("Twin CDJ Wide",)
 CYBER = True
 # 0.3.115: esc > Display > Colours; each view keeps its own choice. "Default" is the look as it was.
 SCHEMES = (
@@ -368,7 +368,7 @@ SCHEMES = (
      ("Arctic", (235, 245, 255), (80, 185, 255), (0.95, 1.1, 1.25)),
      ("Forest", (110, 200, 80), (235, 200, 110), (0.85, 1.15, 0.75)),
      ("Candy", (255, 105, 190), (90, 225, 255), (1.2, 0.95, 1.3))))
-SCHEMES = (SCHEMES[1], SCHEMES[1])   # 0.8.0: Controller removed; both CDJ views use the Twin sets
+SCHEMES = (SCHEMES[1],)              # the one remaining view uses the Twin colour sets
 TINT = None                 # the chosen scheme's panel tint (r, g, b), or None
 # 0.3.140: the loop section's colour per scheme, chosen to stand out against it (others: LOOP_AMBER)
 LOOP_AMBER = (255, 190, 0)
@@ -5663,7 +5663,7 @@ GROUPS = {
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
     "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Reset devices",
                   "Back"],
-    "Display": ["View", "Colours", "Waveform colours", "Pop ups", "Back"],
+    "Display": ["Colours", "Waveform colours", "Pop ups", "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
 
@@ -6727,22 +6727,11 @@ class App:
         self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
         set_wave_pal(self.wpal)
         self.look = int(self.cfg.get("look", 1)) % len(LOOKS)   # 0.3.44: Pioneer by default
-        # 0.8.0: Controller removed. view2 marks a cfg written by this build: 0 = Twin CDJ,
-        # 1 = Twin CDJ Wide (the default). An older cfg maps 0/1 -> Twin and 2 -> Wide, and its
-        # per-view colour choices move with it (old col1 -> Twin, old col2 -> Wide).
-        try:
-            old_view = int(self.cfg.get("view", 1))
-        except (TypeError, ValueError):
-            old_view = 1
-        if self.cfg.get("view2"):
-            self.view = 1 if old_view >= 1 else 0
-            self.cols = [int(self.cfg.get("col0", 0)) % len(SCHEMES[0]),
-                         int(self.cfg.get("col1", 0)) % len(SCHEMES[1])]
-        else:
-            old1 = self.cfg.get("col1", 0)
-            old2 = self.cfg.get("col2", old1)
-            self.view = 1 if old_view >= 2 else 1 if "view" not in self.cfg else 0
-            self.cols = [int(old1) % len(SCHEMES[0]), int(old2) % len(SCHEMES[1])]
+        # 0.8.2: one view only, Twin CDJ Wide (the split Twin screen is gone). The saved view is
+        # ignored; the Wide colours were col2 on older builds, or col1 on a view2 cfg.
+        self.view = 0
+        _c = self.cfg.get("col2", self.cfg.get("col1", 0)) if not self.cfg.get("view2")             else self.cfg.get("col1", 0)
+        self.cols = [int(_c) % len(SCHEMES[0])]
         self.set_colours()
         if self.cfg.get("comp") not in (*COMP_PRESETS, "Custom"):
             self.cfg["comp"] = "Off"
@@ -6979,7 +6968,7 @@ class App:
             last.append(p if isinstance(p, str) and p else None)
         if os.environ.get("CZDJ_NULL"):                  # 0.3.174: a silent test never replaces the user's last tracks
             last = self.cfg.get("last_tracks", last)
-        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[1], dir=self.dir,
+        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[0], dir=self.dir,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
@@ -12135,7 +12124,7 @@ class App:
         if not hasattr(self, "jog_a"):
             self.jog_a, self.jog_t = [0.0, 0.0], time.monotonic()
         # 0.8.0: Controller 46, Twin CDJ 56, Twin CDJ Wide 52 (it sits lower, under the SYNC / LOOP row)
-        Skin.set_jog(52 if self.view == 1 else 56)
+        Skin.set_jog(52)
         t0 = time.monotonic()                   # 0.3.49: render every jog platter step now, not while playing
         for i in range(Skin.JOG_N):             # (lazy steps cost ~10 ms each on the Pi: the first loops stuttered)
             Skin.jog_lit(i)
@@ -12912,7 +12901,7 @@ class App:
         pm, ok = self.panel_motion()
         if pm is None or not pm.ptitles:
             return
-        show = ok and self.mode == "mix" and not self.view and not self.jog_covered()   # 0.8.0: Wide has no twin scroller
+        show = False                                    # 0.8.2: Wide has no scroll strips
         marq = getattr(self, "marq", None)
         for d in self.decks:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
@@ -13247,9 +13236,9 @@ class App:
         if CDRAW and (self.mode in ("help", "synth") or (self.mode == "menu" and not self.bt["ui"] and self.scan is None)):
             return self.draw_cover()
         self.cover_last = None
-        # 0.8.0: the classic Controller view was removed; the mix screen is always a CDJ
+        # 0.8.2: the only mix screen is Twin CDJ Wide (full-width waveforms)
         self.dz = None
-        return self.draw_twin(self.view == 1)           # view 1 = the full-width Twin
+        return self.draw_twin(True)
 
     def rec_label(self):
         _, elapsed, _, _ = self.rec.status()
@@ -14463,12 +14452,12 @@ class App:
         sc = getattr(self.screen, "scroll", None)
         if sc is None:
             return
-        show = self.mode == "mix" and not self.view and (not self.rec.active or self.vid.active)    # REC label on a lane
+        show = False                                    # 0.8.2: Wide has no scroll lanes
         if self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or self.vid.saving:
             show = False                        # a dialog or banner can cover the lane
         if self.toast_msg and time.monotonic() < self.toast_t + 0.1:
             show = show and self.TWY + self.WH <= 44                             # a toast starts at row 44
-        self.scroll_titles(sc, self.mode == "mix" and not self.view)
+        self.scroll_titles(sc, False)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
             if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4 \
