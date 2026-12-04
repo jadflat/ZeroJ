@@ -13676,8 +13676,8 @@ class App:
                 rt = f"-{mmssf(left)}"
                 clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
                 seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
-                tot = mmssf(d.n / SR)                  # 0.8.2: the track's total time, under the remaining
-                seg_text(dr, x + 95 - seg_width(tot, 9), 75, tot, 9, (70, 80, 100))
+                el = mmssf(d.heard() / SR)             # 0.8.2: elapsed, counting up under the remaining
+                seg_text(dr, x + 95 - seg_width(el, 9), 75, el, 9, (70, 80, 100))
             for j in range(4):                       # 0.8.1: the pads use pbutton's rubber look
                 hx, hw = twin_pad(di, j)
                 c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
