@@ -138,9 +138,9 @@ except OSError as exc:
 problems = []
 hz = None
 src = ""
-m = re.search(r"^clock\s+(\d+)\s+frames", text, re.M)
-if m:
-    n, src = int(m.group(1)), "'clock N frames' stats line"
+ms = re.findall(r"^clock\s+(\d+)\s+frames", text, re.M)
+if ms:
+    n, src = int(ms[-1]), "'clock N frames' stats line (last)"
 else:
     nums = re.findall(r"^FD\+\s+\S*clock\S*\s+(\d+)\b", text, re.M)
     if nums:

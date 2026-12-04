@@ -928,7 +928,7 @@ EXPORT int hd_clock_draw(double now, int s, uint16_t *fb, int stride, int ox, in
     clk_n += (unsigned long)done;
     if (clk_log && now - clk_t >= 1.0) {
         clk_t = now;
-        fprintf(stderr, "clock %lu %.3f\n", clk_n, now);
+        fprintf(stderr, "clock %lu frames %.3f\n", clk_n, now);
         fflush(stderr);
     }
     return done;
