@@ -14485,10 +14485,10 @@ class App:
             if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4                     or not arr.flags.c_contiguous:
                 sc.lane(k)
                 continue
-            if self.scroll_key is not self.wcol:
-                self.scroll_key = self.wcol
+            if self.scroll_key is not self.wcol_wide:
+                self.scroll_key = self.wcol_wide
                 self.scroll_rgb = np.ascontiguousarray(np.concatenate(
-                    [np.broadcast_to(c, (self.WWH, 1, 3)) for c in self.wcol]), np.uint8)
+                    [np.broadcast_to(c, (self.WWH, 1, 3)) for c in self.wcol_wide]), np.uint8)
                 self.scroll_cue = np.array(CUE_LIGHT, np.uint8)
             t0 = d.vis_t if d.vis is not None else time.monotonic()
             run, lp = d.playing or d.preview, d.loop
