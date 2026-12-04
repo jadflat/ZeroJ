@@ -986,6 +986,7 @@ def clock_text(dr, x, y, text, col):
 # Panel: 1 px dots, 6 px cells. NATIVE 1080: the same strip with round dots, one overlay per title.
 DM_BG, DM_GHOST = (4, 7, 10), (14, 24, 34)
 ARTIST_C = (120, 170, 200)
+ART_PINK = (255, 120, 200)                     # 0.8.2: the artist name in the Wide header
 DM_FONT = {k: v.split() for k, v in dict(
     A="01110 10001 10001 10001 11111 10001 10001", B="11110 10001 10001 11110 10001 10001 11110",
     C="01110 10001 10000 10000 10000 10001 01110", D="11100 10010 10001 10001 10001 10010 11100",
@@ -1026,6 +1027,16 @@ DM_CACHE = {}
 DM_KEEP = 256                                   # strips kept, and no more than DM_KEEP_BYTES of
 DM_KEEP_BYTES = 20 << 20                        # full-res pixels (a 36 cell strip: 280 KB at SCALE 6)
 MARQ_HOLD, MARQ_RATE, MARQ_GAP = 2.0, 4.0, "    "   # 0.3.87: s still at the start, characters / s
+
+
+def marquee_win(text, cols, t):
+    """marquee() plus the source offset of the window (to colour individual characters)"""
+    if len(text) <= cols:
+        return text, 0
+    loop = text + MARQ_GAP
+    t %= MARQ_HOLD + len(loop) / MARQ_RATE
+    k = int(max(0.0, t - MARQ_HOLD) * MARQ_RATE) % len(loop)
+    return (loop + text)[k:k + cols], k
 
 
 def marquee(text, cols, t):
@@ -13628,7 +13639,7 @@ class App:
                 hy = self.WHY[di]
                 # 0.8.2: one fixed tag for both decks, so the titles start on the same x
                 dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
-                self.tag_letter(dr, 4, hy + 1, "AB"[di], col)
+                dm_text(dr, 4, hy + 1, "AB"[di], 1, (0, 0, 0), clear=True)
                 tx0 = 17
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
@@ -13641,8 +13652,16 @@ class App:
                     names = (d.title.upper(), (d.artist or "").upper())
                     if self.marq[di][0] != names:
                         self.marq[di] = (names, now)
-                    t = names[0] or names[1]
-                    dm_text(dr, tx0, hy + 1, marquee(t, 34, now - self.marq[di][1]), 50, SEG_ON)
+                    art, tit = names[1], names[0]          # artist first, then the track
+                    line = (art + "  -  " + tit) if art else tit
+                    # 0.8.2: 50 cells fill the lane; only a longer line scrolls (then the 60 fps
+                    # scroller owns it, with the artist strip in pink)
+                    if len(line) <= 50 or getattr(self.screen, "scroll", None) is None:
+                        win, off = marquee_win(line, 50, now - self.marq[di][1])
+                        loop = len(line) + len(MARQ_GAP)
+                        for i, ch in enumerate(win):
+                            c = ART_PINK if (off + i) % loop < len(art) else SEG_ON
+                            dm_text(dr, tx0 + i * 6, hy + 1, ch, 1, c)
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
                 dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
@@ -14465,17 +14484,20 @@ class App:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
             ok = show and names and d.loaded and not d.status                 and names == (d.title.upper(), (d.artist or "").upper())
             k = d.idx
-            t = names[0] if names else ""
-            if not ok or len(t) <= 34:
+            art, tit = (names[1], names[0]) if names else ("", "")
+            line = (art + "  -  " + tit) if art else tit
+            if not ok or len(line) <= 50:
                 sc.text(k)
                 continue
-            key = (t, SEG_ON)
+            key = (art, tit)
             strip = self.scroll_names.get(key)
             if strip is None:
                 if len(self.scroll_names) >= 8:
                     self.scroll_names = {}
-                strip = self.scroll_names[key] = title_strip(*key)
-            sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (34 * 6 - 1) * SCALE, t0)
+                a = title_strip(art, ART_PINK)                     # artist in pink
+                b = title_strip("  -  " + tit, SEG_ON)             # then the track
+                strip = self.scroll_names[key] = np.ascontiguousarray(np.concatenate([a, b], axis=1))
+            sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (50 * 6 - 1) * SCALE, t0)
 
     def scroll_lanes(self):
         """0.8.2: the HDMI scroller draws the two full-width waveform lanes at its own 60 fps, while the
