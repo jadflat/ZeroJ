@@ -12219,9 +12219,6 @@ class App:
             arr[64:170, x0:x1 + 1] = DECK_BG
             x = tdx(di, 3)
             arr[65:86, x:x + 98] = LCD_BG
-        for gx in (3, 219):                                       # 0.8.2: LCD dot grid
-            for gy in range(67, 85, 2):
-                arr[gy, gx + 2:gx + 96:2] = (14, 24, 34)
         arr[:, 159:161] = (60, 60, 74)                            # the divider
         arr[self.TWY:self.TOY + 8, self.TH - 2:self.TH + 1] = 0   # 0.3.80: black down both waveform rows
         arr[self.TWY + self.WH:self.TOY] = 0                      # and between them
