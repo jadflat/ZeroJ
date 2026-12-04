@@ -71,17 +71,106 @@ if HIRES and not (os.environ.get("CZDJ_SHOT") or os.environ.get("CZDJ_HDMI_FB"))
         HIRES = False
         print("no HDMI screen big enough: built-in screen only", file=sys.stderr, flush=True)
 SCALE = max(1, int(os.environ.get("CZDJ_SCALE", "6"))) if HIRES else 1
-SR, BLOCK, FFTN = 44100, 512, 1024     # SR: the tracks
+SR, BLOCK, FFTN = 44100, 512, 1024
+# SR: the tracks
 OSR = 48000                              # the engine's output (PipeWire runs at 48 kHz: no second resampler)
 PIPE_BYTES = 8192
 LAT = BLOCK + PIPE_BYTES // 4 + 1024 + 479  # output frames between the engine and the speaker (479: the limiter's lookahead)
 # 0.3.75: the frame rate. CZDJ_FPS (0 = no cap) while something on the mix screen moves, CZDJ_IDLE_FPS
 # otherwise (and in the library / menu). Everything that moves is timed by the clock, not by counting frames.
+# 0.8.2: 60 fps by default again: the waveform scroll is the frame-rate-critical part. CZDJ_FPS=50
+# gives the panel a 20 ms budget, CZDJ_FPS=0 is uncapped.
 FPS = max(0, int(os.environ.get("CZDJ_FPS") or 60))
 IDLE_FPS = max(1, int(os.environ.get("CZDJ_IDLE_FPS") or 25))
 IDLE_FPS = min(FPS or IDLE_FPS, IDLE_FPS)
 SMOOTH = (not FPS or FPS > 25) and os.environ.get("CZDJ_SMOOTH", "1") != "0"  # playhead on the clock (Deck.vis_step)
 SEARCH_STEP = 1.0 / 25                        # held search: jumps at most this often at any frame rate
+# 0.8.1: the panel's fbdev is deferred-IO (the stock driver sends 50 ms after a write): fsync() runs that
+# work now, so a frame reaches the glass on the next refresh instead of up to 50 ms late. CZDJ_FSYNC=0 for A/B.
+FSYNC = os.environ.get("CZDJ_FSYNC", "1") != "0"
+# 0.8.1: on the panel, send only the rows that changed (the SPI link is 50 MHz: a full 320x170 frame
+# is 17.6 ms, so full frames cannot reach 60). CZDJ_PDIFF=0 keeps the old full-frame behaviour.
+PDIFF = os.environ.get("CZDJ_PDIFF", "0") != "0"
+# fps/p95 (1): DropLog.tick used to walk PATH with shutil.which("pw-top") once a second ON the UI
+# thread (measured ~3 ms per call even on a fast PC, and it ran even for the test engine). The answer
+# is now cached per process and the whole check is skipped when no real output exists. CZDJ_DROPSLIM=0
+# restores the per-tick PATH lookup.
+DROPSLIM = os.environ.get("CZDJ_DROPSLIM", "1") != "0"
+# fps/p95 (2): the debounced config save (json dump + flush + fsync + replace, ~5 ms on the PC and
+# much more on the SD card) no longer lands inside a moving 60 fps frame: it waits for a frame that
+# draws nothing (25 fps idle) or, if the mix never stops, runs at a 10 s backstop. The quit-time save
+# is untouched, so nothing is lost if the app dies. CZDJ_SAVEIDLE=0 saves 0.5 s after any change.
+SAVEIDLE = os.environ.get("CZDJ_SAVEIDLE", "1") != "0"
+
+
+class FrameDbg:
+    """fps/p95 tooling (no behaviour change): with CZDJ_FRAMEDBG set, the main loop prints one
+    'FD,n,t,period,...' CSV line per frame with the loop time split into sections, plus 'FD+'
+    lines for rare synchronous work. Sections (ms): period = frame start to frame start;
+    pre = rec.pump/rec_check/vis_step; draw = draw_mix/draw_lib/overlay; prep = scroll_lanes/
+    scroll_jogs/panel_titles; show = screen.show; keys = the whole poll window (sleep included);
+    keyh = the key handlers inside it; tail = ctl.tick/held/polls/usb/cfg; sec = the 1 s block;
+    gc = GC pauses seen on any thread since the previous line; work = real loop work."""
+
+    def __init__(self):
+        import gc
+        self.seq, self.t0 = 0, time.perf_counter()
+        self.gcp, self._gts = 0.0, None
+        self.gcc, self.gcm = [0, 0, 0], [0.0, 0.0, 0.0]   # collections + pause ms per generation
+        gc.callbacks.append(self._gcb)
+        if sys.platform == "win32":               # PC harness only: time.monotonic() here is GetTickCount64
+            try:                                  # (15.6 ms grid) and sleeps round to it: 1 ms granularity
+                import ctypes                     # makes the frame period column mean what it says
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            except Exception:
+                pass
+        print("FD,n,t,period,pre,draw,prep,show,keys,keyh,tail,drops,aud,eng,prefetch,gc,work", flush=True)
+
+    def _gcb(self, phase, info):
+        if phase == "start":
+            self._gts = time.perf_counter()
+        elif self._gts is not None:
+            ms = (time.perf_counter() - self._gts) * 1000.0
+            self.gcp += ms
+            g = info.get("generation", 0)
+            if g < 3:
+                self.gcc[g] += 1
+                self.gcm[g] += ms
+            self._gts = None
+
+    def start(self):
+        self.seq += 1
+        now = time.perf_counter()
+        self.v = {}
+        if getattr(self, "startpc", None) is not None:
+            self.v["period"] = (now - self.startpc) * 1000.0   # frame start to frame start
+        self.startpc, self.now = now, now
+
+    def mark(self, name):                     # everything since the last mark belongs to `name`
+        now = time.perf_counter()
+        self.v[name] = self.v.get(name, 0.0) + (now - self.now) * 1000.0
+        self.now = now
+
+    def add(self, name, ms):                  # add ms to a bucket without moving the cursor
+        self.v[name] = self.v.get(name, 0.0) + ms
+
+    def sync(self, name, secs):               # rare synchronous work, printed as it happens
+        print("FD+ %s %.3f %.1f ms" % (name, time.perf_counter() - self.t0, secs * 1000.0), flush=True)
+
+    def end(self):
+        v, self.v = self.v, None
+        work = sum(v.get(k, 0.0) for k in ("pre", "draw", "prep", "show", "keyh", "tail",
+                                           "drops", "aud", "eng", "prefetch"))
+        gcp, self.gcp = self.gcp, 0.0
+        row = ["%d" % self.seq, "%.3f" % (time.perf_counter() - self.t0), "%.2f" % v.get("period", 0.0)]
+        row += ["%.2f" % v.get(k, 0.0) for k in ("pre", "draw", "prep", "show", "keys", "keyh",
+                                                 "tail", "drops", "aud", "eng", "prefetch")]
+        print("FD," + ",".join(row + ["%.2f" % gcp, "%.2f" % work]), flush=True)
+        if self.seq % 600 == 0:               # ~every 10 s of busy frames
+            print("FD+ gc-summary %.1f ms: gen0 %d  gen1 %d  gen2 %d" %
+                  (sum(self.gcm), self.gcc[0], self.gcc[1], self.gcc[2]), flush=True)
+
+
 MUSIC =os.path.expanduser(os.environ.get("CZDJ_MUSIC", "~/djmusic"))
 CACHE = os.path.expanduser(os.environ.get("CZDJ_CACHE", A.CACHE))
 CFG = os.path.expanduser(os.environ.get("CZDJ_CFG", "~/.config/cardputerzero/czdj.json"))
@@ -252,8 +341,9 @@ WAVE_BG = np.array((10, 10, 16), np.uint8)
 KILL_COL = (230, 40, 40)
 # 0.3.42: looks, esc > Look. Cyber: neon outlines with a glow, angled corners, beat pulse; Pioneer: the CDJ skin
 LOOKS = ("Pioneer",)    # 0.3.116: the neon Cyber look was removed
-# 0.3.67: esc > View -> Controller (the stacked mix screen) or Twin CDJ (two side-by-side decks)
-VIEWS = ("Controller", "Twin CDJ")
+# 0.3.67: esc > View -> the CDJ screen. 0.8.0: the classic Controller view was removed;
+# the two layouts are Twin CDJ (two side-by-side decks) and Twin CDJ Wide (full-width waveforms).
+VIEWS = ("Twin CDJ Wide",)
 CYBER = True
 # 0.3.115: esc > Display > Colours; each view keeps its own choice. "Default" is the look as it was.
 SCHEMES = (
@@ -279,6 +369,7 @@ SCHEMES = (
      ("Arctic", (235, 245, 255), (80, 185, 255), (0.95, 1.1, 1.25)),
      ("Forest", (110, 200, 80), (235, 200, 110), (0.85, 1.15, 0.75)),
      ("Candy", (255, 105, 190), (90, 225, 255), (1.2, 0.95, 1.3))))
+SCHEMES = (SCHEMES[1],)              # the one remaining view uses the Twin colour sets
 TINT = None                 # the chosen scheme's panel tint (r, g, b), or None
 # 0.3.140: the loop section's colour per scheme, chosen to stand out against it (others: LOOP_AMBER)
 LOOP_AMBER = (255, 190, 0)
@@ -330,6 +421,9 @@ class FastDraw(ImageDraw.ImageDraw):
     dropped, with any earlier overlay under it), so a menu still covers the text.
     Each overlay is [low-res box, key, X, Y, pixels, channels, rgb, (pos, paste source, paste mask),
     hd_frame row (ch, w, h, X, Y, r, g, b as int32 bytes), pixels' address].
+    0.7.8: on the panel (no HDMI) the canvas is the numpy frame itself: no PIL image is made, so the
+    frame is not copied into PIL and back every frame. The few shapes numpy cannot do exactly
+    (rounded rectangles, ellipses, arcs, polygons) turn the canvas into a PIL image for the rest of it.
     """
     masks, lens = {}, {}
     cur = None                # native HDMI: the latest frame's drawer, taken by the screen
@@ -343,12 +437,124 @@ class FastDraw(ImageDraw.ImageDraw):
     bakes = 0
 
     def __init__(self, img):
+        if isinstance(img, np.ndarray):
+            # 0.7.8: the panel's canvas: the frame is a numpy array, drawn in place
+            self._np = img
+            self._npp = img.ctypes.data
+            self._pil = None
+            self.img = img
+            self.ov = self.fr = self.basearr = None
+            self.panel_only = []        # 0.8.3: strips only the built-in panel sees (the HDMI clock lane draws those)
+            self.palette = None
+            self._image = None
+            self.im = None
+            self.draw = None
+            self.mode = "RGB"
+            self.ink = 0
+            self.fill = False
+            self.fontmode = "L"
+            return
         super().__init__(img)
         self.img = img
         self.ov = self.fr = self.basearr = None
+        self.panel_only = []        # 0.8.3: strips only the built-in panel sees (the HDMI clock lane draws those)
+        self._np = None
+        self._npp = None
+        self._pil = img
         if HIRES:
             self.ov = []
             FastDraw.cur = self
+
+    def _to_pil(self):
+        """0.7.8: a shape the numpy canvas cannot do: the frame becomes a PIL image for the rest of it"""
+        if self._np is None:
+            return
+        self._pil = Image.fromarray(self._np)
+        self._np = None
+        self.img = self._pil
+        self._image = self._pil
+        self.im = self._pil.im
+        self.draw = Image.core.draw(self.im, 0)
+        self.ink = self.draw.draw_ink(-1)
+        self.palette = self._pil.palette
+
+    def _np_shape(self, name, xy, a, kw):
+        """0.7.8: the shapes the numpy canvas does exactly like PIL; the rest goes to PIL"""
+        d = dict(zip(_NP_SHAPE_ARGS[name], a))
+        d.update(kw)
+        if name == "rectangle" and d.get("width", 1) == 1:
+            fill, outline = d.get("fill"), d.get("outline")
+            if (fill is None or isinstance(fill, tuple)) and (outline is None or isinstance(outline, tuple)) \
+                    and not (xy[0] > xy[2] or xy[1] > xy[3]):
+                return self._np_rect(xy, fill, outline)
+        if name == "line" and d.get("width", 1) == 1:
+            p = xy
+            if len(p) == 4 and all(isinstance(v, int) for v in p):   # PIL's (x0, y0, x1, y1)
+                p = ((p[0], p[1]), (p[2], p[3]))
+            if len(p) == 2 and all(isinstance(v, int) for pt in p for v in pt):
+                if p[0][1] == p[1][1]:
+                    return self._np_hline(p, d.get("fill"))
+                if p[0][0] == p[1][0]:
+                    return self._np_vline(p, d.get("fill"))
+        self._to_pil()
+        return getattr(ImageDraw.ImageDraw, name)(self, xy, *a, **kw)
+
+    def _np_rect(self, xy, fill, outline):
+        """PIL's rectangle: the whole box filled, then a 1 px outline over its own edges"""
+        x0, y0, x1, y1 = (int(v) for v in xy)
+        hf = 0 if fill is None else 1
+        ho = 0 if (outline is None or outline == fill) else 1
+        CMIX.cmix_rect(self._npp, W, H, x0, y0, x1, y1, hf,
+                       fill[0] if hf else 0, fill[1] if hf else 0, fill[2] if hf else 0,
+                       ho, outline[0] if ho else 0, outline[1] if ho else 0, outline[2] if ho else 0)
+
+    def _np_hline(self, p, fill):
+        """PIL's 1 px horizontal line"""
+        if fill is None:
+            return
+        fr = self._np
+        h, w = fr.shape[:2]
+        y = p[0][1]
+        if y < 0 or y >= h:
+            return
+        x0, x1 = p[0][0], p[1][0]
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if x1 < 0 or x0 >= w:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 >= w:
+            x1 = w - 1
+        fr[y, x0:x1 + 1] = fill
+
+    def _np_vline(self, p, fill):
+        """PIL's 1 px vertical line"""
+        if fill is None:
+            return
+        fr = self._np
+        h, w = fr.shape[:2]
+        x = p[0][0]
+        if x < 0 or x >= w:
+            return
+        y0, y1 = p[0][1], p[1][1]
+        if y1 < y0:
+            y0, y1 = y1, y0
+        if y1 < 0 or y0 >= h:
+            return
+        if y0 < 0:
+            y0 = 0
+        if y1 >= h:
+            y1 = h - 1
+        fr[y0:y1 + 1, x] = fill
+
+    def dm_paste(self, lo, arr, ptr, pos, clear):
+        """0.7.8: an LCD strip over the frame: PIL's paste (the alpha blends it) or the numpy canvas"""
+        if self._np is None:
+            self.img.paste(lo, pos, lo if clear else None)
+            return
+        CMIX.cmix_rgba(self._npp, W, H, pos[0], pos[1], ptr, arr.shape[1], arr.shape[0],
+                       1 if clear else 0)
 
     def textlength(self, s, font=None, **kw):
         if dm_able(s):
@@ -364,9 +570,9 @@ class FastDraw(ImageDraw.ImageDraw):
     def text(self, xy, s, fill=None, font=None, **kw):
         if dm_able(s) and isinstance(fill, (tuple, list)):     # 0.3.114: the dot-matrix font
             if s.strip():
+                rgb, clear = _fill_rgb(fill, self.lcd)            # 0.7.8: the colour is cached
                 dm_text(self, int(round(xy[0])), int(round(xy[1])) + dm_dy(font), s, len(s),
-                        tuple(int(v) for v in fill[:3]),
-                        clear=not self.lcd or max(fill[:3]) < 64)    # dark text sits on a coloured box
+                        rgb, clear=clear)
             return
         if self.log is not None:
             self.log.append((xy, s, id(font), fill, kw))
@@ -385,10 +591,19 @@ class FastDraw(ImageDraw.ImageDraw):
             l, t, r, b = font.getbbox(s)
             mk = Image.new("L", (max(1, r - l), max(1, b - t)))
             ImageDraw.Draw(mk).text((-l, -t), s, font=font, fill=255)
-            m = self.masks[k] = (mk, l, t)
-        mk, l, t = m
+            marr = np.asarray(mk)
+            m = self.masks[k] = (mk, l, t, marr, marr.ctypes.data)
+        mk, l, t, marr, mptr = m
         pos = (int(round(xy[0])) + l, int(round(xy[1])) + t)
         if self.ov is None:
+            if self._np is not None:               # 0.7.8: the text over the numpy frame
+                if isinstance(fill, (tuple, list)) and len(fill) >= 3:
+                    CMIX.cmix_mask(self._npp, W, H, pos[0], pos[1], mptr, marr.shape[1],
+                                   marr.shape[0], int(fill[0]), int(fill[1]), int(fill[2]))
+                    return
+                self._to_pil()                     # a colour numpy cannot use
+                self.img.paste(fill, pos, mk)
+                return
             self.img.paste(fill, pos, mk)
             return
         if not s.strip():
@@ -522,10 +737,16 @@ class FastDraw(ImageDraw.ImageDraw):
 
     def frame(self):
         """the finished frame (an array); in HIRES also keeps basearr, the frame without the waiting overlays"""
+        if self._np is not None:                   # 0.7.8: the numpy canvas is the frame
+            return self._np
         if self.ov is None:
             return np.asarray(self.img)
         self.basearr = np.asarray(self.img)
-        if not self.ov:
+        po = self.panel_only
+        if po:                                     # 0.8.3: the HDMI clock lane owns these boxes: basearr stays clean
+            for pos, src in po:                    # the panel frame gets its LCD digits, the HDMI overlays never see them
+                self.img.paste(src, pos)
+        if not self.ov and not po:
             self.fr = self.basearr
             return self.fr
         for o in self.ov:
@@ -600,6 +821,12 @@ def _jog_col(c, red):
     return v
 
 
+_NP_SHAPE_ARGS = {"rectangle": ("fill", "outline", "width"), "line": ("fill", "width"),
+                  "rounded_rectangle": ("radius", "fill", "outline", "width"),
+                  "ellipse": ("fill", "outline", "width"), "polygon": ("fill", "outline"),
+                  "arc": ("start", "end", "fill", "width"), "point": ("fill",)}
+
+
 def _fd_shape(name):
     plain = getattr(ImageDraw.ImageDraw, name)
 
@@ -608,6 +835,8 @@ def _fd_shape(name):
             self.log.append((name, xy, a, kw))
         if self.ov:
             self._bake(xy, kw.get("width", a[1] if name == "line" and len(a) > 1 else 1))
+        if self._np is not None:                   # 0.7.8: the numpy canvas
+            return self._np_shape(name, xy, a, kw)
         return plain(self, xy, *a, **kw)
     f.__name__ = name
     return f
@@ -763,6 +992,7 @@ def clock_text(dr, x, y, text, col):
 # Panel: 1 px dots, 6 px cells. NATIVE 1080: the same strip with round dots, one overlay per title.
 DM_BG, DM_GHOST = (4, 7, 10), (14, 24, 34)
 ARTIST_C = (120, 170, 200)
+ART_PINK = (255, 120, 200)                     # 0.8.2: the artist name in the Wide header
 DM_FONT = {k: v.split() for k, v in dict(
     A="01110 10001 10001 10001 11111 10001 10001", B="11110 10001 10001 11110 10001 10001 11110",
     C="01110 10001 10000 10000 10000 10001 01110", D="11100 10010 10001 10001 10001 10010 11100",
@@ -803,6 +1033,16 @@ DM_CACHE = {}
 DM_KEEP = 256                                   # strips kept, and no more than DM_KEEP_BYTES of
 DM_KEEP_BYTES = 20 << 20                        # full-res pixels (a 36 cell strip: 280 KB at SCALE 6)
 MARQ_HOLD, MARQ_RATE, MARQ_GAP = 2.0, 4.0, "    "   # 0.3.87: s still at the start, characters / s
+
+
+def marquee_win(text, cols, t):
+    """marquee() plus the source offset of the window (to colour individual characters)"""
+    if len(text) <= cols:
+        return text, 0
+    loop = text + MARQ_GAP
+    t %= MARQ_HOLD + len(loop) / MARQ_RATE
+    k = int(max(0.0, t - MARQ_HOLD) * MARQ_RATE) % len(loop)
+    return (loop + text)[k:k + cols], k
 
 
 def marquee(text, cols, t):
@@ -893,6 +1133,34 @@ def _dm_cell(g, col):
     return t
 
 
+_FILL_RGB = {}
+
+
+def _fill_rgb(fill, lcd):
+    """0.7.8: a text's colour as a tuple and the dot-matrix clear flag (cached)"""
+    k = (fill if type(fill) is tuple else tuple(fill), lcd)
+    v = _FILL_RGB.get(k)
+    if v is None:
+        if len(_FILL_RGB) > 500:
+            _FILL_RGB.clear()
+        rgb = tuple(int(c) for c in fill[:3])
+        v = _FILL_RGB[k] = (rgb, (not lcd) or max(fill[:3]) < 64)   # dark text sits on a coloured box
+    return v
+
+
+_DM_ARR = {}
+
+
+def _dm_arr(lo):
+    """0.7.8: an LCD strip's pixels as an array (the PIL image it was made from)"""
+    a = _DM_ARR.get(id(lo))
+    if a is None:
+        if len(_DM_ARR) > 400:
+            _DM_ARR.clear()
+        a = _DM_ARR[id(lo)] = np.ascontiguousarray(np.asarray(lo))
+    return a
+
+
 def dm_able(s):
     """can every character of s be shown in the dot-matrix font? (else the TrueType font is used)"""
     v = DM_ABLE.get(s)
@@ -952,7 +1220,7 @@ def dm_strip(text, cols, col=SEG_ON, clear=False):
             for i in range(len(txt)):
                 a = (lit[i].repeat(S, 0).repeat(S, 1) * dot).astype(np.uint8)
                 hi[S:8 * S, i * 6 * S:(i * 6 + 5) * S, 3] = a
-    v = (Image.fromarray(lo, "RGBA"), hi)
+    v = (Image.fromarray(lo, "RGBA"), hi, lo, lo.ctypes.data)   # 0.7.8: the array too, for the canvas
     while len(DM_CACHE) >= DM_KEEP:
         del DM_CACHE[next(iter(DM_CACHE))]
     DM_CACHE[k] = v
@@ -963,14 +1231,14 @@ def dm_text(dr, x, y, text, cols, col=SEG_ON, clear=False):
     """an LCD strip at (x, y) (top-left, low res): the panel pastes it, NATIVE 1080 overlays its twin"""
     if cols <= 0:
         return
-    lo, hi = dm_strip(text, cols, col, clear)
+    lo, hi, arr, ptr = dm_strip(text, cols, col, clear)
     pos = (int(x), int(y))
     if getattr(dr, "log", None) is not None:
         dr.log.append(("dm", pos, text, cols, col, clear))
     if getattr(dr, "ov", None) is not None and hi is not None:
         dr.dm_patch((text, cols, col, clear), lo, hi, pos)
     else:
-        dr.img.paste(lo, pos, lo if clear else None)
+        dr.dm_paste(lo, arr, ptr, pos, clear)   # 0.7.8: the numpy canvas pastes it itself
 
 
 # ------------------------------------------------------------------------------------- Pioneer skin
@@ -1808,6 +2076,17 @@ def _lib():
 LIB = _lib()
 MIX = DjMix()
 
+# GIL: a plain ctypes CDLL call releases the GIL. With the app's background threads that turned a
+# 1.3 us call into 1700 us (measured on the PC). PYFUNCTYPE keeps the GIL; the signature is read off
+# the CDLL function, so its argtypes / restype stay exactly as declared below.
+# czhdmi and NativeOut are deliberately NOT wrapped: they run on the worker thread and must keep
+# releasing the GIL so the Python UI can run.
+def _keep_gil(lib, names):
+    for _name in names:
+        _fn = getattr(lib, _name)
+        setattr(lib, _name, C.PYFUNCTYPE(_fn.restype, *_fn.argtypes)((_name, lib)))
+
+
 # 0.3.70 C pixel renderer for draw_mix, on when the library loads; CZDJ_CMIX=0 selects the Python path.
 CMIX = None
 if os.environ.get("CZDJ_CMIX", "1") == "1":
@@ -1827,9 +2106,28 @@ if os.environ.get("CZDJ_CMIX", "1") == "1":
         CMIX.cmix_put_rgba.argtypes = [_vp, _vp, _i, _i, _i, _i, _vp, _i, _i]
         CMIX.cmix_jog.argtypes = [_vp, _vp, _i, _i, _i, _i, _i, _vp, _vp, _i, _vp, _vp, _vp, _vp, _vp,
                                   _i, _vp, _vp, _vp, _f, _i, _i, _vp, _vp]
+        # the v2 draw calls run on the UI thread: keep the GIL across them (same signatures)
+        _keep_gil(CMIX, ("cmix_copy", "cmix_overview", "cmix_wave",
+                         "cmix_blit_rgb", "cmix_put_rgba", "cmix_jog"))
     except Exception as _e:
         print("cmix load failed:", _e, file=sys.stderr, flush=True)
         CMIX = None
+
+# 0.7.8: czmix v4 blends the panel's text and LCD strips into the numpy frame itself, so the frame
+# never goes through a PIL image (no copy in, no copy out). The panel only: the HDMI keeps its overlays.
+NPANEL = False
+if CMIX is not None:
+    try:
+        if CMIX.cmix_version() >= 4:
+            # 0.7.8: PYFUNCTYPE keeps the GIL: a CDLL call drops it, and with the app's background
+            # threads that costs more than the drawing itself (a ctypes call was 1700 us, not 5 us)
+            _P = C.PYFUNCTYPE
+            CMIX.cmix_rgba = _P(None, _vp, _i, _i, _i, _i, _vp, _i, _i, _i)(("cmix_rgba", CMIX))
+            CMIX.cmix_mask = _P(None, _vp, _i, _i, _i, _i, _vp, _i, _i, _i, _i, _i, _i)(("cmix_mask", CMIX))
+            CMIX.cmix_rect = _P(None, _vp, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i)(("cmix_rect", CMIX))
+            NPANEL = not HIRES
+    except Exception as _e:
+        print("czmix v4:", _e, file=sys.stderr, flush=True)
 
 # 0.3.75: czmix v3 draws both waveforms and overviews (Classic and Twin) and the dirty boxes' composite, the
 # jog calls skip numpy, and a full-screen menu / help page no longer draws the mix under it.
@@ -1843,6 +2141,7 @@ if CMIX is not None and os.environ.get("CZDJ_CDRAW", "1") != "0":
             CMIX.cmix_ovx.argtypes = [_vp, _i, _i, _i, _i, _i, _vp, _vp, _i, _i, _i, _i, _i]
             CMIX.cmix_box.argtypes = [_vp, _vp, _i, _i, _i, _i, _i, _vp, _i]
             CMIX.cmix_wave_x.restype = CMIX.cmix_ovx.restype = CMIX.cmix_box.restype = None
+            _keep_gil(CMIX, ("cmix_wave_x", "cmix_ovx", "cmix_box"))
             CDRAW = True
         else:
             print("czmix v%d: CDRAW off" % CMIX.cmix_version(), file=sys.stderr, flush=True)
@@ -2659,6 +2958,14 @@ class DropLog:
         return (f"cpu {int(mhz) // 1000 if mhz.isdigit() else '?'} MHz  load {''.join(load) or '?'}  "
                 f"swapin +{d[0]} majfault +{d[1]}")
 
+    _pw = None                           # fps/p95: shutil.which("pw-top") walked PATH every second
+
+    @classmethod
+    def pw_top(cls):                     # on the UI thread (DROPSLIM); the answer cannot change here
+        if cls._pw is None:
+            cls._pw = shutil_which("pw-top") or ""
+        return cls._pw
+
     def tick(self, playing, screen, now):
         m = self.eng.m
         rs = self.eng.ringstats()
@@ -2669,7 +2976,8 @@ class DropLog:
             self.born = now
             self.context()
             self.write(f"start v{VERSION}")
-        if shutil_which("pw-top") and not self.busy and now >= self.due and not self.eng.test_null:
+        if (self.pw_top() if DROPSLIM else shutil_which("pw-top")) and not self.busy \
+                and now >= self.due and not self.eng.test_null:
             self.busy, self.due = True, now + 5.0
             threading.Thread(target=self._xruns, daemon=True).start()
         old, self.seen = self.seen, cur
@@ -4356,7 +4664,11 @@ class FbScreen:
                 self.view = np.frombuffer(s.mm, dtype=np.uint16)
                 rects = None
             if not self.still:
-                self.shadow = None
+                if PDIFF and rects is None:            # panel-only: send only changed rows
+                    rects = None if self.shadow is None else changed_rects(self.shadow, fr)
+                    self.shadow = fr.copy()
+                else:
+                    self.shadow = None
             else:
                 rects = None if self.shadow is None else changed_rects(self.shadow, fr)
                 self.shadow = fr.copy()
@@ -4368,6 +4680,11 @@ class FbScreen:
                 ra = rect_array(rects)
                 self.L.hd_565(fr.ctypes.data, W, self.view.ctypes.data, s.stride // 2, len(rects),
                               ra.buffer_info()[0])
+            if FSYNC:                                  # also flushes the scroller's lane writes
+                try:
+                    os.fsync(s.f.fileno())
+                except OSError:
+                    pass
             return
         a = fr.astype(np.uint16)
         px = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
@@ -4378,6 +4695,11 @@ class FbScreen:
         else:
             for y in range(H):
                 s.mm[y * s.stride:y * s.stride + W * 2] = b[y].tobytes()
+        if FSYNC:
+            try:
+                os.fsync(s.f.fileno())
+            except OSError:
+                pass
 
     def close(self):
         if self.motion is not None:
@@ -4616,6 +4938,16 @@ class Scroller:
                           None if p is None else p.ctypes.data, 0 if p is None else panel.s.stride // 2, W, H,
                           self.jstats))
                 self.jthread.start()
+        # 0.8.3: the CDJ clock LCDs have their own 60 fps lane (CZDJ_CLOCK60=0: drawn by Python as before).
+        # An older libczhdmi (hd_version < 12) has no clock symbols: the lane stays off, nothing changes.
+        self.ckeep = [None, None]
+        self.clocks = bool(out is not None and getattr(L, "hd_clock_set", None) is not None and
+                           L.hd_version() >= 12 and os.environ.get("CZDJ_CLOCK60", "1") != "0")
+        if self.clocks:
+            L.hd_clock_set.argtypes = [i, i, vp, vp, vp, vp]
+            L.hd_clock_set.restype = None
+            L.hd_clock_draw.argtypes = [C.c_double, i, vp, i, i, i, i, i]
+            L.hd_clock_draw.restype = i
         L.hd_scroll_start()
         self.thread = None
         if fd is not None:                       # None: tests call hd_scroll_draw themselves
@@ -4665,6 +4997,24 @@ class Scroller:
         self.L.hd_text_set(k, ints, dbl, strip.ctypes.data)
         box = (x // SCALE, y // SCALE, -(-(x + w) // SCALE), -(-(y + h) // SCALE))
         self.tkeep[k] = (box, strip)             # alive while C may read it
+
+    def clock(self, k, v=None, d=None, bg=None, tiles=None, refs=None):
+        """0.8.3: hand a deck's CDJ clock LCD to the clock thread, or take it back (v None).
+        v: (x0, y0, fresh) low-res px; d: (pos, speed, t0, la, lb, dur, tempo, eff_bpm) in seconds / %;
+        bg: (18*SCALE, 100*SCALE) and tiles: (4 colours, 16 chars, 9*SCALE, 6*SCALE) uint16 RGB565,
+        kept alive by refs while C may read them."""
+        old = self.ckeep[k]
+        if v is None:
+            if old is not None:
+                self.L.hd_clock_set(k, SCALE, None, None, None, None)
+                self.out.redraw.append(old[0])           # the compositor takes the box back
+                self.ckeep[k] = None
+            return
+        if old is None:
+            self.out.sync()                      # a frame still being copied must not land on top
+        ints, dbl = (C.c_int32 * 3)(*v), (C.c_double * 8)(*d)
+        self.L.hd_clock_set(k, SCALE, ints, dbl, _ptr(bg), _ptr(tiles))
+        self.ckeep[k] = ((v[0], v[1], v[0] + 100, v[1] + 18), refs)    # alive while C may read them
 
     def jog(self, k, v=None, d=None, ptrs=None, cols=None, box=None, refs=None):
         """0.3.108: hand a deck's jog wheel to the jog thread (JogHi.cargs), or take it back"""
@@ -4730,6 +5080,8 @@ class Scroller:
             self.jthread.join(1.0)
         for k in (0, 1):
             self.jog(k)
+        for k in (0, 1):
+            self.clock(k)
         for k in (0, 1):
             self.lane(k)
         for k in (0, 1):
@@ -5187,7 +5539,7 @@ RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
-MENU = ["Resume", "303 Lead", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
+MENU = ["Resume", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
         "Display", "Network", "Remap keys", "Keys help", "Quit"]
 # 0.8.2: 303 lead. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
 SYN_STEPS, SYN_PAGE = 64, 16
@@ -5347,6 +5699,20 @@ def bt_cards(text):
 
 AUDIO_ITEMS = ("Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Safe buffer")
 # the main menu's groups, each a menu of its own
+POPUP_KINDS = ("general", "loop", "sync", "tempo", "cue", "fx", "record", "bluetooth",
+               "usb", "network", "library", "hdmi", "mix", "analysis", "cpu")
+POPUP_ALIASES = {"bt": "bluetooth", "wifi": "network", "lan": "network", "track": "library",
+                 "analysing": "analysis", "analysed": "analysis", "recording": "record",
+                 "phones": "cue", "speaker": "hdmi"}
+
+
+def popup_kind(msg):
+    """classify a pop up by its first word, for the per-kind switches"""
+    w = (msg.split() or [""])[0].strip(":,.!?").lower() if msg else ""
+    w = POPUP_ALIASES.get(w, w)
+    return w if w in POPUP_KINDS else "general"
+
+
 GROUPS = {
     "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "Pitch step", "RB cue source", "RB cue priority", "Auto mix",
                "Back"],
@@ -5359,7 +5725,8 @@ GROUPS = {
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
     "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Reset devices",
                   "Back"],
-    "Display": ["View", "Colours", "Waveform colours", "Pop ups", "Back"],
+    "Display": ["Colours", "Waveform colours", "Pop ups", "Pop up types", "Back"],
+    "Pop up types": ["All", *POPUP_KINDS, "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
 
@@ -6414,7 +6781,13 @@ class App:
         # auto plays. The old cfg "autoplay" is dropped: a restart restored both decks and played
         # them at once, unsynced.
         self.cfg.pop("autoplay", None)
-        self.autoplay = False
+        # 0.8.2: a launch-only request (CZDJ_AUTOPLAY=1) starts each restored deck playing. It is not
+        # a saved setting: the next normal launch is back to cue-paused.
+        self.autoplay = os.environ.get("CZDJ_AUTOPLAY", "0") == "1"
+        self.popup_on = dict(self.cfg.get("popup_on") or {})
+        if "popup_on" not in self.cfg:                 # migrate: the old master switch seeds every kind
+            for _k in POPUP_KINDS:
+                self.popup_on[_k] = bool(self.cfg.get("popups", False))
         self.pf_t = 0.0
         os.makedirs(CACHE, exist_ok=True)
         self.drops = DropLog(self.eng, os.path.join(CACHE, "dropouts.log"))
@@ -6423,8 +6796,11 @@ class App:
         self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
         set_wave_pal(self.wpal)
         self.look = int(self.cfg.get("look", 1)) % len(LOOKS)   # 0.3.44: Pioneer by default
-        self.view = int(self.cfg.get("view", 0)) % len(VIEWS)   # 0.3.67: Classic by default
-        self.cols = [int(self.cfg.get(f"col{v}", 0)) % len(SCHEMES[v]) for v in range(len(VIEWS))]
+        # 0.8.2: one view only, Twin CDJ Wide (the split Twin screen is gone). The saved view is
+        # ignored; the Wide colours were col2 on older builds, or col1 on a view2 cfg.
+        self.view = 0
+        _c = self.cfg.get("col2", self.cfg.get("col1", 0)) if not self.cfg.get("view2")             else self.cfg.get("col1", 0)
+        self.cols = [int(_c) % len(SCHEMES[0])]
         self.set_colours()
         if self.cfg.get("comp") not in (*COMP_PRESETS, "Custom"):
             self.cfg["comp"] = "Off"
@@ -6564,6 +6940,7 @@ class App:
         self.auto = None                 # auto mix in progress (a dict, see auto_mix)
         self.run = True
         self.frame_ms = self.show_ms = 0.0
+        self.fd = FrameDbg() if os.environ.get("CZDJ_FRAMEDBG") else None   # fps/p95 tooling
         self.fps_n, self.fps_s, self.fps_late = [0, 0], [0.0, 0.0], 0  # 0.3.75: [idle, busy] frames / seconds
         # library
         self.dir = self.cfg.get("dir", MUSIC)
@@ -6660,13 +7037,14 @@ class App:
             last.append(p if isinstance(p, str) and p else None)
         if os.environ.get("CZDJ_NULL"):                  # 0.3.174: a silent test never replaces the user's last tracks
             last = self.cfg.get("last_tracks", last)
-        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, col0=self.cols[0], col1=self.cols[1], dir=self.dir,
+        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[0], dir=self.dir,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
                         loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
+        _c0 = time.perf_counter()
         try:
             os.makedirs(os.path.dirname(CFG), exist_ok=True)
             with open(CFG + ".tmp", "w") as f:
@@ -6676,6 +7054,8 @@ class App:
             os.replace(CFG + ".tmp", CFG)
         except OSError:
             pass
+        if getattr(self, "fd", None) is not None:
+            self.fd.sync("save_cfg", time.perf_counter() - _c0)
 
     def track_cfg(self, d):
         return self.cfg.setdefault("tracks", {}).setdefault(d.key, {})
@@ -6737,9 +7117,11 @@ class App:
         self.toast_msg, self.toast_t = msg, time.monotonic() + secs
 
     def pop(self, msg, secs=1.6):
-        """0.3.139: a key's pop up; esc > Display > Pop ups turns these off (warnings still show)"""
-        if self.cfg.get("popups", True):
-            self.toast(msg, secs)
+        """0.3.139: a key's pop up. Off by default since 0.8.2; Display > Pop up types switches each
+        kind, Display > Pop ups is the master switch. Warnings (toast) still show."""
+        if not self.popup_on.get(popup_kind(msg), False):
+            return
+        self.toast(msg, secs)
 
     def radio_start(self):
         """in a thread at start: what may be paused here, then pause what the settings say"""
@@ -9816,9 +10198,6 @@ class App:
             elif m == "Audio outputs":
                 self.menu, self.menu_i = AUDMENU, 0
                 self.aud_refresh()
-            elif m == "303 Lead":
-                if k in ("enter", "space", "right", "c"):
-                    self.syn_open()
             elif m == "Resume":
                 self.mode = "mix"
             elif m == "Controller sound":            # 0.3.190
@@ -9870,9 +10249,15 @@ class App:
                 self.toast("Sound thread priority: set by the system", 2.5)
             elif m == "File server":
                 self.toast("Stopping it needs admin rights", 2.5)
-            elif m == "Pop ups":
-                self.cfg["popups"] = not self.cfg.get("popups", True)
+            elif m in ("Pop ups", "All"):
+                self.cfg["popups"] = new = not self.cfg.get("popups", False)
+                for _k in POPUP_KINDS:
+                    self.popup_on[_k] = new
+                self.cfg["popup_on"] = dict(self.popup_on)
                 self.toast_msg = ""
+            elif m in POPUP_KINDS:
+                self.popup_on[m] = not self.popup_on.get(m, False)
+                self.cfg["popup_on"] = dict(self.popup_on)
             elif m == "Split cue":
                 if self.eng.master_bt:
                     self.toast("Split cue is for headphones on the jack: off with a Bluetooth master", 3.0)
@@ -11601,12 +11986,12 @@ class App:
                     "Devices": f"{len(b['devs'])} found",
                     "Trust/Pair": short, "Connect": mac, "Disconnect": mac,
                     "Forget": mac}.get(m, "")
-        if m == "303 Lead":
-            s = self.syn
-            state = "PLAY" if (s["play"] and s["on"]) else "On" if s["on"] else "Off"
-            return state + f" {s['bpm']:.0f}"
         if m == "Pop ups":
-            return "On" if self.cfg.get("popups", True) else "Off"
+            return "On" if self.cfg.get("popups", False) else "Off"
+        if self.menu is GROUPS["Pop up types"]:
+            if m == "All":
+                return "On" if self.cfg.get("popups", False) else "Off"
+            return "On" if self.popup_on.get(m, False) else "Off"
         if m in AUDIO_ITEMS:
             return self.audio_value(m)
         if self.menu is HDMI_MENU:
@@ -11750,6 +12135,12 @@ class App:
     TKY = (89, 106, 123, 140)              # knob rows: HI MID LOW filter
     TGY = 72                               # 0.3.94: the gain knobs, above HI
 
+    # 0.8.0 Twin CDJ Wide: the same control row, with two full-width lanes above it (y 0..63)
+    WHY = (0, 32)                          # lane headers: badge, title, BPM, time left
+    WWY = (9, 41)                          # zoomed waveforms, full width, 14 px tall
+    WOY = (23, 55)                         # overviews, 8 px tall (the Twin strips)
+    WWH = 14                               # wide waveform height (the Twin lane is 26)
+
     def put(self, fr, x, y, p, bg=None):
         """0.3.42: a Skin patch at (x, y): RGBA patches are blended over the background once, then cached.
         0.3.67: bg selects the Classic or Twin background (the same patch can sit over either)."""
@@ -11794,7 +12185,7 @@ class App:
         b = self.make_bg_plain()
         if TINT:
             t = np.array(TINT, np.float32)
-            for a in (b, self.bg_twin):
+            for a in (b, self.bg_twin, self.bg_wide):
                 a[:] = np.minimum(255, a * t).astype(np.uint8)
         return b
 
@@ -11806,7 +12197,8 @@ class App:
         self.ov_half = {}                              # 0.3.67: half-width overviews for Twin CDJ
         if not hasattr(self, "jog_a"):
             self.jog_a, self.jog_t = [0.0, 0.0], time.monotonic()
-        Skin.set_jog(56 if self.view else 46)
+        # 0.8.0: Controller 46, Twin CDJ 56, Twin CDJ Wide 52 (it sits lower, under the SYNC / LOOP row)
+        Skin.set_jog(52)
         t0 = time.monotonic()                   # 0.3.49: render every jog platter step now, not while playing
         for i in range(Skin.JOG_N):             # (lazy steps cost ~10 ms each on the Pi: the first loops stuttered)
             Skin.jog_lit(i)
@@ -11821,6 +12213,7 @@ class App:
         if CYBER:
             b = self.classic_gaps(self.make_bg_cyber())
             self.bg_twin = self.make_bg_twin(b)
+            self.bg_wide = self.make_bg_wide()          # 0.8.0: the full-width Twin
             return b
         self.sep = np.array((40, 40, 52), np.uint8)
         self.pulse = None
@@ -11866,15 +12259,20 @@ class App:
             (h, W, 3)).astype(np.uint8))
         wb[(h - 1) // 2:(h - 1) // 2 + 1] = (30, 30, 42)            # centre line
         self.wave_bgs = [wb, wb]
+        hw = self.WWH                                       # 0.8.0: the 16-row Twin CDJ Wide lane
+        yw = np.abs(np.arange(hw) - (hw - 1) / 2) / ((hw - 1) / 2)
+        wbw = np.ascontiguousarray(np.broadcast_to(
+            (np.array(WAVE_BG, np.float32) + ((1 - yw) ** 2)[:, None] * (12, 12, 20))[:, None, :],
+            (hw, W, 3)).astype(np.uint8))
+        wbw[(hw - 1) // 2:(hw - 1) // 2 + 1] = (30, 30, 42)
+        self.wave_bgs_wide = [wbw, wbw]
         b = self.classic_gaps(np.array(img))
         self.bg_twin = self.make_bg_twin(b)
+        self.bg_wide = self.make_bg_wide()              # 0.8.0: the full-width Twin
         return b
 
     def classic_gaps(self, b):
-        """0.3.80: black between the beat waveforms and the track overviews, and between the overviews"""
-        if not self.view:
-            b[self.WY[1] + self.WH:self.OY[0]] = 0
-            b[self.OY[0] + 8:self.OY[1]] = 0
+        """0.8.0: the classic Controller view is gone, so there are no lane gaps to cut out."""
         return b
 
     def make_bg_twin(self, base):
@@ -11892,6 +12290,11 @@ class App:
             arr[64:170, x0:x1 + 1] = DECK_BG
             x = tdx(di, 3)
             arr[65:86, x:x + 98] = LCD_BG
+        # 0.8.2: the CDJ display carries the same ghost-dot cells as the track names
+        for gx in (3, 219):
+            for cy in (66, 75):
+                for cx in range(gx + 2, gx + 92, 6):
+                    arr[cy + 1:cy + 8, cx:cx + 5] = (14, 24, 34)
         arr[:, 159:161] = (60, 60, 74)                            # the divider
         arr[self.TWY:self.TOY + 8, self.TH - 2:self.TH + 1] = 0   # 0.3.80: black down both waveform rows
         arr[self.TWY + self.WH:self.TOY] = 0                      # and between them
@@ -11944,6 +12347,25 @@ class App:
         s, f = "G", F7B
         for cx in (149.5, 170.5):
             lab(cx - dr.textlength(s, font=f) / 2, self.TGY + 2, s, f)
+        return np.array(img)
+
+    def make_bg_wide(self):
+        """0.8.0 Twin CDJ Wide: the Twin's control row from y 64 down is kept as it is; the top gets two
+        full-width lanes (header, 16 px wave, 8 px overview) instead of the two 160 px halves."""
+        arr = self.bg_twin.copy()
+        for di, hy in enumerate(self.WHY):
+            arr[hy:hy + 9, :] = PANEL
+            arr[self.WWY[di]:self.WWY[di] + self.WWH, :] = self.wave_bgs_wide[di]
+            arr[self.WOY[di]:self.WOY[di] + 8, :] = (6, 6, 10)
+            arr[self.WOY[di] + 8, :] = (8, 8, 12)          # 1 px gap under each lane
+        img = Image.fromarray(arr)
+        dr = ImageDraw.Draw(img)
+        for di, hy in enumerate(self.WHY):
+            edge = tuple(int(v * 0.55) for v in DECK_COL[di])
+            y = self.WWY[di]
+            dr.rectangle((0, y, W - 1, y + self.WWH - 1), outline=edge)      # zoomed wave frame
+            oy = self.WOY[di]
+            dr.rectangle((2, oy, W - 3, oy + 7), outline=(32, 32, 42))
         return np.array(img)
 
     def silver_trim(self, img, dr):
@@ -12082,6 +12504,18 @@ class App:
             lane[(h - 1) // 2] = col * 0.22                    # centre line
             self.wave_bgs.append(np.ascontiguousarray(
                 np.broadcast_to(np.minimum(255, lane)[:, None, :], (h, W, 3)).astype(np.uint8)))
+        hw = self.WWH                                       # 0.8.0: the same lane, 16 rows tall
+        yw = np.abs(np.arange(hw) - (hw - 1) / 2) / ((hw - 1) / 2)
+        ew = np.minimum(np.arange(hw), hw - 1 - np.arange(hw)).astype(np.float32)
+        bw = np.array(WAVE_BG, np.float32) + ((1 - yw) ** 2)[:, None] * (5, 4, 12)
+        bw *= np.where(np.arange(hw) % 2, 0.85, 1.0)[:, None]
+        self.wave_bgs_wide = []
+        for di in range(2):
+            col = np.array(DECK_COL[di], np.float32)
+            lane = bw + np.exp(-ew / 0.8)[:, None] * col * 0.28
+            lane[(hw - 1) // 2] = col * 0.22
+            self.wave_bgs_wide.append(np.ascontiguousarray(
+                np.broadcast_to(np.minimum(255, lane)[:, None, :], (hw, W, 3)).astype(np.uint8)))
         f = np.linspace(0, 1, W)[:, None]
         self.sep = ((np.array(DECK_COL[0]) * (1 - f) + np.array(DECK_COL[1]) * f) * 0.45).astype(np.uint8)
         return np.array(img)
@@ -12094,15 +12528,21 @@ class App:
         sh = (0.62 + 0.38 * (1 - yy) ** 0.7)[:, None, None]
         self.wcol = [np.minimum(255, sh * np.array(c, np.float32) + 18 * (1 - yy)[:, None, None]).astype(np.uint8)
                      for c in (LOW_C, MID_C, HIGH_C)]
+        hw = self.WWH                                       # 0.8.0: the 16-row Twin CDJ Wide lane
+        yw = np.abs(np.arange(hw) - (hw - 1) / 2) / ((hw - 1) / 2)
+        shw = (0.62 + 0.38 * (1 - yw) ** 0.7)[:, None, None]
+        self.wcol_wide = [np.minimum(255, shw * np.array(c, np.float32) + 18 * (1 - yw)[:, None, None]).astype(np.uint8)
+                          for c in (LOW_C, MID_C, HIGH_C)]
 
-    def wave(self, fr, d, y0, x0=0, w=W):
+    def wave(self, fr, d, y0, x0=0, w=W, h=None):
         """0.3.67: x0 / w let Twin CDJ draw the same CDJ wave in each 160 px half;
-        the Classic call keeps its defaults and is unchanged."""
-        if CDRAW and self._c_wave(fr, d, y0, x0, w):
+        the Classic call keeps its defaults and is unchanged. 0.8.0: h gives Twin CDJ Wide its shorter lane."""
+        h = self.WH if h is None else h
+        if h == self.WH and CDRAW and self._c_wave(fr, d, y0, x0, w):
             return
-        h = self.WH
+        wb, wc = (self.wave_bgs, self.wcol) if h == self.WH else (self.wave_bgs_wide, self.wcol_wide)
         reg = fr[y0:y0 + h, x0:x0 + w]
-        reg[:] = self.wave_bgs[d.idx][:, x0:x0 + w]
+        reg[:] = wb[d.idx][:, x0:x0 + w]
         if not d.loaded:
             return
         pps = ZOOMS[self.zoom]
@@ -12118,7 +12558,7 @@ class App:
         hm = seg[:, 2] * (half / 255 * 0.8)
         hh = seg[:, 3] * (half / 255 * 0.55)
         yy = np.abs(np.arange(h) - (h - 1) / 2)[:, None]
-        lc, mc, hc = self.wcol
+        lc, mc, hc = wc
         np.copyto(reg, lc, where=(yy <= hl[None, :] + 0.4)[..., None])
         np.copyto(reg, mc, where=(yy <= hm[None, :])[..., None])
         np.copyto(reg, hc, where=(yy <= hh[None, :])[..., None])
@@ -12391,8 +12831,11 @@ class App:
         self.put_hi(fr, x0 + 29, self.PY + 46, Skin.disc("cue", cue, 24))    # 0.3.47: 24 px beside the jog
         self.put_hi(fr, x0 + 3, self.PY + 46, Skin.disc("play", play, 24))    # 0.3.77: PLAY on the left
         # 0.3.75: the SYNC key above them (pbutton's look, as pixels so the dirty-rect path gets it too)
-        _, on, col = self.sync_state(d)
-        k = fr[self.PY + 35:self.PY + 44, x0 + 3:x0 + 53]
+        # 0.8.0: the key is as wide as its label, centred where the text is
+        lab, on, col = self.sync_state(d)
+        kw = max(20, int(round(F8B.getlength(lab))) + 8)
+        kx = x0 + 28 - kw // 2
+        k = fr[self.PY + 35:self.PY + 44, kx:kx + kw]
         if on:
             k[:] = col
             k[0, 1:-1] = [min(255, c + 60) for c in col]
@@ -12427,7 +12870,7 @@ class App:
                 col[0] = (255, 60, 60)
         ca = (pa + (d.cue - d.heard()) / SR * 200.0) % 360.0 if d.loaded else 0.0
         lb = d.loop_beats
-        lt = "" if self.view else f"{lb:g}" if lb >= 1 else ("1/2" if lb == 0.5 else "1/4")
+        lt = ""                                       # 0.8.2: the hub shows only the headphone cue
         return st, lv, col, ca, lt
 
     jst = [None, None]        # 0.3.75: _low_key's jog state, for the jog() call that follows it
@@ -12445,7 +12888,7 @@ class App:
             lv[cur] = max(base + 0.2, 0.45 + 0.55 * (1 - (b - math.floor(b))) ** 2 if d.playing else 1.0)
         ca = (pa + (d.cue - d.heard()) / SR * 200.0) % 360.0 if loaded else 0.0
         lb = d.loop_beats
-        lt = "" if self.view else f"{lb:g}" if lb >= 1 else ("1/2" if lb == 0.5 else "1/4")
+        lt = ""                                       # 0.8.2: the hub shows only the headphone cue
         return st, _F4.pack(*lv), _jog_col(DECK_COL[d.idx], cur == 0), ca, lt
 
     jog_c, jparm = False, (None, None)       # 0.3.108: this frame's jogs are the C thread's / their places
@@ -12464,6 +12907,13 @@ class App:
         sc = getattr(self.screen, "scroll", None)
         return bool(HIRES and CDRAW and sc is not None and sc.jogs and JogHi.lib() and JogHi.fast and
                     Skin.JOG * SCALE <= 384 and self.mode == "mix" and not self.jog_covered())
+
+    def clock_free(self):
+        """0.8.3: the clock lane may own the HDMI LCD boxes: a mix screen with nothing that can cover
+        them, the dot-matrix numbers the tiles are packed from, and a version 12 libczhdmi lane"""
+        sc = getattr(self.screen, "scroll", None)
+        return bool(HIRES and CDRAW and sc is not None and sc.clocks and SEG_DM and
+                    self.mode == "mix" and not self.jog_covered())
 
     def panel_motion(self):
         """0.3.110: (the Scroller that can write the built-in panel or None, the panel is still its own)"""
@@ -12537,7 +12987,7 @@ class App:
         pm, ok = self.panel_motion()
         if pm is None or not pm.ptitles:
             return
-        show = ok and self.mode == "mix" and bool(self.view) and not self.jog_covered()
+        show = False                                    # 0.8.2: Wide has no scroll strips
         marq = getattr(self, "marq", None)
         for d in self.decks:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
@@ -12725,6 +13175,7 @@ class App:
         dr.text((x0 + 3, y), lab, font=F8, fill=col)
         lab, on, col = self.sync_state(d)                      # 0.3.75: SYNC's label; discs() draws its key
         tc = (12, 12, 14) if on else tuple(int(c * (0.8 if CYBER else 0.75)) for c in col)
+        kw = max(20, int(round(F8B.getlength(lab))) + 8)       # 0.8.0: same box width as discs()
         dr.text((x0 + 28 - dr.textlength(lab, font=F8B) / 2, self.PY + 34), lab, font=F8B, fill=tc)
 
     def draw_indicators_classic(self, dr, y, right):
@@ -12835,15 +13286,12 @@ class App:
         self.dz = None
         self.hisp = []
         self.jog_spin()
-        if self.view:
-            now = time.monotonic()
-            dt, self.peak_t = min(0.2, now - self.peak_t), now
-            for di, d in enumerate(self.decks):            # as twin_controls
-                self.peaks[di] = max(min(1.0, d.level), self.peaks[di] - 0.5 * dt)
-            for i, v in enumerate((MIX.mlevel_l, MIX.mlevel_r)):
-                self.mpeaks[i] = max(0.0, min(1.0, v), self.mpeaks[i] - 0.5 * dt)
-        else:
-            self.meter_state()
+        now = time.monotonic()
+        dt, self.peak_t = min(0.2, now - self.peak_t), now
+        for di, d in enumerate(self.decks):                # as twin_controls
+            self.peaks[di] = max(min(1.0, d.level), self.peaks[di] - 0.5 * dt)
+        for i, v in enumerate((MIX.mlevel_l, MIX.mlevel_r)):
+            self.mpeaks[i] = max(0.0, min(1.0, v), self.mpeaks[i] - 0.5 * dt)
         img = Image.new("RGB", (W, H))
         dr = FastDraw(img)
         self.cover_last = None
@@ -12874,62 +13322,9 @@ class App:
         if CDRAW and (self.mode in ("help", "synth") or (self.mode == "menu" and not self.bt["ui"] and self.scan is None)):
             return self.draw_cover()
         self.cover_last = None
-        if self.view:                                   # 0.3.67: Twin CDJ; keys and audio are unchanged
-            self.dz = None
-            return self.draw_twin()
-        if DIRTY and HIRES and self.mode not in ("menu", "help") and hd_lib() is not None:
-            return self.draw_mix_dirty()
+        # 0.8.2: the only mix screen is Twin CDJ Wide (full-width waveforms)
         self.dz = None
-        cmix = CMIX
-        if cmix is not None:
-            fr = np.empty_like(self.bg)
-            cmix.cmix_copy(fr.ctypes.data, self.bg.ctypes.data, fr.nbytes)
-        else:
-            fr = self.bg.copy()
-        self.hisp = []
-        for d in self.decks:
-            if cmix is not None:
-                self._cmix_overview(cmix, fr, d, self.OY[d.idx])
-                self._cmix_wave(cmix, fr, d, self.WY[d.idx])
-            else:
-                self.overview(fr, d, self.OY[d.idx])
-                self.wave(fr, d, self.WY[d.idx])
-        fr[self.WY[0] + self.WH:self.WY[1], :] = 0
-        self.mixer(fr)
-        self.jog_spin()
-        for d in self.decks:
-            self.discs(fr, d)
-        if self.pulse:                                   # 0.3.42 Cyber: a playing deck's outline flashes on the beat
-            for d, (ys, xs, col) in zip(self.decks, self.pulse):
-                if d.playing:
-                    b = d.beat(d.heard())
-                    f = (1 - (b - math.floor(b))) ** 2
-                    fr[ys, xs] = np.minimum(255, col * (1 + 0.35 * f) + 45 * f).astype(np.uint8)
-        img = Image.fromarray(fr)
-        dr = FastDraw(img)
-        for p, xy in self.hisp:                          # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
-            if type(p) is tuple:
-                dr.live(p[:-1], p[-1], xy)
-            else:
-                dr.sprite(p, xy)
-        for xy, t, f, c in self.bg_labels:               # 0.3.61 HIRES: HI MID LOW, A B
-            dr.text(xy, t, font=f, fill=c)
-        for d in self.decks:
-            self.info(dr, d, self.IY[d.idx] + 1)
-            self.pad(dr, d, self.DX[d.idx])
-        if self.rec.active:
-            self.draw_rec(dr, self.rec_label())
-        self.mst_button(dr)
-        if self.mode == "menu" and self.bt["ui"]:
-            self.draw_bt_list(dr, self.bt["ui"] == "scan")
-        elif self.mode == "menu":
-            self.draw_menu(dr)
-        elif self.mode == "synth":
-            self.draw_synth(dr)
-        elif self.mode == "help":
-            self.draw_help(dr)
-        self.draw_toast(dr)
-        return dr.frame()
+        return self.draw_twin(True)
 
     def rec_label(self):
         _, elapsed, _, _ = self.rec.status()
@@ -13208,9 +13603,12 @@ class App:
         FastDraw.dirty = DirtyFrame(pv, cv, self.dz_ov, rects)
         return pv
 
-    def twin_controls(self, fr, d):
-        """0.3.75: one Twin CDJ half: tempo, EQ, faders, meter, jog, CUE/PLAY, hot cues (numpy + Skin)"""
+    def twin_controls(self, fr, d, wide=False):
+        """0.3.75: one Twin CDJ half: tempo, EQ, faders, meter, jog, CUE/PLAY, hot cues (numpy + Skin).
+        0.8.0 wide: the jog sits 4 px lower, clear of the SYNC / LOOP row."""
         di = d.idx
+        dj = 9 if wide else 0             # 0.8.0 wide: the 52 px jog sits 1 px under the SYNC / LOOP row
+        dd = 4 if wide else 0             # and CUE / PLAY stay centred on it
         oc = DECK_COL[di]
         hot = tuple(min(255, int(v * 0.45 + 255 * 0.55)) for v in oc)
         what, wi, _ = self.target(di)
@@ -13271,46 +13669,98 @@ class App:
         cue = d.loaded and ((not d.playing and not paused_off_cue) or d.preview or (paused_off_cue and blink))
         play = d.playing or (d.loaded and not d.playing and blink)
         jx = tdx(di, self.TJX)
-        self.jog(fr, d, jx, self.TJY, self.bg_twin)
-        self.put_hi(fr, tdx(di, 20), 106, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
-        self.put_hi(fr, tdx(di, 20), 131, Skin.disc("play", bool(play), 20), self.bg_twin)
-        # four hot-cue pads
-        for j in range(4):
-            hx, hw = twin_pad(di, j)
-            c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
-            fr[155:167, hx:hx + hw] = c if d.loaded and d.hot[j] is not None else (28, 28, 34)
+        self.jog(fr, d, jx, self.TJY + dj, self.bg_twin)
+        # 0.8.0 wide: CUE and PLAY sit symmetrically inside the jog's height (2 px in at each end)
+        cy, py = (105, 133) if wide else (106, 131)
+        self.put_hi(fr, tdx(di, 20), cy, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
+        self.put_hi(fr, tdx(di, 20), py, Skin.disc("play", bool(play), 20), self.bg_twin)
+        # four hot-cue pads: drawn by pbutton in twin_text (same rubber look as SYNC / LOOP)
 
-    def twin_text(self, dr):
+    def tag_letter(self, dr, x, y, ch, col):
+        """0.8.2: A / B on the same dot grid as the track names: dim ghost dots behind, black lit dots"""
+        dim = tuple(int(c * 0.55) for c in col)
+        rows = DM_FONT[ch]
+        for r in range(7):
+            for c in range(5):
+                on = rows[r][c] == "1"
+                dr.rectangle((x + c, y + r, x + c, y + r), fill=(0, 0, 0) if on else dim)
+        if HIRES and getattr(dr, "ov", None) is not None:
+            S, dot = SCALE, _dm_dot()
+            hi = np.zeros((7 * S, 5 * S, 4), np.uint8)
+            for r in range(7):
+                for c in range(5):
+                    on = rows[r][c] == "1"
+                    hi[r * S:(r + 1) * S, c * S:(c + 1) * S, :3] = (0, 0, 0) if on else dim
+                    hi[r * S:(r + 1) * S, c * S:(c + 1) * S, 3] = dot
+            dr.dm_patch(("tag", ch, tuple(col)), Image.new("RGBA", (5, 7)), hi, (x, y))
+
+    def panel_clock(self, dr, x, y, text, col):
+        """0.8.3: one clock field for the built-in panel only (the HDMI clock lane paints its own copy):
+        the same dm_strip the seg_text path pastes, queued for FastDraw.frame() to paste after basearr"""
+        lo = dm_strip(text, len(text), col)[0]
+        dr.panel_only.append(((int(x), int(y)), lo))
+
+    def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
         if not hasattr(self, "marq"):
             self.marq = [(None, 0.0), (None, 0.0)]
+        clk = self.clock_free()          # 0.8.3: the clock lane draws the LCD on HDMI: the digits go to the panel only
         for d in self.decks:
             di, x0, x1 = d.idx, d.idx * self.TH, d.idx * self.TH + self.TH - 1
             col = DECK_COL[di]
-            dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
-            dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
-            if d.status:
-                pg = d.progress if d.status == "COPYING" else \
-                    self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0
-                dr.text((x0 + 17, -1), f"{d.status} {int(pg * 100)}%", font=F9B, fill=CUE_COL)
-                dr.rectangle((x0 + 17, 11, x0 + 17 + int(pg * 100), 13), fill=CUE_COL)
-            elif not d.loaded:
-                dr.text((x0 + 17, 4), "empty  -  tab: library", font=F9, fill=DIM)
+            now = time.monotonic()
+            if wide:                                 # 0.8.0: one header line across the full width
+                hy = self.WHY[di]
+                # 0.8.2: one fixed tag for both decks, so the titles start on the same x
+                dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
+                dm_text(dr, 4, hy + 1, "AB"[di], 1, (0, 0, 0), clear=True)
+                tx0 = 17
+                if d.status:
+                    pg = (d.progress if d.status == "COPYING" else
+                          (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
+                    dr.text((tx0, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
+                    dr.rectangle((tx0, hy + 6, tx0 + int(pg * 120), hy + 7), fill=CUE_COL)
+                elif not d.loaded:
+                    dr.text((tx0, hy + 1), "empty  -  tab: library", font=F8, fill=DIM)
+                else:
+                    names = (d.title.upper(), (d.artist or "").upper())
+                    if self.marq[di][0] != names:
+                        self.marq[di] = (names, now)
+                    art, tit = names[1], names[0]          # artist first, then the track
+                    line = (art + "  -  " + tit) if art else tit
+                    # 0.8.2: 50 cells fill the lane; only a longer line scrolls (then the 60 fps
+                    # scroller owns it, with the artist strip in pink)
+                    if len(line) <= 50 or getattr(self.screen, "scroll", None) is None:
+                        win, off = marquee_win(line, 50, now - self.marq[di][1])
+                        loop = len(line) + len(MARQ_GAP)
+                        for i, ch in enumerate(win):
+                            c = ART_PINK if (off + i) % loop < len(art) else SEG_ON
+                            dm_text(dr, tx0 + i * 6, hy + 1, ch, 1, c)
             else:
-                names = (d.title.upper(), (d.artist or "").upper())
-                now = time.monotonic()
-                if self.marq[di][0] != names:
-                    self.marq[di] = (names, now)
-                for y, t, c in ((0, names[0], SEG_ON), (9, names[1], ARTIST_C)):
-                    dm_text(dr, x0 + 17, y, marquee(t, 23, now - self.marq[di][1]), 23, c)
-            # the bar / beat counter under the wave
+                dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
+                dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
+                if d.status:
+                    pg = (d.progress if d.status == "COPYING" else
+                          (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
+                    dr.text((x0 + 17, -1), f"{d.status} {int(pg * 100)}%", font=F9B, fill=CUE_COL)
+                    dr.rectangle((x0 + 17, 11, x0 + 17 + int(pg * 100), 13), fill=CUE_COL)
+                elif not d.loaded:
+                    dr.text((x0 + 17, 4), "empty  -  tab: library", font=F9, fill=DIM)
+                else:
+                    names = (d.title.upper(), (d.artist or "").upper())
+                    if self.marq[di][0] != names:
+                        self.marq[di] = (names, now)
+                    for y, t, c in ((0, names[0], SEG_ON), (9, names[1], ARTIST_C)):
+                        dm_text(dr, x0 + 17, y, marquee(t, 23, now - self.marq[di][1]), 23, c)
+            # the bar / beat counter: under the Twin wave, on the Wide overview strip
             b = d.beat(d.heard()) if d.loaded else -1.0
             beat = int(b % 4) + 1 if b >= 0 else 0
-            sx = x0 + 3
-            for k in range(4):
-                xx = sx + k * 7
-                dr.rectangle((xx, 56, xx + 4, 62), fill=col if k < beat else (40, 40, 50))
-            if d.loaded and d.c.fx:                  # 0.3.135
+            if not wide:                             # 0.8.0: the wide lane keeps the strip clean
+                sx = x0 + 3
+                for k in range(4):
+                    xx = sx + k * 7
+                    dr.rectangle((xx, 56, xx + 4, 62), fill=col if k < beat else (40, 40, 50))
+            if d.loaded and d.c.fx and not wide:     # 0.3.135
                 self.fx_badge(dr, di, x0 + 87, 54)
             lb = d.loop_beats
             lt = f"LOOP {lb:g}" if lb >= 1 else f"LOOP 1/{round(1 / lb)}"
@@ -13324,28 +13774,50 @@ class App:
             else:
                 label, on = self.ind_net()
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
-            dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
+            if wide:                                  # 0.8.0: LOOP is a button opposite SYNC
+                lab = lt.replace(" ", "")             # "LOOP32" / "LOOP1/8": the button fits any size
+                bw = max(30, int(dr.textlength(lab, font=F7B)) + 6)
+                self.pbutton(dr, 101 + di * 216 - bw, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
+            else:
+                dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
             if d.loaded:
                 x = tdx(di, 3)
                 # 0.3.144: top row pitch (left) and time left (right), BPM below
                 pt = f"{d.tempo:+.2f}" if abs(d.tempo) > 0.005 else " 0.00"
                 if abs(d.tempo) < 9.995:       # two digits: no room for the % beside a long time
                     pt += "%"
-                seg_text(dr, x + 3, 66, pt, 9, SEG_ON)
+                # 0.8.2: put the pitch's decimal point exactly under the BPM's
+                bpm_s = f"{d.eff_bpm():.2f}"
+                px0 = x + 3 + seg_width(bpm_s.split(".")[0], 9) - seg_width(pt.split(".")[0], 9)
                 left = (d.n - d.heard()) / SR
                 rt = f"-{mmssf(left)}"
-                clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
-                seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
-            for j in range(4):
+                el = mmssf(d.heard() / SR)             # 0.8.2: elapsed, counting up under the remaining
+                if clk:
+                    # 0.8.3: the C clock lane paints these boxes on HDMI at 60 fps (same strings, same
+                    # places): the strips only reach the panel frame, never the overlays or basearr.
+                    # The remaining time keeps clock_text's two-strip split (head + ff), so the column
+                    # between them stays the baked ghost dot, exactly as the pasted overlays paint it
+                    self.panel_clock(dr, px0, 66, pt, SEG_ON)
+                    rx, rhead = x + 95 - seg_width(rt, 9), rt[:-2]
+                    rc = SEG_RED if left < 30 else SEG_ON
+                    self.panel_clock(dr, rx, 66, rhead, rc)
+                    self.panel_clock(dr, rx + len(rhead) * 6, 66, rt[-2:], rc)
+                    self.panel_clock(dr, x + 3, 75, bpm_s, col)
+                    self.panel_clock(dr, x + 95 - seg_width(el, 9), 75, el, (70, 80, 100))
+                else:
+                    seg_text(dr, px0, 66, pt, 9, SEG_ON)
+                    clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
+                    seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
+                    seg_text(dr, x + 95 - seg_width(el, 9), 75, el, 9, (70, 80, 100))
+            for j in range(4):                       # 0.8.1: the pads use pbutton's rubber look
                 hx, hw = twin_pad(di, j)
                 c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
                 on = d.loaded and d.hot[j] is not None
-                dr.rectangle((hx, 155, hx + hw - 1, 166), fill=c if on else (28, 28, 34),
-                             outline=c if on else (55, 55, 68))
-                s = "ABCD"[j]
-                dr.text((hx + hw / 2 - dr.textlength(s, font=F8B) / 2, 156), s, font=F8B,
-                        fill=(10, 10, 10) if on else DIM)
-            self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
+                self.pbutton(dr, hx, 155, hw, 12, "ABCD"[j], on, c, F8B)
+            if wide:                                 # 0.8.0: SYNC stays clear of the tempo fader
+                self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
+            else:
+                self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
 
     def ind_net(self):
         """0.3.139: one word: LAN while a cable is up, else WIFI (dim when not connected)"""
@@ -13355,21 +13827,27 @@ class App:
         """0.3.136: text like the output tag: green when connected, dim when not"""
         dr.text((x, y), label, font=font, fill=(60, 235, 110) if on else (90, 90, 105))
 
-    def draw_twin(self):
-        """0.3.67: the Twin CDJ mix screen: two mirrored 160 px decks around the divider"""
-        fr = self.bg_twin.copy()
+    def draw_twin(self, wide=False):
+        """0.3.67: the Twin CDJ mix screen: two mirrored 160 px decks around the divider.
+        0.8.0 wide: the same control row, but both waveform lanes span the whole 320 px."""
+        fr = (self.bg_wide if wide else self.bg_twin).copy()
         self.hisp = []
         for d in self.decks:
-            x0 = d.idx * self.TH
-            ox, ow = (0, self.TH - 2) if d.idx == 0 else (self.TH + 1, self.TH - 1)    # the gap hides nothing
-            self.overview(fr, d, self.TOY, ox, ow)
-            self.wave(fr, d, self.TWY, x0, self.TH)
-        fr[self.TWY:self.TWY + self.WH, self.TH - 2:self.TH + 1] = 0    # 0.3.79: dark gap between the two
+            if wide:
+                self.overview(fr, d, self.WOY[d.idx], 0, W)
+                self.wave(fr, d, self.WWY[d.idx], 0, W, self.WWH)
+            else:
+                x0 = d.idx * self.TH
+                ox, ow = (0, self.TH - 2) if d.idx == 0 else (self.TH + 1, self.TH - 1)    # the gap hides nothing
+                self.overview(fr, d, self.TOY, ox, ow)
+                self.wave(fr, d, self.TWY, x0, self.TH)
+        if not wide:
+            fr[self.TWY:self.TWY + self.WH, self.TH - 2:self.TH + 1] = 0    # 0.3.79: dark gap between the two
         self.jog_spin()
         now = time.monotonic()                  # 0.3.75: one dt for both meters (deck B's was ~0)
         self.peak_dt, self.peak_t = min(0.2, now - self.peak_t), now
         for d in self.decks:
-            self.twin_controls(fr, d)
+            self.twin_controls(fr, d, wide)
         # crossfader (the same auto-mix path / blinking cap as the Classic mixer)
         y, span = self.TXFY, self.TXF1 - self.TXF0
         kx = self.TXF0 + int(round(self.eng.xf * span))
@@ -13404,8 +13882,7 @@ class App:
                                                     MVOL_LIT if on else RING_OFF, False, on, uni=True),
                     self.bg_twin)
         self.put_hi(fr, 155, 81, Skin.mst_phones(2 if ac and ac[1] == "pvol" else bool(MIX.cue_mst)), self.bg_twin)
-        img = Image.fromarray(fr)
-        dr = FastDraw(img)
+        dr = FastDraw(fr) if NPANEL else FastDraw(Image.fromarray(fr))   # 0.7.8: the numpy canvas
         for p, xy in self.hisp:                          # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
             if type(p) is tuple:
                 dr.live(p[:-1], p[-1], xy)
@@ -13413,7 +13890,7 @@ class App:
                 dr.sprite(p, xy)
         for xy, t, f, c in self.twin_labels:             # 0.3.67 HIRES: fader / EQ labels
             dr.text(xy, t, font=f, fill=c)
-        self.twin_text(dr)
+        self.twin_text(dr, wide)
         if self.vid.active:
             self.draw_video_dot(dr)
         elif self.rec.active:
@@ -13550,7 +14027,7 @@ class App:
             base, ov = np.array(dd.base, copy=True), list(dd.ov)
         else:
             base, ov = np.array(fr, copy=True), []
-        dr = FastDraw(Image.fromarray(base))
+        dr = FastDraw(Image.fromarray(base))            # 0.7.8: the overlays keep the PIL canvas
         dr.ov = ov if HIRES else None
         FastDraw.cur, FastDraw.dirty = dr, None
         if self.vid.saving:
@@ -14085,57 +14562,117 @@ class App:
 
     scroll_key = None
     scroll_names = {}
+    clock_keys = [None, None]           # 0.8.3: what the clock lane was last given per deck
+    clock_assets_cache = None           # (look, scale, colour) -> (LCD background, glyph tiles), RGB565
 
     def scroll_titles(self, sc, show):
-        """0.3.95: the long title / artist lines are the scroller's, the short ones stay the compositor's"""
+        """0.8.2: the Wide title line is the scroller's when it overflows its 34 cells, so it moves at
+        60 fps; short titles stay with the compositor."""
         marq = getattr(self, "marq", None)
         for d in self.decks:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
-            ok = show and names and d.loaded and not d.status and names == (d.title.upper(), (d.artist or "").upper())
-            for j in range(2):
-                k = d.idx * 2 + j
-                if not ok or len(names[j]) <= 23:
-                    sc.text(k)
-                    continue
-                key = (names[j], ARTIST_C if j else SEG_ON)
-                strip = self.scroll_names.get(key)
-                if strip is None:
-                    if len(self.scroll_names) >= 8:
-                        self.scroll_names = {}
-                    strip = self.scroll_names[key] = title_strip(*key)
-                x = d.idx * self.TH + 17
-                sc.text(k, strip, x * SCALE, j * 9 * SCALE, (23 * 6 - 1) * SCALE, t0)
+            ok = show and names and d.loaded and not d.status                 and names == (d.title.upper(), (d.artist or "").upper())
+            k = d.idx
+            art, tit = (names[1], names[0]) if names else ("", "")
+            line = (art + "  -  " + tit) if art else tit
+            if not ok or len(line) <= 50:
+                sc.text(k)
+                continue
+            key = (art, tit)
+            strip = self.scroll_names.get(key)
+            if strip is None:
+                if len(self.scroll_names) >= 8:
+                    self.scroll_names = {}
+                a = title_strip(art, ART_PINK)                     # artist in pink
+                b = title_strip("  -  " + tit, SEG_ON)             # then the track
+                strip = self.scroll_names[key] = np.ascontiguousarray(np.concatenate([a, b], axis=1))
+            sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (50 * 6 - 1) * SCALE, t0)
+
+    def clock_assets(self, di):
+        """0.8.3: the clock lane's pixels for a deck, cached by (deck, look, scale, colour): the LCD rows
+        of the baked Wide background (18 x 100 low-res, rows 66..83) nearest-upscaled by SCALE, and one
+        tile per character of "0123456789+-.:% " for each of the four readout colours (SEG_ON, SEG_RED,
+        the elapsed grey, the deck colour) — both contiguous uint16 RGB565 for C to stamp directly."""
+        key = (di, id(self.bg_wide), SCALE, tuple(DECK_COL[di]), SEG_DM)   # per deck: the crops differ
+        ca = self.clock_assets_cache
+        if ca is None:
+            ca = App.clock_assets_cache = {}
+        e = ca.get(key)
+        if e is not None:
+            return e
+        if len(ca) > 8:
+            ca.clear()
+
+        def pack(a):
+            a = a.astype(np.uint16)
+            return ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+
+        s = SCALE
+        bg = np.ascontiguousarray(pack(np.repeat(np.repeat(
+            self.bg_wide[66:84, tdx(di, 0):tdx(di, 100)], s, 0), s, 1)))
+        chars = "0123456789+-.:% "
+        t = np.empty((4 * len(chars), 9 * s, 6 * s), np.uint16)
+        for ci, col in enumerate((SEG_ON, SEG_RED, (70, 80, 100), DECK_COL[di])):
+            for gi, g in enumerate(chars):
+                t[ci * len(chars) + gi] = pack(_dm_tile(dm_fold(g), col)[..., :3])
+        e = ca[key] = (bg, np.ascontiguousarray(t))
+        return e
+
+    def scroll_clocks(self, sc, show):
+        """0.8.3: a loaded deck's CDJ clock LCD goes to the clock lane (60 fps) while nothing covers it
+        (the frames where twin_text queues the digits for the panel only); else hand the box back.
+        fresh (hd_clock_set's v[2]) is sent when the look/colours or the track changed (a new bg/tiles
+        identity) and when NativeOut is about to compose the whole frame from scratch (out.first, e.g.
+        after its reset()): that pass paints over the lane's box, so C must stamp all of it again.
+        Scroller.clock's first-set path calls out.sync() so no compose is in flight when the box is armed."""
+        show = show and self.clock_free()
+        for d in self.decks:
+            di = d.idx
+            if not (show and d.loaded):
+                sc.clock(di)
+                self.clock_keys[di] = None
+                continue
+            bg, tiles = self.clock_assets(di)
+            key = (id(bg), id(tiles), id(d.pcm))          # look, colours and track: C stamps all over
+            fresh = self.clock_keys[di] != key or bool(sc.out.first)
+            self.clock_keys[di] = key
+            run, lp = d.playing or d.preview, d.loop
+            t0 = d.vis_t if d.vis is not None else time.monotonic()
+            sc.clock(di, (tdx(di, 0), 66, int(fresh)),
+                     (d.heard() / SR, d.rate_now if run else 0.0, t0,
+                      lp[0] / SR if lp else 0.0, lp[1] / SR if lp else 0.0,
+                      d.n / SR, d.tempo, d.eff_bpm()), bg, tiles, (bg, tiles))
 
     def scroll_lanes(self):
-        """0.3.94: which Twin CDJ waveform lanes the HDMI scroller draws from this frame on"""
+        """0.8.2: the HDMI scroller draws the two full-width waveform lanes at its own 60 fps, while the
+        rest of the NATIVE screen is composed at the app's rate. Only the zoomed waves; 0.8.3 adds the
+        clock lane for the two CDJ LCDs (scroll_clocks); the overview strips stay with the app."""
         sc = getattr(self.screen, "scroll", None)
         if sc is None:
             return
-        show = self.mode == "mix" and bool(self.view) and (not self.rec.active or self.vid.active)    # REC label on a lane
-        if self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or self.vid.saving:
-            show = False                        # a dialog or banner can cover the lane
-        if self.toast_msg and time.monotonic() < self.toast_t + 0.1:
-            show = show and self.TWY + self.WH <= 44                             # a toast starts at row 44
-        self.scroll_titles(sc, self.mode == "mix" and bool(self.view))
+        show = self.mode == "mix"
+        if self.popup is not None or self.quit_ask is not None or self.fxpick is not None                 or self.rec_arm is not None or self.vid.saving:
+            show = False                        # a dialog or banner can cover a lane
+        if self.toast_msg and time.monotonic() < self.toast_t:
+            show = False                        # 0.8.2: the toast would be painted over by the 60 fps lanes
+        self.scroll_titles(sc, show)
+        self.scroll_clocks(sc, show)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
-            if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4 \
-                    or not arr.flags.c_contiguous:
+            if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4                     or not arr.flags.c_contiguous:
                 sc.lane(k)
                 continue
-            if self.scroll_key is not self.wcol:
-                self.scroll_key = self.wcol
+            if self.scroll_key is not self.wcol_wide:
+                self.scroll_key = self.wcol_wide
                 self.scroll_rgb = np.ascontiguousarray(np.concatenate(
-                    [np.broadcast_to(c, (self.WH, 1, 3)) for c in self.wcol]), np.uint8)
+                    [np.broadcast_to(c, (self.WWH, 1, 3)) for c in self.wcol_wide]), np.uint8)
                 self.scroll_cue = np.array(CUE_LIGHT, np.uint8)
-            x0 = k * self.TH
-            xa, xb = (x0, self.TH - 2) if k == 0 else (self.TH + 1, W)     # the dark gap between the two
             t0 = d.vis_t if d.vis is not None else time.monotonic()
             run, lp = d.playing or d.preview, d.loop
-            sc.lane(k, (xa, xb, x0 + self.TH // 2, self.TWY, self.WH, W, len(arr), ZOOMS[self.zoom]),
+            sc.lane(k, (0, W, W // 2, self.WWY[k], self.WWH, W, len(arr), ZOOMS[self.zoom]),
                     (d.heard() / SR, d.rate_now if run else 0.0, t0, lp[0] / SR if lp else 0.0,
                      lp[1] / SR if lp else 0.0, d.grid0, 60.0 / d.bpm, d.cue / SR),
-                    (arr, np.ascontiguousarray(self.wave_bgs[k]), self.scroll_rgb, self.scroll_cue))
+                    (arr, np.ascontiguousarray(self.wave_bgs_wide[k]), self.scroll_rgb, self.scroll_cue))
 
     # -- main loop
     def moving(self):
@@ -14154,6 +14691,9 @@ class App:
         try:
             while self.run:
                 t0 = time.monotonic()
+                fd = self.fd
+                if fd is not None:
+                    fd.start()                       # the period column is fd's own perf_counter gap
                 if prev is not None:                 # CZDJ_STATS: the frame that just ended
                     self.fps_n[fast] += 1
                     self.fps_s[fast] += t0 - prev
@@ -14169,6 +14709,8 @@ class App:
                         d.vis_step(t0)
                 if self.video_play is not None and not self.video_play.alive():
                     self.video_stop()                   # the player exited on its own
+                if fd is not None:
+                    fd.mark("pre")
                 if self.video_play is None:
                     fr = self.draw_lib() if self.mode == "lib" else self.draw_mix()
                     if self.vid.saving or self.popup is not None or self.quit_ask is not None or \
@@ -14176,14 +14718,20 @@ class App:
                             self.rec_arm is not None or \
                             (self.edit is not None and self.edit[0] == "MixName"):
                         fr = self.overlay_frame(fr)
+                    if fd is not None:
+                        fd.mark("draw")
                     t1 = time.monotonic()
                     self.scroll_lanes()
                     self.scroll_jogs()
                     self.panel_titles()
+                    if fd is not None:
+                        fd.mark("prep")
                     panel = getattr(self.screen, "panel", self.screen)
                     if isinstance(panel, FbScreen):
                         panel.still = self.mode != "mix"
                     self.screen.show(fr)
+                    if fd is not None:
+                        fd.mark("show")
                 else:
                     t1 = time.monotonic()
                 self.frame_ms = 0.9 * self.frame_ms + 0.1 * (time.monotonic() - t0) * 1000
@@ -14195,8 +14743,19 @@ class App:
                 if rate and due < now + 0.002:       # late: drop the slot (no catch-up), let others run
                     due = now + 0.002
                     self.fps_late += 1
+                if fd is not None:
+                    fd.mark("keys")                  # everything since show: bookkeeping, ~0
+                    poll0 = time.perf_counter()
+                keyh = 0.0
                 for k, v in self.keys.poll(max(0.001, due - now)):
+                    kh0 = time.perf_counter()
                     self.key(k, v)
+                    if fd is not None:
+                        keyh += time.perf_counter() - kh0
+                if fd is not None:
+                    fd.mark("keys")                  # the whole poll window (sleep included)
+                    fd.add("keyh", keyh * 1000.0)
+                    fd.now = time.perf_counter()     # the window above is accounted, not "tail"
                 self.ctl.tick(time.monotonic())
                 now = time.monotonic()
                 self.held(now - last)
@@ -14209,14 +14768,21 @@ class App:
                     self.sel = next((i for i, e in enumerate(self.entries) if e[0] == self._reselect), 0)
                     self._reselect = None
                 if self.cfg_dirty and now - self.cfg_dirty > 0.5:
-                    self.save_cfg()
+                    if not SAVEIDLE or not fast or now - self.cfg_dirty > 10.0:
+                        self.save_cfg()
                 if self.eng.phones_msg:
                     self.toast(self.eng.phones_msg)
                     self.eng.phones_msg = ""
+                if fd is not None:
+                    fd.mark("tail")
                 if now - self.pf_t > 1.0:
                     self.pf_t = now
                     self.drops.tick("".join(d.name for d in self.decks if d.playing) or "-", self.mode, now)
+                    if fd is not None:
+                        fd.mark("drops")
                     self.aud_tick(now)
+                    if fd is not None:
+                        fd.mark("aud")
                     if self.eng.revive():
                         self.toast("Audio restarted", 3.0)
                         self.bt["routed"] = ""              # a new stream: route it again
@@ -14229,12 +14795,18 @@ class App:
                     self.bt_keep(now)
                     if self.bt_on or (self.mode == "menu" and self.menu is BTMENU):
                         self.bt_status_start()          # cached; the call itself never blocks
+                    if fd is not None:
+                        fd.mark("eng")
                     for d in self.decks:
                         if d.loaded:
                             self.prefetch(d)
                             for x in d.hot:
                                 if x is not None:
                                     self.prefetch(d, x, 4)
+                    if fd is not None:
+                        fd.mark("prefetch")
+                if fd is not None:
+                    fd.end()
                 if getattr(self.keys, "quit", False):
                     break
         finally:

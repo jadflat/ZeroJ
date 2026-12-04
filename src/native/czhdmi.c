@@ -4,6 +4,7 @@
    only inside dirty cells. Everything is clipped to the w*s x h*s frame (and to cw x chh) placed at (ox, oy) in fb.
    Overlays blend against the base colour under them (they never read the framebuffer back). */
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -25,25 +26,40 @@ static inline uint16_t pk(int r, int g, int b) { return (uint16_t)(((r >> 3) << 
 
 static uint8_t loop_col[3] = {255, 190, 0};
 
-EXPORT int hd_version(void) { return 11; }    /* 11: hd_pjog_set / hd_ptext_set / hd_jog_run2; 10: hd_jog_set / hd_jog_run; 9: hd_scroll_draw2 / hd_scroll_run2 (panel lanes); 8: hd_scroll_*; 7: hd_frame_r / hd_copy_rects / hd_565 */
+EXPORT int hd_version(void) { return 12; }    /* 12: hd_clock_set / hd_clock_draw (LCD clock lanes); 11: hd_pjog_set / hd_ptext_set / hd_jog_run2; 10: hd_jog_set / hd_jog_run; 9: hd_scroll_draw2 / hd_scroll_run2 (panel lanes); 8: hd_scroll_*; 7: hd_frame_r / hd_copy_rects / hd_565 */
+
+/* compare nbytes of one row, 8 bytes at a time (the frame's rows are 8-byte aligned): mark a cell for
+   every byte that differs and leave prev byte-for-byte equal to base. cm maps a byte of a row to its cell. */
+static inline void diff_row(const uint8_t *a, uint8_t *b, const uint8_t *cm, uint8_t *dr, int nbytes)
+{
+    if (!(((uintptr_t)a | (uintptr_t)b) & 7)) {
+        const uint64_t *pa = (const uint64_t *)a;
+        uint64_t *pb = (uint64_t *)b;
+        int nq = nbytes >> 3;
+        for (int i = 0; i < nq; i++) {
+            uint64_t va = pa[i], d = va ^ pb[i];
+            if (!d) continue;
+            pb[i] = va;
+            for (int k = 0; k < 8; k++)
+                if ((d >> (k << 3)) & 0xff) dr[cm[(i << 3) + k]] = 1;
+        }
+        for (int x = nq << 3; x < nbytes; x++)
+            if (a[x] != b[x]) { b[x] = a[x]; dr[cm[x]] = 1; }
+    } else
+        for (int x = 0; x < nbytes; x++)
+            if (a[x] != b[x]) { b[x] = a[x]; dr[cm[x]] = 1; }
+}
 
 /* dirty[gh x gw] = cell of base (h x w x 3) differs from prev; prev becomes base. Returns the dirty count. */
 EXPORT int hd_diff(const uint8_t *base, uint8_t *prev, int w, int h, int cell, uint8_t *dirty)
 {
     int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell, n = 0;
+    uint8_t cm[4096];
     memset(dirty, 0, (size_t)gw * gh);
-    for (int y = 0; y < h; y++) {
-        const uint8_t *a = base + (size_t)y * w * 3;
-        uint8_t *b = prev + (size_t)y * w * 3;
-        uint8_t *dr = dirty + (y / cell) * gw;
-        for (int cx = 0; cx < gw; cx++) {
-            int x0 = cx * cell * 3, x1 = (cx + 1) * cell * 3 < w * 3 ? (cx + 1) * cell * 3 : w * 3;
-            if (memcmp(a + x0, b + x0, (size_t)(x1 - x0))) {
-                dr[cx] = 1;
-                memcpy(b + x0, a + x0, (size_t)(x1 - x0));
-            }
-        }
-    }
+    if (w * 3 > (int)sizeof cm) return 0;
+    for (int x = 0; x < w; x++) cm[x * 3] = cm[x * 3 + 1] = cm[x * 3 + 2] = (uint8_t)(x / cell);
+    for (int y = 0; y < h; y++)
+        diff_row(base + (size_t)y * w * 3, prev + (size_t)y * w * 3, cm, dirty + (y / cell) * gw, w * 3);
     for (int i = 0; i < gw * gh; i++) n += dirty[i];
     return n;
 }
@@ -88,10 +104,14 @@ EXPORT void hd_blit(const uint8_t *base, int w, int h, const uint8_t *dirty, int
             if (x0 * s + n > cw) n = cw - x0 * s;
             for (int y = y0; y < y1 && y * s < chh; y++) {
                 const uint8_t *p = base + ((size_t)y * w + x0) * 3;
-                uint16_t *q = row;
-                for (int x = x0; x < x1; x++, p += 3) {
-                    uint16_t v = pk(p[0], p[1], p[2]);
-                    for (int k = 0; k < s; k++) *q++ = v;
+                int nx = x1 - x0;
+                for (int x = 0; x < nx; x++, p += 3) {
+                    uint32_t v = pk(p[0], p[1], p[2]);
+                    uint32_t vv = v | (v << 16);         /* two scaled pixels per store */
+                    uint16_t *r = row + x * s;
+                    int k = 0;
+                    for (; k < s - 1; k += 2) memcpy(r + k, &vv, 4);
+                    if (k < s) { uint16_t v16 = (uint16_t)v; memcpy(r + k, &v16, 2); }
                 }
                 uint16_t *d = fb + (size_t)(oy + y * s) * stride + ox + x0 * s;
                 for (int k = 0; k < s && y * s + k < chh; k++, d += stride)
@@ -141,7 +161,23 @@ static inline __attribute__((always_inline)) void over_rows(
                 const uint8_t *bp = brow + x * 3;
                 for (; X < e; X++) {
                     const uint8_t *mp = mrow + (size_t)X * ch;
-                    int a = ch == 4 ? mp[3] : mp[0];
+                    int a;
+                    /* transparent runs are the common case for glyph masks: test 8/2 pixels at once */
+                    if (ch == 4) {
+                        if (X + 1 < e) {
+                            uint64_t w4;
+                            memcpy(&w4, mp, 8);                 /* alpha of pixel 0 and 1: bytes 3 and 7 */
+                            if (!(w4 & 0xff000000ff000000ull)) { X++; continue; }
+                        }
+                        a = mp[3];
+                    } else {
+                        if (X + 7 < e) {
+                            uint64_t w1;
+                            memcpy(&w1, mp, 8);
+                            if (!w1) { X += 7; continue; }
+                        }
+                        a = mp[0];
+                    }
                     if (!a) continue;
                     int cr = ch == 4 ? mp[0] : r, cg = ch == 4 ? mp[1] : g, cb = ch == 4 ? mp[2] : b;
                     if (a < 255) {
@@ -255,26 +291,21 @@ EXPORT int hd_frame_r(uint8_t *base, uint8_t *prev, int w, int h, int cell, int 
                       uint16_t *fb, int stride, int ox, int oy, int cw, int chh)
 {
     int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell, n = 0;
+    uint8_t cm[4096];
     memset(dirty, first ? 1 : 0, (size_t)gw * gh);
     if (first)
         memcpy(prev, base, (size_t)w * h * 3);
-    else
+    else if (w * 3 <= (int)sizeof cm) {
+        for (int x = 0; x < w; x++) cm[x * 3] = cm[x * 3 + 1] = cm[x * 3 + 2] = (uint8_t)(x / cell);
         for (int k = 0; k < nr; k++) {
             const int32_t *r = rects + k * 4;
             for (int y = r[1]; y < r[3]; y++) {
-                const uint8_t *a = base + (size_t)y * w * 3;
-                uint8_t *b = prev + (size_t)y * w * 3;
-                uint8_t *dr = dirty + (y / cell) * gw;
-                for (int cx = r[0] / cell; cx * cell < r[2]; cx++) {
-                    int x0 = cx * cell > r[0] ? cx * cell : r[0];
-                    int x1 = (cx + 1) * cell < r[2] ? (cx + 1) * cell : r[2];
-                    if (memcmp(a + x0 * 3, b + x0 * 3, (size_t)(x1 - x0) * 3)) {
-                        dr[cx] = 1;
-                        memcpy(b + x0 * 3, a + x0 * 3, (size_t)(x1 - x0) * 3);
-                    }
-                }
+                const uint8_t *a = base + (size_t)y * w * 3 + r[0] * 3;
+                uint8_t *b = prev + (size_t)y * w * 3 + r[0] * 3;
+                diff_row(a, b, cm + r[0] * 3, dirty + (y / cell) * gw, (r[2] - r[0]) * 3);
             }
         }
+    }
     for (int k = 0; k < nm; k++)
         hd_mark(dirty, w, h, cell, mk[k * 4], mk[k * 4 + 1], mk[k * 4 + 2], mk[k * 4 + 3]);
     for (int i = 0; i < gw * gh; i++) n += dirty[i];
@@ -533,38 +564,57 @@ EXPORT void hd_jog565(uint16_t *out, uint8_t *b, const uint16_t *pre565, const u
     jog_finish565(out, b, n, nb, bi, brr, bth, cue, ca, cuec, ng, gi, ga, garc, lv, col, hub, hw, hx, hy);
 }
 
-/* 0.3.94: the waveform lanes the scroller owns (hi-res frame boxes x0, y0, x1, y1): hd_present leaves them out */
-static volatile int own[8][4];     /* 6, 7: the jog wheels (0.3.108) */
+/* 0.3.94: the waveform lanes the scroller owns (hi-res frame boxes x0, y0, x1, y1): hd_present leaves them out.
+   0, 1: wave lanes; 2..5: marquee titles; 6, 7: the jog wheels (0.3.108); 8, 9: the deck A/B LCD clocks (0.4.4). */
+#define OWN_N 10
+static volatile int own[OWN_N][4];
 
-static void put_span(const uint16_t *src, uint16_t *fb, int stride, int ox, int oy, int cw, int y, int a, int b, int k)
+/* one row of one dirty span, minus the boxes the waveform/jog/title threads own. Flat loop in box order:
+   identical to the old recursion, but no call per box and no recursion. */
+static inline void present_row(const uint16_t *src, uint16_t *fb, int stride, int ox, int oy, int cw,
+                               int y, int a, int b)
 {
-    for (; k < 8; k++) {
+    const uint16_t *s = src + (size_t)y * cw;
+    uint16_t *q = fb + (size_t)(oy + y) * stride + ox;
+    int cur = a;
+    for (int k = 0; k < OWN_N; k++) {
         int x0 = own[k][0], x1 = own[k][2];
-        if (y < own[k][1] || y >= own[k][3] || x1 <= a || x0 >= b) continue;
-        if (a < x0) put_span(src, fb, stride, ox, oy, cw, y, a, x0, k + 1);
-        a = x1;
-        if (a >= b) return;
+        if (y < own[k][1] || y >= own[k][3] || x1 <= cur || x0 >= b) continue;
+        if (x0 > cur) { memcpy(q + cur, s + cur, (size_t)(x0 - cur) * 2); cur = x0; }
+        cur = x1;
+        if (cur >= b) return;
     }
-    memcpy(fb + (size_t)(oy + y) * stride + ox + a, src + (size_t)y * cw + a, (size_t)(b - a) * 2);
+    if (cur < b) memcpy(q + cur, s + cur, (size_t)(b - cur) * 2);
 }
 
 /* 0.3.87: the dirty cells of a composed off-screen frame (cw x chh, RGB565) to the framebuffer at (ox, oy).
-   Writing base and overlays straight into the visible buffer showed text-less cells for a moment (flicker). */
+   Writing base and overlays straight into the visible buffer showed text-less cells for a moment (flicker).
+   0.3.178: when no owned box crosses a whole dirty span, copy all its rows with one memcpy (the HDMI
+   framebuffer's stride is normally exactly cw, so the span's rows are contiguous on both sides). */
 EXPORT void hd_present(const uint16_t *src, uint16_t *fb, int stride, int ox, int oy, int cw, int chh,
                        const uint8_t *dirty, int w, int h, int cell, int s)
 {
     int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell, cs = cell * s;
     for (int cy = 0; cy < gh && cy * cs < chh; cy++) {
         const uint8_t *dr = dirty + cy * gw;
-        int y1 = (cy + 1) * cs < chh ? (cy + 1) * cs : chh;
+        int y0 = cy * cs, y1 = (cy + 1) * cs < chh ? (cy + 1) * cs : chh;
         for (int c0 = 0; c0 < gw; ) {
             if (!dr[c0]) { c0++; continue; }
             int c1 = c0;
             while (c1 < gw && dr[c1]) c1++;
             int a = c0 * cs, b = c1 * cs < cw ? c1 * cs : cw;
             c0 = c1;
-            for (int y = cy * cs; y < y1 && a < b; y++)
-                put_span(src, fb, stride, ox, oy, cw, y, a, b, 0);
+            if (a >= b) continue;
+            int whole = stride == cw && a == 0 && b == cw;   /* only a full-width span is contiguous */
+            if (whole)
+                for (int k = 0; k < OWN_N; k++)
+                    if (y0 < own[k][3] && own[k][1] < y1 && own[k][2] > a && own[k][0] < b) { whole = 0; break; }
+            if (whole)
+                memcpy(fb + (size_t)(oy + y0) * stride + ox + a, src + (size_t)y0 * cw + a,
+                       (size_t)(y1 - y0) * (size_t)(b - a) * 2);
+            else
+                for (int y = y0; y < y1; y++)
+                    present_row(src, fb, stride, ox, oy, cw, y, a, b);
         }
     }
 }
@@ -704,6 +754,198 @@ static double sc_pos(lane_t *l, double now)
     return p;
 }
 
+/* 0.4.4: the Twin CDJ clock lanes on HDMI, drawn by the waveform thread at its rate (hd_scroll_run /
+   hd_scroll_run2 call hd_clock_draw right after tx_draw, under sc_lock). One 100 x 18 low-res box per
+   deck (rows [66, 84): pitch and time left on the top row, BPM and elapsed on the bottom one), owned as
+   own[8 + deck] so hd_present and the marquee/jog boxes keep out of it.
+
+   The contract with Python (App.scroll_clocks, all pointers must stay valid until the lane is turned
+   off with v == NULL):
+     v (int32_t[3]): x0, y0 (low-res px, normally tdx(k, 0) and 66) and fresh (1 on track load / look
+       change / fb redraw: forces one full re-render even if the numbers did not move).
+     d (double[8]): pos, speed, t0, loop a, loop b (lane_t, advanced by sc_pos() exactly like the wave
+       lanes, so nothing drifts), dur (track length, s), tempo (d.tempo, %), bpm (d.eff_bpm()).
+     bg: (CLK_H * s) x (CLK_W * s) RGB565, the pre-scaled LCD background without the digits (the baked
+       ghost-dot grid and the LCD edge are part of it, and the box is restored as a whole: the strips
+       the app pastes are opaque over their whole len * 6 - 1 span, so a cell's 6th column and its flat
+       rows are stamped too, erasing the baked ghost dots under the strip just like the panel's paste).
+     tiles: 4 * 16 glyphs of (9 * s) x (6 * s) RGB565: the colours SEG_ON, SEG_RED, (70, 80, 100) and
+       DECK_COL[deck] in that order, the chars "0123456789+-.:% " in that order.
+   s is the caller's scale (HDMI px per low-res px); the box lands at (ox + x0 * s, oy + y0 * s) in fb
+   and hd_clock_draw must be called with the same s as hd_clock_set. The readouts re-render only when
+   the 5-tuple {elapsed frames, frames left, red, round(tempo*100), round(bpm*100)} changes (the centi
+   rounds are Python "%.2f"'s: one exact rounding, ties to even); when only the frame digits (ff) moved, just their four glyph tiles are stamped straight over the framebuffer
+   (the box is ours alone, so its fb pixels survive between draws) instead of the whole 129.6 KB box.
+   The formats mirror App.twin_controls byte for byte. CZDJ_CLOCK60=0 is Python-side only: it simply
+   never calls hd_clock_set, which leaves own[8 + k] zeroed and every other path unchanged. */
+#define CLK_W 100   /* low-res columns [x0, x0 + 100): covers px0 = x - 3 through the right edge x + 96 */
+#define CLK_H 18    /* low-res rows [y0, y0 + 18): row 0..8 (pitch, left) + row 9..17 (bpm, elapsed) */
+
+/* (the plan's `clock_t` name is taken by POSIX <time.h>, so the struct here is clk_t) */
+typedef struct {
+    int on, force, s, x0, y0;            /* x0, y0 in low-res px: (0, 66) and (216, 66) */
+    lane_t clk;                          /* pos, speed, t0, la, lb advanced by sc_pos() */
+    double dur, tempo, bpm;              /* track length (s), d.tempo (%), d.eff_bpm() */
+    const uint16_t *bg, *tiles;
+    long long key[5];                    /* drawn state: {el_f, left_f, red, tempo_q, bpm_q} */
+} clk_t;
+
+static clk_t clocks[2];
+
+/* v: x0, y0, fresh (low-res; the box is CLK_W x CLK_H from there); d: pos, speed, t0, loop a, loop b,
+   dur, tempo, bpm; v == NULL: off. The old pointers are not used after this returns. */
+EXPORT void hd_clock_set(int k, int s, const int32_t *v, const double *d, const uint16_t *bg, const uint16_t *tiles)
+{
+    if (k < 0 || k > 1) return;
+    LOCK();
+    clk_t *c = &clocks[k];
+    int *o = (int *)own[8 + k];
+    if (!v || s < 1 || s > 8) {
+        c->on = 0;
+        o[0] = o[1] = o[2] = o[3] = 0;
+    } else {
+        if (!c->on || v[2] || c->bg != bg || c->tiles != tiles || c->s != s) {
+            c->force = 1;
+            c->clk.snap = 1;
+        }
+        c->s = s; c->x0 = v[0]; c->y0 = v[1];
+        c->clk.pos = d[0]; c->clk.speed = d[1]; c->clk.t0 = d[2]; c->clk.la = d[3]; c->clk.lb = d[4];
+        c->dur = d[5]; c->tempo = d[6]; c->bpm = d[7];
+        c->bg = bg; c->tiles = tiles;
+        o[0] = c->x0 * s; o[2] = (c->x0 + CLK_W) * s;
+        o[1] = c->y0 * s; o[3] = (c->y0 + CLK_H) * s;
+        c->on = 1;
+    }
+    UNLOCK();
+}
+
+static int clock_glyph(char ch)
+{
+    return ch >= '0' && ch <= '9' ? ch - '0' : ch == '+' ? 10 : ch == '-' ? 11 : ch == '.' ? 12 :
+           ch == ':' ? 13 : ch == '%' ? 14 : 15;                     /* anything else: a blank cell */
+}
+
+/* round(v * 100) the way Python's "%.2f" does: the product is exact in long double (a double has 53
+   significant bits, the aarch64 quad has 113), so one rounding of the exact value remains, ties to
+   even. llround(v * 100.0) would double-round and drift from Python near a half cent. */
+static long long clock_centi(double v)
+{
+    if (!isfinite(v)) return 0;                          /* NaN / Inf: draw a zero */
+    long double q = (long double)v * 100.0L;
+    if (q > 100000000000.0L) q = 100000000000.0L;        /* a nonsense input cannot overflow the format */
+    if (q < -100000000000.0L) q = -100000000000.0L;
+    return (long long)nearbyintl(q);
+}
+
+/* stamp chars [i0, i1) of txt at low-res column xs, row r of the box into dst (the box's top-left
+   pixel, stride px per row). A strip's last glyph keeps only 5 columns (seg_width), and in the time
+   strings the ':' before the ff too (clock_text draws head and ff as two strips). */
+static void clock_stamp(const uint16_t *tiles, int s, uint16_t *dst, int stride,
+                        const char *txt, int xs, int r, int col, int i0, int i1, int colon5)
+{
+    int L = (int)strlen(txt), TH = 9 * s, TW = 6 * s;
+    for (int i = i0; i < i1 && i < L; i++) {
+        const uint16_t *t = tiles + (size_t)(col * 16 + clock_glyph(txt[i])) * TH * TW;
+        int w = i + 1 < L && !(colon5 && i == L - 3) ? TW : 5 * s;
+        int X = (xs + i * 6) * s;
+        for (int ty = 0; ty < TH; ty++)
+            memcpy(dst + (size_t)(r * s + ty) * stride + X, t + (size_t)ty * TW, (size_t)w * 2);
+    }
+}
+
+/* the four readouts at the frame counts ef (elapsed) and lf (left) and the centi-units tq (tempo) and
+   bq (bpm), byte for byte as App.twin_controls: pitch "+d.dd%" aligned under the BPM's decimal point
+   (no % from 10.00 up), "-m:ss:ff" left, "d.dd" BPM and "m:ss:ff" elapsed, 75 CD frames a second. */
+static void clock_fmt(long long ef, long long lf, long long tq, long long bq, double tempo,
+                      char pt[24], char rt[24], char bpm[24], char el[24])
+{
+    long long a;
+    if (fabs(tempo) > 0.005) {
+        a = tq < 0 ? -tq : tq;
+        if (a > 100000000000LL) a = 100000000000LL;
+        snprintf(pt, 24, "%c%lld.%02lld", tq < 0 ? '-' : '+', a / 100, a % 100);
+        if (fabs(tempo) < 9.995) { size_t n = strlen(pt); if (n < 23) pt[n] = '%', pt[n + 1] = 0; }
+    } else
+        snprintf(pt, 24, "%s", fabs(tempo) < 9.995 ? " 0.00%" : " 0.00");
+    a = bq < 0 ? -bq : bq;
+    if (a > 100000000000LL) a = 100000000000LL;
+    snprintf(bpm, 24, "%s%lld.%02lld", bq < 0 ? "-" : "", a / 100, a % 100);
+    snprintf(rt, 24, "-%lld:%02lld:%02lld", lf / 4500, lf / 75 % 60, lf % 75);
+    snprintf(el, 24, "%lld:%02lld:%02lld", ef / 4500, ef / 75 % 60, ef % 75);
+}
+
+/* one deck's box at time now, unless it is there already. Called with sc_lock held. */
+static int clock_one(int k, double now, uint16_t *fb, int stride, int ox, int oy, int cw, int chh)
+{
+    static uint16_t buf[CLK_W * 8 * CLK_H * 8];
+    clk_t *c = &clocks[k];
+    int s = c->s;
+    if (!c->on || s < 1 || s > 8) return 0;
+    int W = CLK_W * s, H = CLK_H * s;
+    if ((c->x0 + CLK_W) * s > cw || (c->y0 + CLK_H) * s > chh) return 0;
+    if (now - c->clk.t0 > 0.25) c->clk.snap = 1;   /* a stalled UI: stand still, do not creep and snap back */
+    double p = sc_pos(&c->clk, now);
+    if (p < 0) p = 0;
+    if (p > c->dur) p = c->dur;
+    double left = c->dur - p;
+    long long ef = (long long)(p * 75.0), lf = (long long)((left > 0 ? left : 0) * 75.0);
+    long long tq = clock_centi(c->tempo), bq = clock_centi(c->bpm);
+    long long key[5] = {ef, lf, left < 30.0, tq, bq};
+    if (!c->force && !memcmp(key, c->key, sizeof key)) return 0;
+    char pt[24], rt[24], bpm[24], el[24];
+    clock_fmt(ef, lf, tq, bq, c->tempo, pt, rt, bpm, el);
+    int Lp = (int)strlen(pt), Lr = (int)strlen(rt), Lb = (int)strlen(bpm), Le = (int)strlen(el);
+    const char *dot = strchr(pt, '.'), *bdt = strchr(bpm, '.');
+    int px = dot && bdt ? 6 + ((int)(bdt - bpm) - (int)(dot - pt)) * 6 : 6;
+    int rx = 99 - Lr * 6, ex = 99 - Le * 6;
+    if (px < 0 || px + Lp * 6 > CLK_W || rx < 0 || ex < 0 || Lb > 16) return 0;
+    uint16_t *dst = fb + (size_t)(oy + c->y0 * s) * stride + ox + c->x0 * s;
+    if (!c->force && key[0] / 75 == c->key[0] / 75 && key[1] / 75 == c->key[1] / 75 &&
+        key[2] == c->key[2] && key[3] == c->key[3] && key[4] == c->key[4]) {
+        /* ff only: the seconds, the pitch and the BPM are on the screen, stamp the four ff tiles over fb */
+        clock_stamp(c->tiles, s, dst, stride, rt, rx, 0, key[2] ? 1 : 0, Lr - 2, Lr, 1);
+        clock_stamp(c->tiles, s, dst, stride, el, ex, 9, 2, Le - 2, Le, 0);
+    } else {
+        for (int Y = 0; Y < H; Y++)
+            memcpy(buf + (size_t)Y * W, c->bg + (size_t)Y * W, (size_t)W * 2);
+        clock_stamp(c->tiles, s, buf, W, pt, px, 0, 0, 0, Lp, 0);
+        clock_stamp(c->tiles, s, buf, W, rt, rx, 0, key[2] ? 1 : 0, 0, Lr, 1);
+        clock_stamp(c->tiles, s, buf, W, bpm, 6, 9, 3, 0, Lb, 0);
+        clock_stamp(c->tiles, s, buf, W, el, ex, 9, 2, 0, Le, 0);
+        for (int Y = 0; Y < H; Y++)
+            memcpy(fb + (size_t)(oy + c->y0 * s + Y) * stride + ox + c->x0 * s, buf + (size_t)Y * W,
+                   (size_t)W * 2);
+    }
+    memcpy(c->key, key, sizeof key);
+    c->force = 0;
+    return 1;
+}
+
+/* draw the clock boxes whose numbers changed. Returns how many. One caller at a time (the scroller, or a test). */
+EXPORT int hd_clock_draw(double now, int s, uint16_t *fb, int stride, int ox, int oy, int cw, int chh)
+{
+    int done = 0;
+    for (int k = 0; k < 2; k++) {
+        LOCK();
+        if (clocks[k].on && s == clocks[k].s)
+            done += clock_one(k, now, fb, stride, ox, oy, cw, chh);
+        UNLOCK();
+    }
+    /* CZDJ_CLOCKLOG=1: one line a second with the accumulated stamp count, so a bench can measure the
+       lane's real update rate without a debugger. Off by default (getenv once). */
+    static int clk_log = -1;
+    static unsigned long clk_n;
+    static double clk_t;
+    if (clk_log < 0) clk_log = getenv("CZDJ_CLOCKLOG") != NULL;
+    clk_n += (unsigned long)done;
+    if (clk_log && now - clk_t >= 1.0) {
+        clk_t = now;
+        fprintf(stderr, "clock %lu frames %.3f\n", clk_n, now);
+        fflush(stderr);
+    }
+    return done;
+}
+
 EXPORT void hd_loop_col(int r, int g, int b) { loop_col[0] = (uint8_t)r; loop_col[1] = (uint8_t)g; loop_col[2] = (uint8_t)b; }
 
 static inline uint16_t sc_blend(uint16_t v, int r, int g, int b, double k)
@@ -719,7 +961,7 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
     int X0 = l->xa * s, CX = l->cx * s;
     long long P = llround(p * l->pps * s);
     static float tl[SC_W], tm[SC_W], th[SC_W];
-    static uint8_t lp[SC_W];
+    static uint8_t lp[SC_W], sc_mode[SC_W];
     double half = (h - 2) / 2.0, mid = (h - 1) / 2.0;
     float kl = (float)(half / 255), km = kl * 0.8f, kh = kl * 0.55f;
     double xa = l->la * l->pps * s - P + CX, xb = l->lb * l->pps * s - P + CX;
@@ -738,6 +980,8 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
     }
     int cut = CX - X0;                            /* the heard part, left of the playhead, is dimmed */
     int dim_to = cut < 0 ? 0 : cut > w ? w : cut;
+    for (int x = 0; x < w; x++)                   /* dim / in the loop never changes within a draw */
+        sc_mode[x] = (uint8_t)((x < dim_to) | (lp[x] << 1));
     for (int Y = 0; Y < H; Y++) {
         int ly = Y / s;
         float yy = (float)fabs((Y + 0.5) / s - 0.5 - mid);
@@ -758,7 +1002,7 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
         uint16_t *q = out + (size_t)Y * w;
         for (int x = 0; x < w; x++) {
             int c = yy <= th[x] ? 3 : yy <= tm[x] ? 2 : yy <= tl[x] ? 1 : 0;
-            q[x] = pal[c][(x < dim_to) | (lp[x] << 1)];
+            q[x] = pal[c][sc_mode[x]];
         }
     }
     int lw = s > 1 ? s / 2 : 1;                   /* beat grid and cue lines */
@@ -792,6 +1036,9 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
     double beat = (p - l->grid0) / spb, r = 1 - (beat - floor(beat));
     double glow = 0.22 + (l->speed != 0 ? 0.5 * r * r * r : 0.0);
     static const double wt[8] = {0.35, 0.7, 1.0, 1.0, 1.0, 1.0, 0.7, 0.35};
+    double kglow[64];                             /* s <= 8 on the device; wider s uses the old path */
+    if (s <= 8)
+        for (int j = -4 * s; j < 4 * s; j++) kglow[j + 4 * s] = glow * wt[(j + 4 * s) / s];
     for (int Y = 0; Y < H; Y++) {                 /* the playhead: glow, line, triangles top and bottom */
         uint16_t *q = out + (size_t)Y * w;
         int e = Y < H - 1 - Y ? Y : H - 1 - Y;    /* rows from the nearer edge */
@@ -802,7 +1049,7 @@ static void sc_draw(const lane_t *l, int s, double p, uint16_t *out)
             if ((off >= -s && off < s) || (e < 2 * s && off >= -hw && off < hw))
                 q[i] = 0xFFFF;
             else
-                q[i] = sc_blend(q[i], 255, 255, 255, glow * wt[(off + 4 * s) / s]);
+                q[i] = sc_blend(q[i], 255, 255, 255, s <= 8 ? kglow[off + 4 * s] : glow * wt[(off + 4 * s) / s]);
         }
     }
 }
@@ -881,6 +1128,7 @@ EXPORT void hd_scroll_run(int fd, double fps, int s, uint16_t *fb, int stride, i
         double t = sc_now();
         int n = hd_scroll_draw(t, s, fb, stride, ox, oy, cw, chh);
         n += tx_draw(t, fb, stride, ox, oy, cw, chh);
+        n += hd_clock_draw(t, s, fb, stride, ox, oy, cw, chh);
         if (n) { stats[0]++; stats[1] += (uint32_t)((sc_now() - t) * 1e6); }
         due += period;
         double now = sc_now(), wait = due - now;
@@ -920,6 +1168,7 @@ EXPORT void hd_scroll_run2(int fd, double fps, int s, uint16_t *fb, int stride, 
         double t = sc_now();
         int n = hd_scroll_draw2(t, s, fb, stride, ox, oy, cw, chh, pfb, pstride, pw, ph);
         n += tx_draw(t, fb, stride, ox, oy, cw, chh);
+        n += hd_clock_draw(t, s, fb, stride, ox, oy, cw, chh);
         if (n) { stats[0]++; stats[1] += (uint32_t)((sc_now() - t) * 1e6); }
         due += period;
         double now = sc_now(), wait = due - now;
