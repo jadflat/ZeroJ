@@ -12058,9 +12058,9 @@ class App:
 
     # 0.8.0 Twin CDJ Wide: the same control row, with two full-width lanes above it (y 0..63)
     WHY = (0, 32)                          # lane headers: badge, title, BPM, time left
-    WWY = (9, 41)                          # zoomed waveforms, full width, 15 px tall
-    WOY = (24, 56)                         # overviews, 8 px tall (the Twin strips)
-    WWH = 15                               # wide waveform height (the Twin lane is 26)
+    WWY = (9, 41)                          # zoomed waveforms, full width, 14 px tall
+    WOY = (23, 55)                         # overviews, 8 px tall (the Twin strips)
+    WWH = 14                               # wide waveform height (the Twin lane is 26)
 
     def put(self, fr, x, y, p, bg=None):
         """0.3.42: a Skin patch at (x, y): RGBA patches are blended over the background once, then cached.
@@ -12276,6 +12276,7 @@ class App:
             arr[hy:hy + 9, :] = PANEL
             arr[self.WWY[di]:self.WWY[di] + self.WWH, :] = self.wave_bgs_wide[di]
             arr[self.WOY[di]:self.WOY[di] + 8, :] = (6, 6, 10)
+            arr[self.WOY[di] + 8, :] = (8, 8, 12)          # 1 px gap under each lane
         img = Image.fromarray(arr)
         dr = ImageDraw.Draw(img)
         for di, hy in enumerate(self.WHY):
@@ -13709,7 +13710,7 @@ class App:
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
             if wide:                                  # 0.8.0: LOOP is a button opposite SYNC
                 lab = lt.replace(" ", "")             # "LOOP32" / "LOOP1/8": the button fits any size
-                bw = max(38, int(dr.textlength(lab, font=F7B)) + 6)
+                bw = max(30, int(dr.textlength(lab, font=F7B)) + 6)
                 self.pbutton(dr, 101 + di * 216 - bw, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
             else:
                 dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
@@ -13733,8 +13734,8 @@ class App:
                 s = "ABCD"[j]
                 dr.text((hx + hw / 2 - dr.textlength(s, font=F8B) / 2, 156), s, font=F8B,
                         fill=(10, 10, 10) if on else DIM)
-            if wide:                                 # 0.8.0: SYNC matches the LOOP button's width
-                self.sync_button(dr, d, tdx(di, 7), 88, 38, 13, F7B)
+            if wide:                                 # 0.8.0: SYNC stays clear of the tempo fader
+                self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
             else:
                 self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
 
