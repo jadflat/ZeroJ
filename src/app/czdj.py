@@ -13693,7 +13693,7 @@ class App:
                 pt = f"{d.tempo:+.2f}" if abs(d.tempo) > 0.005 else " 0.00"
                 if abs(d.tempo) < 9.995:       # two digits: no room for the % beside a long time
                     pt += "%"
-                seg_text(dr, x + 3, 66, pt, 9, SEG_ON)
+                seg_text(dr, x + 3 + seg_width("0", 9), 66, pt, 9, SEG_ON)   # decimals line up with the BPM
                 left = (d.n - d.heard()) / SR
                 rt = f"-{mmssf(left)}"
                 clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
