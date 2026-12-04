@@ -101,3 +101,68 @@
 1. **Lock contention on `sc_lock` (`czhdmi.c:646`)**: `hd_clock_draw` shares `sc_lock` with `hd_scroll_draw` and `tx_draw`. Two decks' LCD blits copy `2 x 129.6 KB` (`~0.15 ms` on Cortex-A53), keeping total `"wave"` thread work well within the 16.67 ms vblank budget.
 2. **Float formatting drift (`snprintf` vs Python `format`)**: Mitigated by rounding `tempo` and `bpm` to integer centi-units (`llround(val * 100.0)`) and formatting with integer division/modulo (`%d.%02d`), tested across all `PITCH_STEPS` and BPMs in Task (iii).
 3. **Minimum acceptable result & clean fallback**: If the combined wave + title + clock thread drops below 50 fps on the board, skip re-stamping `pt`/`bpm_s`/`head` when only `ff` (`f % 75`) changed (reducing per-tick copy from `129.6 KB` to `14.2 KB` per deck). Setting `CZDJ_CLOCK60=0` disables `Scroller.clocks`, leaving `own[8..9]` zeroed and restoring the 23 fps Python `seg_text`/`clock_text` overlay path with zero code changes.
+
+---
+
+## Validation
+
+Two tools under `tools/fps60/`, written for Task (iii). Neither touches `src/`.
+
+### PC — `tools/fps60/test_clock_lane.py`
+
+```sh
+python tools/fps60/test_clock_lane.py                     # the plan's contract (pure-Python renderer)
+python tools/fps60/test_clock_lane.py --so build/libczhdmi.so   # plus the real C lane
+python tools/fps60/test_clock_lane.py --save out           # ref/candidate PNGs per case
+```
+
+- Every case renders the 100×18 low-res LCD box (rows 66..83 at `tdx(di, 0)`) **twice**:
+  the reference goes through the app's own path — `seg_text` / `clock_text` (⇒
+  `dm_strip` → `_dm_tile`) called exactly as `twin_text` calls them
+  (`czdj.py:13710–13724`) over the `make_bg_twin` LCD background — and the candidate is
+  the plan's contract renderer (§2 and §4: `px0` decimal alignment, right-aligned `rt` /
+  `el`, `red = left < 30`, `llround(x * 100)` centi-units, the 6s/5s stamping rule
+  including the `clock_text` head/frames split that preserves the gap column). Both are
+  packed to RGB565 with the `title_strip` formula and compared **pixel for pixel**.
+- Cases: pitch −6.25 / 0.00 / +3.50 / +0.02 / −12.34, BPM 120.00 / 142.00 / 96.00
+  (<100, the widest `px0`), `left` = 30.01 s (blue) and 29.99 s (red), elapsed
+  `0:59:74 → 1:00:00`, `9:59:74 → 10:00:00` rollovers, decks A and B, scales 1, 3 and
+  **6** (the HDMI NATIVE default). Glyph pixels are deliberately shared — the C lane
+  stamps the same `_dm_tile` table Python packs — so any diff means the format,
+  alignment, colour or stamping contract broke (a mutation of `px0` fails the run).
+- `--so PATH` binds exactly `hd_clock_set(k, s, v, d, bg, tiles)` and
+  `hd_clock_draw(now, s, fb, stride, ox, oy, cw, chh)` (§2/§3), paints into a sentinel
+  frame, and checks the reference diff, the `1..2` first return, the `0` return on an
+  unchanged key, and that nothing outside `own[8..9]` was written. A missing file,
+  missing symbols, or `hd_version() < 12` prints a `SKIP ...` line and exits 0 — that is
+  the expected state until Task (i) lands; re-run the same command once the lane is
+  built (Windows: point `--so` at `src/app/bin/czhdmi.dll`).
+- **PASS** = 0 differing pixels in every case, exit 0; any diff → exit 1; usage or an
+  import failure (build the DLLs first, see `tools/fps60/README.md`) → exit 2.
+- Capture: the command line and full stdout; with `--save DIR` the per-case PNGs of a
+  failing run.
+
+### Device — `tools/fps60/bench_clock_device.sh` (board, later)
+
+```sh
+sh tools/fps60/bench_clock_device.sh OUT --music ~/djmusic     # HDMI in NATIVE mode
+```
+
+- Starts the installed app (`/usr/lib/cz-dj`, `--app` to override) on HDMI NATIVE with
+  `CZDJ_HIRES=1 CZDJ_SCALE=6`, `CZDJ_STATS=1 CZDJ_FRAMEDBG=1`, plays the
+  `keys/device.keys` script for 30 s (`--seconds`), then reads `OUT/run.out`.
+- Reports **LCD updates/s** from the clock-lane draw counter the plan defines for
+  `hd_clock_draw`: the stats line `clock N frames` (the same shape as
+  `scroll N frames`), or an `FD+ clock ...` counter line; a counter found in neither
+  form prints a fallback message and **FAILs**, because an unmeasured run must not
+  pass (lane not built into that app, or `CZDJ_CLOCK60=0`). It also reports **audio
+  xruns** (`xrun N` inside the quit line's `drops [...]` summary — read through
+  `pw-top`, so no `CZDJ_WAV`; `--wav` says so on the report) and the **fps busy** for
+  context.
+- **PASS** = LCD updates/s ≥ 50 **and** 0 audio xruns; a crash marker or non-zero app
+  exit also fails. A healthy two-deck run counts ~120 combined LCD blits/s and is
+  halved to the per-LCD rate before the threshold.
+- Capture for the board run: `OUT/run.out` (the `FD,...` CSV, the `clock N frames`
+  line and the `frame ...` quit line), `OUT/meta.txt`, the verdict line, and — for a
+  release candidate — one contrasting run with `CZDJ_CLOCK60=0` (the 23 fps Python
+  path) to show the counter drop without a visual change.
