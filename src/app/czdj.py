@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.0: the written 303 lead-tune bank
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -13250,58 +13250,6 @@ class App:
         # 0.8.0: the classic Controller view was removed; the mix screen is always a CDJ
         self.dz = None
         return self.draw_twin(self.view == 1)           # view 1 = the full-width Twin
-        if DIRTY and HIRES and self.mode not in ("menu", "help") and hd_lib() is not None:
-            return self.draw_mix_dirty()
-        self.dz = None
-        cmix = CMIX
-        if cmix is not None:
-            fr = np.empty_like(self.bg)
-            cmix.cmix_copy(fr.ctypes.data, self.bg.ctypes.data, fr.nbytes)
-        else:
-            fr = self.bg.copy()
-        self.hisp = []
-        for d in self.decks:
-            if cmix is not None:
-                self._cmix_overview(cmix, fr, d, self.OY[d.idx])
-                self._cmix_wave(cmix, fr, d, self.WY[d.idx])
-            else:
-                self.overview(fr, d, self.OY[d.idx])
-                self.wave(fr, d, self.WY[d.idx])
-        fr[self.WY[0] + self.WH:self.WY[1], :] = 0
-        self.mixer(fr)
-        self.jog_spin()
-        for d in self.decks:
-            self.discs(fr, d)
-        if self.pulse:                                   # 0.3.42 Cyber: a playing deck's outline flashes on the beat
-            for d, (ys, xs, col) in zip(self.decks, self.pulse):
-                if d.playing:
-                    b = d.beat(d.heard())
-                    f = (1 - (b - math.floor(b))) ** 2
-                    fr[ys, xs] = np.minimum(255, col * (1 + 0.35 * f) + 45 * f).astype(np.uint8)
-        dr = FastDraw(Image.fromarray(fr))              # 0.7.8: the Classic screen keeps the PIL canvas
-        for p, xy in self.hisp:                          # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
-            if type(p) is tuple:
-                dr.live(p[:-1], p[-1], xy)
-            else:
-                dr.sprite(p, xy)
-        for xy, t, f, c in self.bg_labels:               # 0.3.61 HIRES: HI MID LOW, A B
-            dr.text(xy, t, font=f, fill=c)
-        for d in self.decks:
-            self.info(dr, d, self.IY[d.idx] + 1)
-            self.pad(dr, d, self.DX[d.idx])
-        if self.rec.active:
-            self.draw_rec(dr, self.rec_label())
-        self.mst_button(dr)
-        if self.mode == "menu" and self.bt["ui"]:
-            self.draw_bt_list(dr, self.bt["ui"] == "scan")
-        elif self.mode == "menu":
-            self.draw_menu(dr)
-        elif self.mode == "synth":
-            self.draw_synth(dr)
-        elif self.mode == "help":
-            self.draw_help(dr)
-        self.draw_toast(dr)
-        return dr.frame()
 
     def rec_label(self):
         _, elapsed, _, _ = self.rec.status()

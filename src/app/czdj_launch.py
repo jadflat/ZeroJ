@@ -153,8 +153,16 @@ def _die_with_parent():
         pass
 
 
+def mirror_log():
+    p = os.environ.get("CZDJ_MIRROR_LOG")
+    if p:
+        return p
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return os.path.join(base, "cz-dj-mirror.log")
+
+
 def start_mirror(path, args=()):
-    """the child process, or None"""
+    """the child process, or None. Its output goes to mirror_log() (fps / plane / errors)."""
     argv = [path] + list(args)
     if path.lower().endswith(".py"):
         argv = [sys.executable, "-B", path] + list(args)
@@ -163,11 +171,21 @@ def start_mirror(path, args=()):
         kw["preexec_fn"] = _die_with_parent
         if os.path.exists("/usr/bin/nice"):
             argv = ["/usr/bin/nice", "-n", "19"] + argv
+    log = None
     try:
-        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, **kw)
+        log = open(mirror_log(), "ab", buffering=0)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        log.write((f"[{stamp}] " + " ".join(argv) + "\n").encode())
+    except OSError:
+        log = None
+    try:
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
+                                stderr=log or subprocess.DEVNULL, **kw)
     except OSError:
         return None
+    finally:
+        if log is not None:
+            log.close()
 
 
 def stop_mirror(p):
