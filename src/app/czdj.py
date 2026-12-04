@@ -14509,6 +14509,8 @@ class App:
         show = self.mode == "mix"
         if self.popup is not None or self.quit_ask is not None or self.fxpick is not None                 or self.rec_arm is not None or self.vid.saving:
             show = False                        # a dialog or banner can cover a lane
+        if self.toast_msg and time.monotonic() < self.toast_t:
+            show = False                        # 0.8.2: the toast would be painted over by the 60 fps lanes
         self.scroll_titles(sc, show)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
