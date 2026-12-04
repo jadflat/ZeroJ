@@ -71,7 +71,8 @@ if HIRES and not (os.environ.get("CZDJ_SHOT") or os.environ.get("CZDJ_HDMI_FB"))
         HIRES = False
         print("no HDMI screen big enough: built-in screen only", file=sys.stderr, flush=True)
 SCALE = max(1, int(os.environ.get("CZDJ_SCALE", "6"))) if HIRES else 1
-SR, BLOCK, FFTN = 44100, 512, 1024     # SR: the tracks
+SR, BLOCK, FFTN = 44100, 512, 1024
+SA_BANDS = 30                                  # spectrum strip: bands per deck, 3 px pitch     # SR: the tracks
 OSR = 48000                              # the engine's output (PipeWire runs at 48 kHz: no second resampler)
 PIPE_BYTES = 8192
 LAT = BLOCK + PIPE_BYTES // 4 + 1024 + 479  # output frames between the engine and the speaker (479: the limiter's lookahead)
@@ -5663,7 +5664,7 @@ GROUPS = {
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
     "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Reset devices",
                   "Back"],
-    "Display": ["Colours", "Waveform colours", "Pop ups", "Back"],
+    "Display": ["Colours", "Waveform colours", "Pop ups", "Spectrum", "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
 
@@ -6718,7 +6719,9 @@ class App:
         # auto plays. The old cfg "autoplay" is dropped: a restart restored both decks and played
         # them at once, unsynced.
         self.cfg.pop("autoplay", None)
-        self.autoplay = False
+        # 0.8.2: a launch-only request (CZDJ_AUTOPLAY=1) starts each restored deck playing. It is not
+        # a saved setting: the next normal launch is back to cue-paused.
+        self.autoplay = os.environ.get("CZDJ_AUTOPLAY", "0") == "1"
         self.pf_t = 0.0
         os.makedirs(CACHE, exist_ok=True)
         self.drops = DropLog(self.eng, os.path.join(CACHE, "dropouts.log"))
@@ -6732,6 +6735,9 @@ class App:
         self.view = 0
         _c = self.cfg.get("col2", self.cfg.get("col1", 0)) if not self.cfg.get("view2")             else self.cfg.get("col1", 0)
         self.cols = [int(_c) % len(SCHEMES[0])]
+        self.sa_on = bool(self.cfg.get("sa", True))       # 0.8.2: the deck spectrum strip
+        self.sa_lv, self.sa_t = [[0] * SA_BANDS, [0] * SA_BANDS], 0.0
+        self.sa_plan = None
         self.set_colours()
         if self.cfg.get("comp") not in (*COMP_PRESETS, "Custom"):
             self.cfg["comp"] = "Off"
@@ -10184,6 +10190,10 @@ class App:
             elif m == "Pop ups":
                 self.cfg["popups"] = not self.cfg.get("popups", True)
                 self.toast_msg = ""
+            elif m == "Spectrum":
+                self.sa_on = not self.sa_on
+                self.cfg["sa"] = self.sa_on
+                self.cfg_dirty = time.monotonic()
             elif m == "Split cue":
                 if self.eng.master_bt:
                     self.toast("Split cue is for headphones on the jack: off with a Bluetooth master", 3.0)
@@ -11918,6 +11928,8 @@ class App:
             return state + f" {s['bpm']:.0f}"
         if m == "Pop ups":
             return "On" if self.cfg.get("popups", True) else "Off"
+        if m == "Spectrum":
+            return "On" if self.sa_on else "Off"
         if m in AUDIO_ITEMS:
             return self.audio_value(m)
         if self.menu is HDMI_MENU:
@@ -13585,10 +13597,72 @@ class App:
         jx = tdx(di, self.TJX)
         self.jog(fr, d, jx, self.TJY + dj, self.bg_twin)
         # 0.8.0 wide: CUE and PLAY sit symmetrically inside the jog's height (2 px in at each end)
-        cy, py = (103, 131) if wide else (106, 131)
+        cy, py = (105, 133) if wide else (106, 131)
         self.put_hi(fr, tdx(di, 20), cy, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
         self.put_hi(fr, tdx(di, 20), py, Skin.disc("play", bool(play), 20), self.bg_twin)
         # four hot-cue pads: drawn by pbutton in twin_text (same rubber look as SYNC / LOOP)
+
+    SA_X, SA_Y, SA_PITCH, SA_ROWS = 228, 2, 3, 7
+
+    def sa_bands(self):
+        """FFT window and the bin ranges of the log-spaced bands (built once)"""
+        if self.sa_plan is None:
+            f = np.fft.rfftfreq(FFTN, 1 / SR)
+            edges = np.geomspace(55.0, 14000.0, SA_BANDS + 1)
+            win = np.hanning(FFTN).astype(np.float32)
+            self.sa_plan = (win, [np.where((f >= edges[i]) & (f < edges[i + 1]))[0]
+                                  for i in range(SA_BANDS)])
+        return self.sa_plan
+
+    def sa_update(self, now):
+        """0.8.2: per-deck spectrum from the deck's own PCM, ~20 updates a second: fast rise, slow fall"""
+        if not self.sa_on or now - self.sa_t < 0.05:
+            return
+        self.sa_t = now
+        win, bins = self.sa_bands()
+        for d in self.decks:
+            lv = self.sa_lv[d.idx]
+            h, n = int(d.heard()), int(d.n)
+            if not (d.loaded and d.playing) or d.pcm is None or h < 0 or n <= 0 or h + FFTN >= n:
+                for i in range(SA_BANDS):
+                    lv[i] = max(0, lv[i] - 1)
+                continue
+            seg = np.asarray(d.pcm[h:h + FFTN, 0], dtype=np.float32) * win
+            db = 20.0 * np.log10(np.abs(np.fft.rfft(seg)) + 1.0)
+            v = np.clip((db - 32.0) / 50.0, 0.0, 1.0)
+            for i, idx in enumerate(bins):
+                m = float(v[idx].mean()) if len(idx) else 0.0
+                lv[i] = max(int(round(m * self.SA_ROWS)), lv[i] - 1)
+
+    def sa_hi(self, di):
+        """the HIRES patch: the font's round dot at every cell, so the strip matches the LCD text"""
+        dot = _dm_dot()
+        S = SCALE
+        col = np.array(DECK_COL[di], np.uint8)
+        dim = (col * 0.30).astype(np.uint8)
+        w, h = SA_BANDS * self.SA_PITCH * S, self.SA_ROWS * S
+        hi = np.zeros((h, w, 4), np.uint8)
+        for i, level in enumerate(self.sa_lv[di]):
+            x = i * self.SA_PITCH * S
+            for r in range(self.SA_ROWS):
+                y = r * S
+                hi[y:y + S, x:x + S, :3] = col if r >= self.SA_ROWS - level else dim
+                hi[y:y + S, x:x + S, 3] = dot
+        return hi
+
+    def sa_draw(self, dr, di, hy):
+        col = DECK_COL[di]
+        dim = tuple(int(c * 0.30) for c in col)
+        x0, y0 = self.SA_X, hy + self.SA_Y
+        for i, level in enumerate(self.sa_lv[di]):
+            x = x0 + i * self.SA_PITCH
+            for r in range(self.SA_ROWS):
+                dr.rectangle((x, y0 + r, x, y0 + r),
+                             fill=col if r >= self.SA_ROWS - level else dim)
+        if HIRES and getattr(dr, "ov", None) is not None:
+            hi = self.sa_hi(di)
+            lo = Image.new("RGBA", (SA_BANDS * self.SA_PITCH, self.SA_ROWS))
+            dr.dm_patch(("sa", di, tuple(self.sa_lv[di])), lo, hi, (x0, y0))
 
     def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
@@ -13656,6 +13730,8 @@ class App:
             else:
                 label, on = self.ind_net()
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
+            if wide:
+                self.sa_draw(dr, di, hy)
             if wide:                                  # 0.8.0: LOOP is a button opposite SYNC
                 lab = lt.replace(" ", "")             # "LOOP32" / "LOOP1/8": the button fits any size
                 bw = max(30, int(dr.textlength(lab, font=F7B)) + 6)
@@ -13696,6 +13772,8 @@ class App:
         0.8.0 wide: the same control row, but both waveform lanes span the whole 320 px."""
         fr = (self.bg_wide if wide else self.bg_twin).copy()
         self.hisp = []
+        if wide:
+            self.sa_update(time.monotonic())
         for d in self.decks:
             if wide:
                 self.overview(fr, d, self.WOY[d.idx], 0, W)
