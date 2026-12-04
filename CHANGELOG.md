@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.3
+
+- **60 fps CDJ display on HDMI NATIVE:** a C clock lane draws pitch, BPM, remaining and elapsed
+  at 60 fps; the panel path is unchanged. `CZDJ_CLOCK60=0` reverts.
+- **Pop-ups off by default**, each kind switchable in Display > Pop up types; pop-ups are no
+  longer painted under the 60 fps lanes.
+- **303 Lead** menu entry removed for now.
+- Start-up splash animation on the README.
+
 ## 0.8.2
 
 - **Wide header:** one fixed A/B tag (clean coloured tag, letter in the LCD dot font), then
