@@ -13651,8 +13651,7 @@ class App:
             now = time.monotonic()
             if wide:                                 # 0.8.0: one header line across the full width
                 hy = self.WHY[di]
-                dr.rectangle((1, hy, 11, hy + 6), fill=col)
-                dr.text((2, hy), "AB"[di], font=F7B, fill=(0, 0, 0))
+                dr.text((2, hy), "AB"[di], font=F7B, fill=col)     # 0.8.0: a coloured letter, as Controller does
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
