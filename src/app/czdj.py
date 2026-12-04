@@ -77,7 +77,9 @@ PIPE_BYTES = 8192
 LAT = BLOCK + PIPE_BYTES // 4 + 1024 + 479  # output frames between the engine and the speaker (479: the limiter's lookahead)
 # 0.3.75: the frame rate. CZDJ_FPS (0 = no cap) while something on the mix screen moves, CZDJ_IDLE_FPS
 # otherwise (and in the library / menu). Everything that moves is timed by the clock, not by counting frames.
-FPS = max(0, int(os.environ.get("CZDJ_FPS") or 60))
+# 0.8.1: 50 fps on both screens by default: a 20 ms frame budget clears the panel's tail, and the
+# HDMI mirror follows at 50. CZDJ_FPS=60 (or 0 = uncapped) overrides.
+FPS = max(0, int(os.environ.get("CZDJ_FPS") or 50))
 IDLE_FPS = max(1, int(os.environ.get("CZDJ_IDLE_FPS") or 25))
 IDLE_FPS = min(FPS or IDLE_FPS, IDLE_FPS)
 SMOOTH = (not FPS or FPS > 25) and os.environ.get("CZDJ_SMOOTH", "1") != "0"  # playhead on the clock (Deck.vis_step)
