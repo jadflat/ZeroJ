@@ -919,6 +919,18 @@ EXPORT int hd_clock_draw(double now, int s, uint16_t *fb, int stride, int ox, in
             done += clock_one(k, now, fb, stride, ox, oy, cw, chh);
         UNLOCK();
     }
+    /* CZDJ_CLOCKLOG=1: one line a second with the accumulated stamp count, so a bench can measure the
+       lane's real update rate without a debugger. Off by default (getenv once). */
+    static int clk_log = -1;
+    static unsigned long clk_n;
+    static double clk_t;
+    if (clk_log < 0) clk_log = getenv("CZDJ_CLOCKLOG") != NULL;
+    clk_n += (unsigned long)done;
+    if (clk_log && now - clk_t >= 1.0) {
+        clk_t = now;
+        fprintf(stderr, "clock %lu %.3f\n", clk_n, now);
+        fflush(stderr);
+    }
     return done;
 }
 
