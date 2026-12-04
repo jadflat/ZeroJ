@@ -12219,6 +12219,11 @@ class App:
             arr[64:170, x0:x1 + 1] = DECK_BG
             x = tdx(di, 3)
             arr[65:86, x:x + 98] = LCD_BG
+        # 0.8.2: the CDJ display carries the same ghost-dot cells as the track names
+        for gx in (3, 219):
+            for cy in (66, 75):
+                for cx in range(gx + 2, gx + 92, 6):
+                    arr[cy + 1:cy + 8, cx:cx + 5] = (14, 24, 34)
         arr[:, 159:161] = (60, 60, 74)                            # the divider
         arr[self.TWY:self.TOY + 8, self.TH - 2:self.TH + 1] = 0   # 0.3.80: black down both waveform rows
         arr[self.TWY + self.WH:self.TOY] = 0                      # and between them
@@ -14450,24 +14455,24 @@ class App:
     scroll_names = {}
 
     def scroll_titles(self, sc, show):
-        """0.3.95: the long title / artist lines are the scroller's, the short ones stay the compositor's"""
+        """0.8.2: the Wide title line is the scroller's when it overflows its 34 cells, so it moves at
+        60 fps; short titles stay with the compositor."""
         marq = getattr(self, "marq", None)
         for d in self.decks:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
-            ok = show and names and d.loaded and not d.status and names == (d.title.upper(), (d.artist or "").upper())
-            for j in range(2):
-                k = d.idx * 2 + j
-                if not ok or len(names[j]) <= 23:
-                    sc.text(k)
-                    continue
-                key = (names[j], ARTIST_C if j else SEG_ON)
-                strip = self.scroll_names.get(key)
-                if strip is None:
-                    if len(self.scroll_names) >= 8:
-                        self.scroll_names = {}
-                    strip = self.scroll_names[key] = title_strip(*key)
-                x = d.idx * self.TH + 17
-                sc.text(k, strip, x * SCALE, j * 9 * SCALE, (23 * 6 - 1) * SCALE, t0)
+            ok = show and names and d.loaded and not d.status                 and names == (d.title.upper(), (d.artist or "").upper())
+            k = d.idx
+            t = names[0] if names else ""
+            if not ok or len(t) <= 34:
+                sc.text(k)
+                continue
+            key = (t, SEG_ON)
+            strip = self.scroll_names.get(key)
+            if strip is None:
+                if len(self.scroll_names) >= 8:
+                    self.scroll_names = {}
+                strip = self.scroll_names[key] = title_strip(*key)
+            sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (34 * 6 - 1) * SCALE, t0)
 
     def scroll_lanes(self):
         """0.8.2: the HDMI scroller draws the two full-width waveform lanes at its own 60 fps, while the
@@ -14479,7 +14484,7 @@ class App:
         show = self.mode == "mix"
         if self.popup is not None or self.quit_ask is not None or self.fxpick is not None                 or self.rec_arm is not None or self.vid.saving:
             show = False                        # a dialog or banner can cover a lane
-        self.scroll_titles(sc, False)
+        self.scroll_titles(sc, show)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
             if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4                     or not arr.flags.c_contiguous:
