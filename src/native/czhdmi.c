@@ -828,7 +828,14 @@ static int clock_glyph(char ch)
 /* round(v * 100) the way Python's "%.2f" does: the product is exact in long double (a double has 53
    significant bits, the aarch64 quad has 113), so one rounding of the exact value remains, ties to
    even. llround(v * 100.0) would double-round and drift from Python near a half cent. */
-static long long clock_centi(double v) { return (long long)nearbyintl((long double)v * 100.0L); }
+static long long clock_centi(double v)
+{
+    if (!isfinite(v)) return 0;                          /* NaN / Inf: draw a zero */
+    long double q = (long double)v * 100.0L;
+    if (q > 100000000000.0L) q = 100000000000.0L;        /* a nonsense input cannot overflow the format */
+    if (q < -100000000000.0L) q = -100000000000.0L;
+    return (long long)nearbyintl(q);
+}
 
 /* stamp chars [i0, i1) of txt at low-res column xs, row r of the box into dst (the box's top-left
    pixel, stride px per row). A strip's last glyph keeps only 5 columns (seg_width), and in the time
@@ -855,14 +862,16 @@ static void clock_fmt(long long ef, long long lf, long long tq, long long bq, do
     long long a;
     if (fabs(tempo) > 0.005) {
         a = tq < 0 ? -tq : tq;
-        sprintf(pt, "%c%lld.%02lld", tq < 0 ? '-' : '+', a / 100, a % 100);
-        if (fabs(tempo) < 9.995) strcat(pt, "%");
+        if (a > 100000000000LL) a = 100000000000LL;
+        snprintf(pt, 24, "%c%lld.%02lld", tq < 0 ? '-' : '+', a / 100, a % 100);
+        if (fabs(tempo) < 9.995) { size_t n = strlen(pt); if (n < 23) pt[n] = '%', pt[n + 1] = 0; }
     } else
-        sprintf(pt, "%s", fabs(tempo) < 9.995 ? " 0.00%" : " 0.00");
+        snprintf(pt, 24, "%s", fabs(tempo) < 9.995 ? " 0.00%" : " 0.00");
     a = bq < 0 ? -bq : bq;
-    sprintf(bpm, "%s%lld.%02lld", bq < 0 ? "-" : "", a / 100, a % 100);
-    sprintf(rt, "-%lld:%02lld:%02lld", lf / 4500, lf / 75 % 60, lf % 75);
-    sprintf(el, "%lld:%02lld:%02lld", ef / 4500, ef / 75 % 60, ef % 75);
+    if (a > 100000000000LL) a = 100000000000LL;
+    snprintf(bpm, 24, "%s%lld.%02lld", bq < 0 ? "-" : "", a / 100, a % 100);
+    snprintf(rt, 24, "-%lld:%02lld:%02lld", lf / 4500, lf / 75 % 60, lf % 75);
+    snprintf(el, 24, "%lld:%02lld:%02lld", ef / 4500, ef / 75 % 60, ef % 75);
 }
 
 /* one deck's box at time now, unless it is there already. Called with sc_lock held. */
