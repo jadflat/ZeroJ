@@ -13652,21 +13652,23 @@ class App:
             now = time.monotonic()
             if wide:                                 # 0.8.0: one header line across the full width
                 hy = self.WHY[di]
-                dr.rectangle((1, hy, 9, hy + 8), fill=col)         # 0.8.0: coloured deck tag
-                dr.text((2, hy + 1), "AB"[di], font=F7B, fill=(0, 0, 0))
+                tagw = int(dr.textlength("AB"[di], font=F8B)) + 4   # 0.8.0: the tag fits the letter
+                dr.rectangle((1, hy, tagw, hy + 8), fill=col)
+                dr.text((3, hy), "AB"[di], font=F8B, fill=(0, 0, 0))
+                tx0 = tagw + 3
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
-                    dr.text((13, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
-                    dr.rectangle((13, hy + 6, 13 + int(pg * 120), hy + 7), fill=CUE_COL)
+                    dr.text((tx0, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
+                    dr.rectangle((tx0, hy + 6, tx0 + int(pg * 120), hy + 7), fill=CUE_COL)
                 elif not d.loaded:
-                    dr.text((13, hy + 1), "empty  -  tab: library", font=F8, fill=DIM)
+                    dr.text((tx0, hy + 1), "empty  -  tab: library", font=F8, fill=DIM)
                 else:
                     names = (d.title.upper(), (d.artist or "").upper())
                     if self.marq[di][0] != names:
                         self.marq[di] = (names, now)
                     t = names[0] or names[1]
-                    dm_text(dr, 13, hy + 1, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
+                    dm_text(dr, tx0, hy + 1, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
                 dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
@@ -13706,7 +13708,9 @@ class App:
                 label, on = self.ind_net()
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
             if wide:                                  # 0.8.0: LOOP is a button opposite SYNC
-                self.pbutton(dr, 63 + di * 216, 88, 38, 13, lt, bool(d.loop), LOOP_COL, F7B)
+                lab = lt.replace(" ", "")             # "LOOP32" / "LOOP1/8": the button fits any size
+                bw = max(38, int(dr.textlength(lab, font=F7B)) + 6)
+                self.pbutton(dr, 101 + di * 216 - bw, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
             else:
                 dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
             if d.loaded:
