@@ -17,7 +17,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Decks** | Two decks with waveforms, beat grids, BPM, sync, cue, loops and four hot cues each |
 | **Mixer** | Three-band EQ with kills, filter, volume and gain per deck, crossfader, auto mix with presets |
 | **Sound** | 20-band master equaliser with ten presets and your own curve, speaker tone, compressor |
-| **303 lead** | A playable TB-303-style lead: 16 written lead tunes, 64-step A/B/C/D phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
+| **303 lead** *(not in the menu in 0.8.3; synth code dormant)* | A playable TB-303-style lead: 16 written lead tunes, 64-step A/B/C/D phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
@@ -27,16 +27,16 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Keys** | Mixer keys can be remapped; a USB or Bluetooth keyboard works too |
 
 It runs as the normal user: no root service, no admin rules, no install scripts. Settings (gains,
-levels, equaliser, pitch step, view) are saved.
+levels, equaliser, pitch step) are saved.
 
 ## Screenshots
 
 <table>
-<tr><td align="center"><img src="docs/twin-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td><td align="center"><img src="docs/mix-cues.png" alt="Controller view with loops and hot cues" width="420"><br><sub>Controller view with loops and hot cues</sub></td></tr>
-<tr><td align="center"><img src="docs/mix.png" alt="Controller view during an auto mix" width="420"><br><sub>Controller view during an auto mix</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
+<tr><td align="center"><img src="docs/twin-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td><td align="center"><img src="docs/mix-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td></tr>
+<tr><td align="center"><img src="docs/mix.png" alt="Twin CDJ view during an auto mix" width="420"><br><sub>Twin CDJ view during an auto mix</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
 <tr><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td></tr>
 <tr><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td><td align="center"><img src="docs/compressor.png" alt="Compressor on the Punchy preset" width="420"><br><sub>Compressor on the Punchy preset</sub></td></tr>
-<tr><td align="center"><img src="docs/synth.png" alt="303 synth" width="420"><br><sub>303 lead: A/B phrase editor</sub></td><td align="center"><img src="docs/patterns.png" alt="303 pattern library" width="420"><br><sub>303 lead tunes: 16 written tunes</sub></td></tr>
+<tr><td align="center"><img src="docs/synth.png" alt="303 synth" width="420"><br><sub>303 lead: A/B phrase editor *(dormant; not in the 0.8.3 menu)*</sub></td><td align="center"><img src="docs/patterns.png" alt="303 pattern library" width="420"><br><sub>303 lead tunes: 16 written tunes *(dormant; not in the 0.8.3 menu)*</sub></td></tr>
 <tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
 </table>
 
@@ -149,7 +149,7 @@ Pairs like **q / p** are deck A / deck B.
 
 ## 303 lead
 
-Menu **303 Lead** opens a playable TB-303-style lead. It plays into the master (so it is in the
+*Removed for now in 0.8.3: the 303 Lead menu entry is removed; the synth code stays dormant. When re-enabled it opens* a playable TB-303-style lead. It plays into the master (so it is in the
 recordings too) over the decks. With **sync** on it follows the master deck's tempo and the first note
 lands on that deck's next beat; turn sync off to use its own tempo. The tune and knobs are saved.
 **TAB** opens the lead tune library: 16 written acid, Goa and techno lead lines across 64-step A/B/C/D phrases, each loading its own

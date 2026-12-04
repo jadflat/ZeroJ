@@ -11,7 +11,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Decks** | Two decks with waveforms, beat grids, BPM, sync, cue, loops and four hot cues each |
 | **Mixer** | Three-band EQ with kills, filter, volume and gain per deck, crossfader, auto mix with presets |
 | **Sound** | 20-band master equaliser with ten presets and your own curve, speaker tone, compressor |
-| **303 lead** | A playable TB-303-style lead: 16 written lead tunes, 64-step A/B/C/D phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
+| **303 lead** *(not in the menu in 0.8.3; synth code dormant)* | A playable TB-303-style lead: 16 written lead tunes, 64-step A/B/C/D phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
@@ -21,7 +21,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Keys** | Mixer keys can be remapped; a USB or Bluetooth keyboard works too |
 
 It runs as the normal user: no root service, no admin rules, no install scripts. Settings (gains,
-levels, equaliser, pitch step, view) are saved.
+levels, equaliser, pitch step) are saved.
 
 ## You need
 
@@ -128,7 +128,7 @@ Pairs like **q / p** are deck A / deck B.
 
 ## 303 lead
 
-Menu **303 Lead** opens a playable TB-303-style lead. It plays into the master (so it is in the
+*Removed for now in 0.8.3: the 303 Lead menu entry is removed; the synth code stays dormant. When re-enabled it opens* a playable TB-303-style lead. It plays into the master (so it is in the
 recordings too) over the decks. With **sync** on it follows the master deck's tempo and the first note
 lands on that deck's next beat; turn sync off to use its own tempo. The tune and knobs are saved.
 **TAB** opens the lead tune library: 16 written acid, Goa and techno lead lines across 64-step A/B/C/D phrases, each loading its own
