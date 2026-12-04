@@ -338,9 +338,9 @@ WAVE_BG = np.array((10, 10, 16), np.uint8)
 KILL_COL = (230, 40, 40)
 # 0.3.42: looks, esc > Look. Cyber: neon outlines with a glow, angled corners, beat pulse; Pioneer: the CDJ skin
 LOOKS = ("Pioneer",)    # 0.3.116: the neon Cyber look was removed
-# 0.3.67: esc > View -> Controller (the stacked mix screen) or Twin CDJ (two side-by-side decks)
-# 0.8.0: a third view, Twin CDJ Wide: the same CDJ controls, but the waveforms span the whole width
-VIEWS = ("Controller", "Twin CDJ", "Twin CDJ Wide")
+# 0.3.67: esc > View -> the CDJ screen. 0.8.0: the classic Controller view was removed;
+# the two layouts are Twin CDJ (two side-by-side decks) and Twin CDJ Wide (full-width waveforms).
+VIEWS = ("Twin CDJ", "Twin CDJ Wide")
 CYBER = True
 # 0.3.115: esc > Display > Colours; each view keeps its own choice. "Default" is the look as it was.
 SCHEMES = (
@@ -366,7 +366,7 @@ SCHEMES = (
      ("Arctic", (235, 245, 255), (80, 185, 255), (0.95, 1.1, 1.25)),
      ("Forest", (110, 200, 80), (235, 200, 110), (0.85, 1.15, 0.75)),
      ("Candy", (255, 105, 190), (90, 225, 255), (1.2, 0.95, 1.3))))
-SCHEMES += (SCHEMES[1],)     # 0.8.0: Twin CDJ Wide shares the Twin CDJ colour sets
+SCHEMES = (SCHEMES[1], SCHEMES[1])   # 0.8.0: Controller removed; both CDJ views use the Twin sets
 TINT = None                 # the chosen scheme's panel tint (r, g, b), or None
 # 0.3.140: the loop section's colour per scheme, chosen to stand out against it (others: LOOP_AMBER)
 LOOP_AMBER = (255, 190, 0)
@@ -6725,8 +6725,22 @@ class App:
         self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
         set_wave_pal(self.wpal)
         self.look = int(self.cfg.get("look", 1)) % len(LOOKS)   # 0.3.44: Pioneer by default
-        self.view = int(self.cfg.get("view", 0)) % len(VIEWS)   # 0.3.67: Classic by default
-        self.cols = [int(self.cfg.get(f"col{v}", 0)) % len(SCHEMES[v]) for v in range(len(VIEWS))]
+        # 0.8.0: Controller removed. view2 marks a cfg written by this build: 0 = Twin CDJ,
+        # 1 = Twin CDJ Wide (the default). An older cfg maps 0/1 -> Twin and 2 -> Wide, and its
+        # per-view colour choices move with it (old col1 -> Twin, old col2 -> Wide).
+        try:
+            old_view = int(self.cfg.get("view", 1))
+        except (TypeError, ValueError):
+            old_view = 1
+        if self.cfg.get("view2"):
+            self.view = 1 if old_view >= 1 else 0
+            self.cols = [int(self.cfg.get("col0", 0)) % len(SCHEMES[0]),
+                         int(self.cfg.get("col1", 0)) % len(SCHEMES[1])]
+        else:
+            old1 = self.cfg.get("col1", 0)
+            old2 = self.cfg.get("col2", old1)
+            self.view = 1 if old_view >= 2 else 1 if "view" not in self.cfg else 0
+            self.cols = [int(old1) % len(SCHEMES[0]), int(old2) % len(SCHEMES[1])]
         self.set_colours()
         if self.cfg.get("comp") not in (*COMP_PRESETS, "Custom"):
             self.cfg["comp"] = "Off"
@@ -6963,7 +6977,7 @@ class App:
             last.append(p if isinstance(p, str) and p else None)
         if os.environ.get("CZDJ_NULL"):                  # 0.3.174: a silent test never replaces the user's last tracks
             last = self.cfg.get("last_tracks", last)
-        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, col0=self.cols[0], col1=self.cols[1], col2=self.cols[2], dir=self.dir,
+        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[1], dir=self.dir,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
@@ -12119,7 +12133,7 @@ class App:
         if not hasattr(self, "jog_a"):
             self.jog_a, self.jog_t = [0.0, 0.0], time.monotonic()
         # 0.8.0: Controller 46, Twin CDJ 56, Twin CDJ Wide 52 (it sits lower, under the SYNC / LOOP row)
-        Skin.set_jog(46 if self.view == 0 else 52 if self.view == 2 else 56)
+        Skin.set_jog(52 if self.view == 1 else 56)
         t0 = time.monotonic()                   # 0.3.49: render every jog platter step now, not while playing
         for i in range(Skin.JOG_N):             # (lazy steps cost ~10 ms each on the Pi: the first loops stuttered)
             Skin.jog_lit(i)
@@ -12193,10 +12207,7 @@ class App:
         return b
 
     def classic_gaps(self, b):
-        """0.3.80: black between the beat waveforms and the track overviews, and between the overviews"""
-        if not self.view:
-            b[self.WY[1] + self.WH:self.OY[0]] = 0
-            b[self.OY[0] + 8:self.OY[1]] = 0
+        """0.8.0: the classic Controller view is gone, so there are no lane gaps to cut out."""
         return b
 
     def make_bg_twin(self, base):
@@ -12750,8 +12761,11 @@ class App:
         self.put_hi(fr, x0 + 29, self.PY + 46, Skin.disc("cue", cue, 24))    # 0.3.47: 24 px beside the jog
         self.put_hi(fr, x0 + 3, self.PY + 46, Skin.disc("play", play, 24))    # 0.3.77: PLAY on the left
         # 0.3.75: the SYNC key above them (pbutton's look, as pixels so the dirty-rect path gets it too)
-        _, on, col = self.sync_state(d)
-        k = fr[self.PY + 35:self.PY + 44, x0 + 3:x0 + 53]
+        # 0.8.0: the key is as wide as its label, centred where the text is
+        lab, on, col = self.sync_state(d)
+        kw = max(20, int(round(F8B.getlength(lab))) + 8)
+        kx = x0 + 28 - kw // 2
+        k = fr[self.PY + 35:self.PY + 44, kx:kx + kw]
         if on:
             k[:] = col
             k[0, 1:-1] = [min(255, c + 60) for c in col]
@@ -12896,7 +12910,7 @@ class App:
         pm, ok = self.panel_motion()
         if pm is None or not pm.ptitles:
             return
-        show = ok and self.mode == "mix" and self.view == 1 and not self.jog_covered()   # 0.8.0: Wide has no twin scroller
+        show = ok and self.mode == "mix" and not self.view and not self.jog_covered()   # 0.8.0: Wide has no twin scroller
         marq = getattr(self, "marq", None)
         for d in self.decks:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
@@ -13084,6 +13098,7 @@ class App:
         dr.text((x0 + 3, y), lab, font=F8, fill=col)
         lab, on, col = self.sync_state(d)                      # 0.3.75: SYNC's label; discs() draws its key
         tc = (12, 12, 14) if on else tuple(int(c * (0.8 if CYBER else 0.75)) for c in col)
+        kw = max(20, int(round(F8B.getlength(lab))) + 8)       # 0.8.0: same box width as discs()
         dr.text((x0 + 28 - dr.textlength(lab, font=F8B) / 2, self.PY + 34), lab, font=F8B, fill=tc)
 
     def draw_indicators_classic(self, dr, y, right):
@@ -13194,15 +13209,12 @@ class App:
         self.dz = None
         self.hisp = []
         self.jog_spin()
-        if self.view:
-            now = time.monotonic()
-            dt, self.peak_t = min(0.2, now - self.peak_t), now
-            for di, d in enumerate(self.decks):            # as twin_controls
-                self.peaks[di] = max(min(1.0, d.level), self.peaks[di] - 0.5 * dt)
-            for i, v in enumerate((MIX.mlevel_l, MIX.mlevel_r)):
-                self.mpeaks[i] = max(0.0, min(1.0, v), self.mpeaks[i] - 0.5 * dt)
-        else:
-            self.meter_state()
+        now = time.monotonic()
+        dt, self.peak_t = min(0.2, now - self.peak_t), now
+        for di, d in enumerate(self.decks):                # as twin_controls
+            self.peaks[di] = max(min(1.0, d.level), self.peaks[di] - 0.5 * dt)
+        for i, v in enumerate((MIX.mlevel_l, MIX.mlevel_r)):
+            self.mpeaks[i] = max(0.0, min(1.0, v), self.mpeaks[i] - 0.5 * dt)
         img = Image.new("RGB", (W, H))
         dr = FastDraw(img)
         self.cover_last = None
@@ -13233,9 +13245,9 @@ class App:
         if CDRAW and (self.mode in ("help", "synth") or (self.mode == "menu" and not self.bt["ui"] and self.scan is None)):
             return self.draw_cover()
         self.cover_last = None
-        if self.view:                                   # 0.3.67: Twin CDJ; keys and audio are unchanged
-            self.dz = None
-            return self.draw_twin(self.view == 2)       # 0.8.0: view 2 = the full-width Twin
+        # 0.8.0: the classic Controller view was removed; the mix screen is always a CDJ
+        self.dz = None
+        return self.draw_twin(self.view == 1)           # view 1 = the full-width Twin
         if DIRTY and HIRES and self.mode not in ("menu", "help") and hd_lib() is not None:
             return self.draw_mix_dirty()
         self.dz = None
@@ -13655,7 +13667,7 @@ class App:
                 hy = self.WHY[di]
                 tagw = int(dr.textlength("AB"[di], font=F8B)) + 4   # 0.8.0: the tag fits the letter
                 dr.rectangle((1, hy, tagw, hy + 8), fill=col)
-                dr.text((3, hy), "AB"[di], font=F8B, fill=(0, 0, 0))
+                dr.text((3, hy - 1), "AB"[di], font=F8B, fill=(0, 0, 0))   # ink sits 1 px in from each edge
                 tx0 = tagw + 3
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
@@ -14508,12 +14520,12 @@ class App:
         sc = getattr(self.screen, "scroll", None)
         if sc is None:
             return
-        show = self.mode == "mix" and self.view == 1 and (not self.rec.active or self.vid.active)    # REC label on a lane
+        show = self.mode == "mix" and not self.view and (not self.rec.active or self.vid.active)    # REC label on a lane
         if self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or self.vid.saving:
             show = False                        # a dialog or banner can cover the lane
         if self.toast_msg and time.monotonic() < self.toast_t + 0.1:
             show = show and self.TWY + self.WH <= 44                             # a toast starts at row 44
-        self.scroll_titles(sc, self.mode == "mix" and self.view == 1)
+        self.scroll_titles(sc, self.mode == "mix" and not self.view)
         for d in self.decks:
             k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
             if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4 \
