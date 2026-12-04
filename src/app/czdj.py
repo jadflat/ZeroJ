@@ -13570,7 +13570,7 @@ class App:
         """0.3.75: one Twin CDJ half: tempo, EQ, faders, meter, jog, CUE/PLAY, hot cues (numpy + Skin).
         0.8.0 wide: the jog sits 4 px lower, clear of the SYNC / LOOP row."""
         di = d.idx
-        dj = 8 if wide else 0             # 0.8.0 wide: the 52 px jog drops below the SYNC / LOOP row
+        dj = 9 if wide else 0             # 0.8.0 wide: the 52 px jog sits 1 px under the SYNC / LOOP row
         dd = 4 if wide else 0             # and CUE / PLAY stay centred on it
         oc = DECK_COL[di]
         hot = tuple(min(255, int(v * 0.45 + 255 * 0.55)) for v in oc)
@@ -13634,7 +13634,7 @@ class App:
         jx = tdx(di, self.TJX)
         self.jog(fr, d, jx, self.TJY + dj, self.bg_twin)
         # 0.8.0 wide: CUE and PLAY sit symmetrically inside the jog's height (2 px in at each end)
-        cy, py = (102, 130) if wide else (106, 131)
+        cy, py = (103, 131) if wide else (106, 131)
         self.put_hi(fr, tdx(di, 20), cy, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
         self.put_hi(fr, tdx(di, 20), py, Skin.disc("play", bool(play), 20), self.bg_twin)
         # four hot-cue pads
