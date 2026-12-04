@@ -765,7 +765,10 @@ static double sc_pos(lane_t *l, double now)
        change / fb redraw: forces one full re-render even if the numbers did not move).
      d (double[8]): pos, speed, t0, loop a, loop b (lane_t, advanced by sc_pos() exactly like the wave
        lanes, so nothing drifts), dur (track length, s), tempo (d.tempo, %), bpm (d.eff_bpm()).
-     bg: (CLK_H * s) x (CLK_W * s) RGB565, the pre-scaled LCD background without the digits.
+     bg: (CLK_H * s) x (CLK_W * s) RGB565, the pre-scaled LCD background without the digits (the baked
+       ghost-dot grid and the LCD edge are part of it, and the box is restored as a whole: the strips
+       the app pastes are opaque over their whole len * 6 - 1 span, so a cell's 6th column and its flat
+       rows are stamped too, erasing the baked ghost dots under the strip just like the panel's paste).
      tiles: 4 * 16 glyphs of (9 * s) x (6 * s) RGB565: the colours SEG_ON, SEG_RED, (70, 80, 100) and
        DECK_COL[deck] in that order, the chars "0123456789+-.:% " in that order.
    s is the caller's scale (HDMI px per low-res px); the box lands at (ox + x0 * s, oy + y0 * s) in fb
