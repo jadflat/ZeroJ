@@ -13601,19 +13601,6 @@ class App:
         self.put_hi(fr, tdx(di, 20), py, Skin.disc("play", bool(play), 20), self.bg_twin)
         # four hot-cue pads: drawn by pbutton in twin_text (same rubber look as SYNC / LOOP)
 
-    TAG_GLYPHS = {
-        "A": ("010", "101", "111", "101", "101"),
-        "B": ("110", "101", "110", "101", "110"),
-    }
-
-    def tag_letter(self, dr, x, y, ch):
-        """0.8.1: a 3x5 block letter for the deck tag: crisp at 1x, exact on the 6x grid, and it paints
-        only its on-pixels, so it never eats the tag's fill (dm_text would paint its off-dots too)."""
-        for r, row in enumerate(self.TAG_GLYPHS[ch]):
-            for c, on in enumerate(row):
-                if on == "1":
-                    dr.rectangle((x + c, y + r, x + c, y + r), fill=(0, 0, 0))
-
     def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
         if not hasattr(self, "marq"):
@@ -13626,7 +13613,8 @@ class App:
                 hy = self.WHY[di]
                 tagw = int(dr.textlength("AB"[di], font=F8B)) + 4   # 0.8.0: the tag fits the letter
                 dr.rectangle((1, hy, tagw, hy + 8), fill=col)
-                self.tag_letter(dr, 4, hy + 2, "AB"[di])                   # 3x5 block glyph, centred in the tag
+                # clear=True paints only the lit dots, so the tag's fill shows between them
+                dm_text(dr, 3, hy + 1, "AB"[di], 1, (0, 0, 0), clear=True)
                 tx0 = tagw + 6                                   # a little air before the title
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
