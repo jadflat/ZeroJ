@@ -5663,6 +5663,20 @@ def bt_cards(text):
 
 AUDIO_ITEMS = ("Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Safe buffer")
 # the main menu's groups, each a menu of its own
+POPUP_KINDS = ("general", "loop", "sync", "tempo", "cue", "fx", "record", "bluetooth",
+               "usb", "network", "library", "hdmi", "mix", "analysis", "cpu")
+POPUP_ALIASES = {"bt": "bluetooth", "wifi": "network", "lan": "network", "track": "library",
+                 "analysing": "analysis", "analysed": "analysis", "recording": "record",
+                 "phones": "cue", "speaker": "hdmi"}
+
+
+def popup_kind(msg):
+    """classify a pop up by its first word, for the per-kind switches"""
+    w = (msg.split() or [""])[0].strip(":,.!?").lower() if msg else ""
+    w = POPUP_ALIASES.get(w, w)
+    return w if w in POPUP_KINDS else "general"
+
+
 GROUPS = {
     "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "Pitch step", "RB cue source", "RB cue priority", "Auto mix",
                "Back"],
@@ -5675,7 +5689,8 @@ GROUPS = {
     "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
     "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Reset devices",
                   "Back"],
-    "Display": ["Colours", "Waveform colours", "Pop ups", "Back"],
+    "Display": ["Colours", "Waveform colours", "Pop ups", "Pop up types", "Back"],
+    "Pop up types": ["All", *POPUP_KINDS, "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
 
@@ -6733,6 +6748,10 @@ class App:
         # 0.8.2: a launch-only request (CZDJ_AUTOPLAY=1) starts each restored deck playing. It is not
         # a saved setting: the next normal launch is back to cue-paused.
         self.autoplay = os.environ.get("CZDJ_AUTOPLAY", "0") == "1"
+        self.popup_on = dict(self.cfg.get("popup_on") or {})
+        if "popup_on" not in self.cfg:                 # migrate: the old master switch seeds every kind
+            for _k in POPUP_KINDS:
+                self.popup_on[_k] = bool(self.cfg.get("popups", False))
         self.pf_t = 0.0
         os.makedirs(CACHE, exist_ok=True)
         self.drops = DropLog(self.eng, os.path.join(CACHE, "dropouts.log"))
@@ -7062,9 +7081,11 @@ class App:
         self.toast_msg, self.toast_t = msg, time.monotonic() + secs
 
     def pop(self, msg, secs=1.6):
-        """0.3.139: a key's pop up; esc > Display > Pop ups turns these off (warnings still show)"""
-        if self.cfg.get("popups", True):
-            self.toast(msg, secs)
+        """0.3.139: a key's pop up. Off by default since 0.8.2; Display > Pop up types switches each
+        kind, Display > Pop ups is the master switch. Warnings (toast) still show."""
+        if not self.popup_on.get(popup_kind(msg), False):
+            return
+        self.toast(msg, secs)
 
     def radio_start(self):
         """in a thread at start: what may be paused here, then pause what the settings say"""
@@ -10195,9 +10216,15 @@ class App:
                 self.toast("Sound thread priority: set by the system", 2.5)
             elif m == "File server":
                 self.toast("Stopping it needs admin rights", 2.5)
-            elif m == "Pop ups":
-                self.cfg["popups"] = not self.cfg.get("popups", True)
+            elif m in ("Pop ups", "All"):
+                self.cfg["popups"] = new = not self.cfg.get("popups", False)
+                for _k in POPUP_KINDS:
+                    self.popup_on[_k] = new
+                self.cfg["popup_on"] = dict(self.popup_on)
                 self.toast_msg = ""
+            elif m in POPUP_KINDS:
+                self.popup_on[m] = not self.popup_on.get(m, False)
+                self.cfg["popup_on"] = dict(self.popup_on)
             elif m == "Split cue":
                 if self.eng.master_bt:
                     self.toast("Split cue is for headphones on the jack: off with a Bluetooth master", 3.0)
@@ -11931,7 +11958,11 @@ class App:
             state = "PLAY" if (s["play"] and s["on"]) else "On" if s["on"] else "Off"
             return state + f" {s['bpm']:.0f}"
         if m == "Pop ups":
-            return "On" if self.cfg.get("popups", True) else "Off"
+            return "On" if self.cfg.get("popups", False) else "Off"
+        if self.menu is GROUPS["Pop up types"]:
+            if m == "All":
+                return "On" if self.cfg.get("popups", False) else "Off"
+            return "On" if self.popup_on.get(m, False) else "Off"
         if m in AUDIO_ITEMS:
             return self.audio_value(m)
         if self.menu is HDMI_MENU:
