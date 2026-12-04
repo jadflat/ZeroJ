@@ -12118,7 +12118,8 @@ class App:
         self.ov_half = {}                              # 0.3.67: half-width overviews for Twin CDJ
         if not hasattr(self, "jog_a"):
             self.jog_a, self.jog_t = [0.0, 0.0], time.monotonic()
-        Skin.set_jog(46 if self.view == 0 else 56)      # 0.8.0: Twin CDJ and Wide both use the 56 px jog
+        # 0.8.0: Controller 46, Twin CDJ 56, Twin CDJ Wide 52 (it sits lower, under the SYNC / LOOP row)
+        Skin.set_jog(46 if self.view == 0 else 52 if self.view == 2 else 56)
         t0 = time.monotonic()                   # 0.3.49: render every jog platter step now, not while playing
         for i in range(Skin.JOG_N):             # (lazy steps cost ~10 ms each on the Pi: the first loops stuttered)
             Skin.jog_lit(i)
@@ -13565,9 +13566,12 @@ class App:
         FastDraw.dirty = DirtyFrame(pv, cv, self.dz_ov, rects)
         return pv
 
-    def twin_controls(self, fr, d):
-        """0.3.75: one Twin CDJ half: tempo, EQ, faders, meter, jog, CUE/PLAY, hot cues (numpy + Skin)"""
+    def twin_controls(self, fr, d, wide=False):
+        """0.3.75: one Twin CDJ half: tempo, EQ, faders, meter, jog, CUE/PLAY, hot cues (numpy + Skin).
+        0.8.0 wide: the jog sits 4 px lower, clear of the SYNC / LOOP row."""
         di = d.idx
+        dj = 8 if wide else 0             # 0.8.0 wide: the 52 px jog drops below the SYNC / LOOP row
+        dd = 4 if wide else 0             # and CUE / PLAY stay centred on it
         oc = DECK_COL[di]
         hot = tuple(min(255, int(v * 0.45 + 255 * 0.55)) for v in oc)
         what, wi, _ = self.target(di)
@@ -13628,9 +13632,9 @@ class App:
         cue = d.loaded and ((not d.playing and not paused_off_cue) or d.preview or (paused_off_cue and blink))
         play = d.playing or (d.loaded and not d.playing and blink)
         jx = tdx(di, self.TJX)
-        self.jog(fr, d, jx, self.TJY, self.bg_twin)
-        self.put_hi(fr, tdx(di, 20), 106, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
-        self.put_hi(fr, tdx(di, 20), 131, Skin.disc("play", bool(play), 20), self.bg_twin)
+        self.jog(fr, d, jx, self.TJY + dj, self.bg_twin)
+        self.put_hi(fr, tdx(di, 20), 106 + dd, Skin.disc("cue", bool(cue), 20), self.bg_twin)    # 0.3.77: CUE over PLAY
+        self.put_hi(fr, tdx(di, 20), 131 + dd, Skin.disc("play", bool(play), 20), self.bg_twin)
         # four hot-cue pads
         for j in range(4):
             hx, hw = twin_pad(di, j)
@@ -13647,21 +13651,21 @@ class App:
             now = time.monotonic()
             if wide:                                 # 0.8.0: one header line across the full width
                 hy = self.WHY[di]
-                dr.rectangle((2, hy + 1, 10, hy + 6), fill=col)
-                dr.text((3, hy - 1), "AB"[di], font=F7B, fill=(0, 0, 0))
+                dr.rectangle((2, hy + 1, 10, hy + 7), fill=col)
+                dr.text((3, hy + 1), "AB"[di], font=F7B, fill=(0, 0, 0))
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
-                    dr.text((13, hy - 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
+                    dr.text((13, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
                     dr.rectangle((13, hy + 6, 13 + int(pg * 120), hy + 7), fill=CUE_COL)
                 elif not d.loaded:
-                    dr.text((13, hy - 1), "empty  -  tab: library", font=F8, fill=DIM)
+                    dr.text((13, hy), "empty  -  tab: library", font=F8, fill=DIM)
                 else:
                     names = (d.title.upper(), (d.artist or "").upper())
                     if self.marq[di][0] != names:
                         self.marq[di] = (names, now)
                     t = names[0] or names[1]
-                    dm_text(dr, 13, hy - 1, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
+                    dm_text(dr, 13, hy, marquee(t, 34, now - self.marq[di][1]), 34, SEG_ON)
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
                 dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=(0, 0, 0))
@@ -13681,12 +13685,7 @@ class App:
             # the bar / beat counter: under the Twin wave, on the Wide overview strip
             b = d.beat(d.heard()) if d.loaded else -1.0
             beat = int(b % 4) + 1 if b >= 0 else 0
-            if wide:
-                oy = self.WOY[di]
-                for k in range(4):
-                    xx = 3 + k * 7
-                    dr.rectangle((xx, oy + 2, xx + 4, oy + 5), fill=col if k < beat else (40, 40, 50))
-            else:
+            if not wide:                             # 0.8.0: the wide lane keeps the strip clean
                 sx = x0 + 3
                 for k in range(4):
                     xx = sx + k * 7
@@ -13705,8 +13704,8 @@ class App:
             else:
                 label, on = self.ind_net()
                 self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
-            if wide:
-                dr.text((W - 4 - lw, self.WHY[di] - 1), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
+            if wide:                                  # 0.8.0: LOOP opposite SYNC, inside the deck panel
+                dr.text((101 + di * 216 - lw, 91), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
             else:
                 dr.text((x0 + 157 - lw, 54), lt, font=F8, fill=LOOP_COL if d.loop else DIM)
             if d.loaded:
@@ -13759,7 +13758,7 @@ class App:
         now = time.monotonic()                  # 0.3.75: one dt for both meters (deck B's was ~0)
         self.peak_dt, self.peak_t = min(0.2, now - self.peak_t), now
         for d in self.decks:
-            self.twin_controls(fr, d)
+            self.twin_controls(fr, d, wide)
         # crossfader (the same auto-mix path / blinking cap as the Classic mixer)
         y, span = self.TXFY, self.TXF1 - self.TXF0
         kx = self.TXF0 + int(round(self.eng.xf * span))
