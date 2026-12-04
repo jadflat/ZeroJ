@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.6
+
+- **Looks removed:** the 20 looks added in 0.8.4 are gone. Pioneer is the only look again, as before
+  0.8.4, and a saved look setting falls back to Pioneer. The extra waveform colours, the knobs
+  without rings and the wide CDJ view are unchanged.
+
 ## 0.8.5
 
 - **Warm video capture:** the capture now starts before you press Record, so the H.264 encoder

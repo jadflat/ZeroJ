@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written 303 lead-tune bank
 
-VERSION = "0.8.5"
+VERSION = "0.8.6"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -360,10 +360,10 @@ WAVE_PALS = [("Classic", ((25, 95, 255), (255, 150, 30), (245, 245, 255))),
 LOW_C, MID_C, HIGH_C = (np.array(c, np.uint8) for c in WAVE_PALS[0][1])
 WAVE_BG = np.array((10, 10, 16), np.uint8)
 KILL_COL = (230, 40, 40)
-# 0.3.191: looks, esc > Display > Look. A look is a colour table now: the chrome, the panels, the LCD, the
-# jog's unlit ring, the wave background, the text and the accents. Appended only: a saved cfg stores the index,
-# and Pioneer (index 0) is the skin exactly as it was. Light looks use a light panel with dark text; the LCD,
-# the jog and the waveform stay dark so every palette (and every wave form) still reads.
+# 0.3.191: looks, esc > Display > Look. A look is a colour table: the chrome, the panels, the LCD, the jog's
+# unlit ring, the wave background, the text and the accents. Pioneer (index 0) is the skin exactly as it was.
+# 0.8.6: the twenty looks added in 0.8.4 were removed, so Pioneer is the only look; a saved look index falls
+# back to it (App.look takes the index modulo the number of looks).
 _DARK = dict(bg=(8, 8, 12), panel=(22, 22, 30), line=(50, 50, 64),
              txt=(232, 232, 240), dim=(135, 135, 155), faint=(70, 70, 86),
              deck=(27, 28, 33), mix=(14, 14, 17), lcd=(4, 7, 10), lcd_edge=(62, 64, 76),
@@ -381,106 +381,18 @@ _DARK = dict(bg=(8, 8, 12), panel=(22, 22, 30), line=(50, 50, 64),
              loop_txt=(255, 190, 0), group=(28, 40, 64), trim=True,
              cell=(15, 15, 22), cell_on=(26, 34, 52), cell_sel=(255, 255, 255), cell_line=(72, 86, 112),
              key=(18, 18, 26), key_on=(30, 70, 45))
-# the light chrome: a near-white panel, dark text, and colours dark enough to read on it
-_LIGHT = dict(bg=(246, 247, 250), panel=(222, 224, 231), line=(130, 133, 145),
-              txt=(18, 20, 26), dim=(84, 88, 100), faint=(120, 124, 136),
-              deck=(235, 236, 241), mix=(214, 216, 223), lcd=(8, 10, 16), lcd_edge=(96, 99, 110),
-              ring=(112, 115, 126), wave=(12, 13, 20), acc=(30, 95, 175),
-              seg=(92, 178, 255), seg_red=(255, 72, 60), artist=(70, 92, 120), hdr=(16, 52, 96),
-              hdr_red=(190, 30, 30),
-              sel=(206, 220, 242), sel_txt=(12, 14, 20), sub=(58, 62, 74),
-              pop=(247, 247, 250), over=(247, 247, 250), toast=(233, 235, 242), scan_sel=(206, 220, 242),
-              good=(20, 110, 52), good_txt=(250, 252, 250), fold=(140, 96, 0), link=(20, 78, 170),
-              bad=(180, 24, 24), warn=(160, 86, 0),
-              mix_lab=(66, 70, 82), lab=(62, 66, 78), dark_txt=(168, 170, 180),
-              ind=(84, 88, 100), ind_off=(104, 108, 118), bt=(20, 80, 190), hp=(0, 140, 60),
-              cue=(196, 88, 0), play=(0, 140, 60), sync=(30, 110, 220), loop=(255, 190, 0),
-              edge=(204, 206, 213), strip=(222, 224, 230), grid=(178, 181, 190), acc_txt=(255, 255, 255),
-              loop_txt=(140, 96, 0), group=(214, 226, 216), trim=False,
-              cell=(226, 229, 236), cell_on=(196, 214, 238), cell_sel=(30, 60, 120),
-              cell_line=(150, 160, 180), key=(226, 229, 236), key_on=(190, 226, 200))
 
 
-def _look(name, light=False, **kw):
-    """one row of THEMES: the dark or light defaults, then this look's own colours"""
-    t = dict(_LIGHT if light else _DARK)
+def _look(name, **kw):
+    """one row of THEMES: Pioneer's colours, then this look's own colours"""
+    t = dict(_DARK)
     t.update(kw)
-    t["name"], t["light"] = name, light
-    if light:
-        t["hdr"] = kw.get("hdr") or tuple(int(v * 0.55) for v in t["acc"])
+    t["name"], t["light"] = name, False
     return t
 
 
 THEMES = (
-    _look("Pioneer"),
-    # dark looks, tinted and a little lifted
-    _look("Midnight", bg=(8, 10, 20), panel=(24, 28, 44), line=(56, 62, 86), deck=(30, 36, 54),
-          mix=(16, 20, 32), lcd=(4, 6, 14), lcd_edge=(64, 74, 104), ring=(54, 60, 82),
-          wave=(8, 10, 22), acc=(70, 150, 255), sel=(40, 58, 96), strip=(14, 18, 30), edge=(8, 10, 18)),
-    _look("Tide", bg=(6, 16, 18), panel=(20, 38, 40), line=(46, 74, 76), deck=(26, 48, 50),
-          mix=(12, 26, 28), lcd=(3, 10, 12), lcd_edge=(54, 96, 98), ring=(46, 74, 76),
-          wave=(6, 16, 20), acc=(40, 210, 190), sel=(32, 66, 68), strip=(10, 26, 28), edge=(6, 14, 16)),
-    _look("Plum", bg=(16, 8, 22), panel=(38, 24, 50), line=(78, 50, 96), deck=(46, 30, 60),
-          mix=(26, 16, 34), lcd=(8, 4, 12), lcd_edge=(96, 64, 118), ring=(70, 50, 86),
-          wave=(16, 8, 24), acc=(200, 110, 255), sel=(66, 44, 92), strip=(26, 16, 36), edge=(14, 8, 20)),
-    _look("Graphite", bg=(18, 19, 22), panel=(42, 44, 49), line=(78, 81, 88), deck=(50, 52, 58),
-          mix=(30, 31, 35), lcd=(8, 9, 11), lcd_edge=(100, 104, 112), ring=(72, 75, 82),
-          wave=(16, 17, 20), acc=(120, 190, 255), sel=(66, 70, 80), strip=(28, 30, 34), edge=(16, 17, 20)),
-    _look("Espresso", bg=(20, 14, 10), panel=(46, 34, 26), line=(86, 66, 50), deck=(54, 40, 30),
-          mix=(32, 23, 17), lcd=(10, 7, 4), lcd_edge=(108, 84, 62), ring=(80, 62, 48),
-          wave=(20, 14, 10), acc=(255, 170, 90), sel=(78, 58, 44), strip=(32, 24, 18), edge=(18, 12, 8)),
-    _look("Evergreen", bg=(6, 16, 10), panel=(20, 40, 28), line=(44, 80, 56), deck=(24, 50, 34),
-          mix=(12, 28, 18), lcd=(3, 10, 6), lcd_edge=(52, 104, 70), ring=(44, 78, 56),
-          wave=(6, 16, 12), acc=(90, 220, 120), sel=(30, 66, 44), strip=(12, 28, 20), edge=(6, 14, 10)),
-    _look("Merlot", bg=(18, 8, 12), panel=(44, 22, 28), line=(86, 46, 56), deck=(52, 28, 36),
-          mix=(30, 16, 20), lcd=(9, 4, 6), lcd_edge=(108, 58, 70), ring=(82, 48, 58),
-          wave=(20, 8, 12), acc=(255, 110, 130), sel=(80, 40, 52), strip=(30, 16, 22), edge=(16, 8, 12)),
-    _look("Slate", bg=(20, 24, 30), panel=(44, 50, 60), line=(80, 88, 102), deck=(52, 58, 70),
-          mix=(30, 35, 44), lcd=(8, 10, 14), lcd_edge=(104, 112, 128), ring=(74, 82, 96),
-          wave=(18, 22, 30), acc=(120, 190, 235), sel=(70, 80, 98), strip=(30, 35, 44), edge=(18, 22, 28)),
-    _look("Indigo", bg=(10, 10, 26), panel=(30, 30, 58), line=(62, 62, 100), deck=(38, 38, 70),
-          mix=(20, 20, 40), lcd=(4, 4, 14), lcd_edge=(76, 76, 124), ring=(60, 60, 98),
-          wave=(10, 10, 28), acc=(130, 130, 255), sel=(52, 52, 92), strip=(20, 20, 42), edge=(8, 8, 22)),
-    _look("Ember", bg=(24, 12, 10), panel=(52, 30, 24), line=(94, 58, 44), deck=(60, 36, 28),
-          mix=(34, 20, 16), lcd=(10, 5, 4), lcd_edge=(116, 70, 54), ring=(88, 56, 44),
-          wave=(24, 12, 10), acc=(255, 140, 70), sel=(88, 52, 40), strip=(34, 22, 18), edge=(20, 10, 8)),
-    _look("Steel", bg=(26, 30, 36), panel=(52, 58, 68), line=(92, 100, 112), deck=(60, 66, 78),
-          mix=(36, 42, 50), lcd=(10, 12, 16), lcd_edge=(112, 120, 134), ring=(84, 92, 106),
-          wave=(24, 28, 36), acc=(130, 200, 255), sel=(80, 92, 110), strip=(36, 42, 52), edge=(24, 28, 34)),
-    _look("Bronze", bg=(26, 20, 12), panel=(54, 44, 26), line=(96, 80, 50), deck=(62, 50, 32),
-          mix=(36, 28, 18), lcd=(11, 8, 4), lcd_edge=(118, 100, 64), ring=(90, 76, 50),
-          wave=(26, 20, 14), acc=(235, 180, 80), sel=(90, 72, 44), strip=(36, 28, 18), edge=(22, 18, 10)),
-    _look("Aurora", bg=(10, 20, 24), panel=(28, 46, 54), line=(56, 86, 98), deck=(34, 56, 66),
-          mix=(18, 32, 38), lcd=(4, 10, 12), lcd_edge=(68, 110, 126), ring=(54, 84, 96),
-          wave=(8, 22, 26), acc=(70, 230, 210), sel=(46, 80, 94), strip=(18, 34, 42), edge=(8, 18, 22)),
-    _look("Dusk", bg=(24, 18, 26), panel=(48, 40, 54), line=(86, 74, 96), deck=(56, 46, 64),
-          mix=(32, 26, 38), lcd=(10, 7, 12), lcd_edge=(106, 92, 120), ring=(82, 70, 92),
-          wave=(24, 18, 28), acc=(210, 150, 255), sel=(82, 66, 96), strip=(32, 26, 40), edge=(22, 16, 24)),
-    # light looks: near-white panels, dark text
-    _look("Ivory", light=True, bg=(250, 248, 242), panel=(232, 226, 210), line=(150, 138, 110),
-          deck=(244, 240, 230), mix=(226, 220, 204), lcd=(14, 11, 6), lcd_edge=(120, 104, 74),
-          ring=(120, 110, 90), wave=(18, 16, 12), acc=(170, 110, 20), edge=(212, 204, 186),
-          strip=(238, 232, 216), sel=(228, 214, 180)),
-    _look("Frost", light=True, bg=(244, 248, 252), panel=(218, 228, 240), line=(120, 140, 165),
-          deck=(235, 242, 250), mix=(210, 220, 232), lcd=(6, 10, 16), lcd_edge=(90, 108, 130),
-          ring=(120, 132, 150), wave=(10, 16, 24), acc=(30, 95, 175), edge=(200, 212, 226),
-          strip=(228, 236, 246), sel=(200, 220, 246)),
-    _look("Paper", light=True, bg=(248, 246, 238), panel=(230, 226, 212), line=(148, 142, 120),
-          deck=(242, 239, 229), mix=(222, 218, 204), lcd=(14, 13, 8), lcd_edge=(112, 106, 84),
-          ring=(124, 118, 98), wave=(20, 19, 14), acc=(120, 95, 40), edge=(210, 206, 190),
-          strip=(236, 232, 218), sel=(226, 218, 190)),
-    _look("Mint", light=True, bg=(240, 249, 244), panel=(214, 234, 222), line=(118, 154, 132),
-          deck=(232, 245, 237), mix=(208, 228, 216), lcd=(5, 12, 8), lcd_edge=(84, 124, 100),
-          ring=(112, 140, 122), wave=(8, 20, 14), acc=(0, 120, 80), edge=(198, 220, 206),
-          strip=(226, 242, 233), sel=(196, 232, 212)),
-    _look("Blush", light=True, bg=(252, 244, 246), panel=(240, 218, 226), line=(172, 130, 146),
-          deck=(250, 236, 240), mix=(232, 210, 218), lcd=(16, 6, 10), lcd_edge=(130, 92, 106),
-          ring=(140, 112, 124), wave=(24, 10, 16), acc=(175, 50, 95), edge=(226, 202, 210),
-          strip=(246, 230, 236), sel=(246, 208, 222)),
-    _look("Silver", light=True, bg=(240, 242, 245), panel=(216, 220, 226), line=(130, 134, 142),
-          deck=(232, 235, 240), mix=(206, 210, 218), lcd=(10, 11, 14), lcd_edge=(100, 104, 112),
-          ring=(120, 124, 132), wave=(16, 17, 20), acc=(60, 90, 140), edge=(194, 198, 206),
-          strip=(226, 229, 235), sel=(210, 218, 230)))
+    _look("Pioneer"),)
 LOOKS = tuple(t["name"] for t in THEMES)
 # 0.3.191: the look's colours, set by set_look(); the values here are Pioneer's so imports see the old skin
 HDR_C, HDR_RED = (92, 178, 255), (255, 72, 60)
