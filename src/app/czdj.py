@@ -13693,7 +13693,10 @@ class App:
                 pt = f"{d.tempo:+.2f}" if abs(d.tempo) > 0.005 else " 0.00"
                 if abs(d.tempo) < 9.995:       # two digits: no room for the % beside a long time
                     pt += "%"
-                seg_text(dr, x + 3 + seg_width("0", 9), 66, pt, 9, SEG_ON)   # decimals line up with the BPM
+                # 0.8.2: put the pitch's decimal point exactly under the BPM's
+                bpm_s = f"{d.eff_bpm():.2f}"
+                px0 = x + 3 + seg_width(bpm_s.split(".")[0], 9) - seg_width(pt.split(".")[0], 9)
+                seg_text(dr, px0, 66, pt, 9, SEG_ON)
                 left = (d.n - d.heard()) / SR
                 rt = f"-{mmssf(left)}"
                 clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
