@@ -1,4 +1,4 @@
-# ZeroJ 0.8.3
+# ZeroJ
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
