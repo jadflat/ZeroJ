@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written 303 lead-tune bank
 
-VERSION = "0.8.6"
+VERSION = "0.8.13"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -437,6 +437,14 @@ SCHEMES = (
      ("Candy", (255, 105, 190), (90, 225, 255), (1.2, 0.95, 1.3))))
 SCHEMES = (SCHEMES[1],)              # the one remaining view uses the Twin colour sets
 TINT = None                 # the chosen scheme's panel tint (r, g, b), or None
+# 0.8.7: esc > Display > Artist / Track / CDJ colour: each one separately, over the scheme
+COLOUR_CHOICES = (("Default", None), ("White", (255, 255, 255)), ("Amber", (255, 175, 35)),
+                  ("Emerald", (40, 220, 120)), ("Crimson", (255, 75, 75)), ("Violet", (165, 115, 255)),
+                  ("Ice", (110, 220, 255)), ("Gold", (255, 205, 60)), ("Mint", (80, 235, 200)),
+                  ("Rose", (255, 130, 175)), ("Sunset", (255, 140, 40)), ("Cobalt", (70, 120, 255)),
+                  ("Lime", (170, 240, 40)), ("Magenta", (255, 100, 215)), ("Graphite", (210, 210, 220)))
+COLOUR_ITEMS = {"Artist colour": "artist_c", "Track colour": "track_c", "CDJ colour": "cdj_c"}
+
 # 0.3.140: the loop section's colour per scheme, chosen to stand out against it (others: LOOP_AMBER)
 LOOP_AMBER = (255, 190, 0)
 LOOP_COLS = {"Amber": (0, 200, 255), "Emerald": (255, 60, 200), "Crimson": (0, 230, 255),
@@ -1059,7 +1067,8 @@ def clock_text(dr, x, y, text, col):
 # Panel: 1 px dots, 6 px cells. NATIVE 1080: the same strip with round dots, one overlay per title.
 DM_BG, DM_GHOST = (4, 7, 10), (14, 24, 34)
 ARTIST_C = (120, 170, 200)
-ART_PINK = (255, 120, 200)                     # 0.8.2: the artist name in the Wide header
+ART_PINK_BASE = (255, 120, 200)
+ART_PINK = ART_PINK_BASE                      # 0.8.2: the artist name in the Wide header
 DM_FONT = {k: v.split() for k, v in dict(
     A="01110 10001 10001 10001 11111 10001 10001", B="11110 10001 10001 11110 10001 10001 11110",
     C="01110 10001 10000 10000 10000 10001 01110", D="11100 10010 10001 10001 10001 10010 11100",
@@ -2040,10 +2049,11 @@ class JogHi:
         return g[4]
 
 
-def set_look(i, sc=("Default", None, None, None)):
-    """0.3.191: switch the panel colours from THEMES (Skin patches are redrawn; the caller rebuilds the background)"""
+def set_look(i, sc=("Default", None, None, None), extra=None):
+    """0.3.191: switch the panel colours from THEMES (Skin patches are redrawn; the caller rebuilds the background).
+    extra: {"artist", "track", "cdj"} colours that win over the theme and the scheme (0.8.7)."""
     global CYBER, BG, PANEL, LINE, TXT, DIM, FAINT, DECK_BG, MIX_BG, LCD_BG, LCD_EDGE, RING_OFF, WAVE_BG
-    global TINT, LOOP_COL, CUE_COL, PLAY_COL, SYNC_COL, SEG_ON, SEG_RED, ARTIST_C, HDR_C, HDR_RED
+    global TINT, LOOP_COL, CUE_COL, PLAY_COL, SYNC_COL, SEG_ON, SEG_RED, ARTIST_C, ART_PINK, HDR_C, HDR_RED
     global SEL_BG, SEL_TXT, SUB_TXT, POP_BG, OVER_BG, TOAST_BG, SCAN_SEL, GOOD_C, GOOD_TXT, FOLD_C, LINK_C
     global BAD_C, WARN_C, MIX_LAB, LAB_C, DARK_TXT, IND_C, IND_OFF_C, BT_C, HP_ADJ
     global EDGE, STRIP, GRID, ACC_TXT, LOOP_TXT, GROUP_BG, LIGHT, DM_CLEAR, TRIM
@@ -2058,6 +2068,7 @@ def set_look(i, sc=("Default", None, None, None)):
     WAVE_BG = np.array(th["wave"], np.uint8)
     SEG_ON, SEG_RED = th["seg"], th["seg_red"]
     ARTIST_C, HDR_C, HDR_RED = th["artist"], th["hdr"], th["hdr_red"]
+    ART_PINK = ART_PINK_BASE          # 0.8.9: a colour chosen before must not stick after Default
     SEL_BG, SEL_TXT, SUB_TXT = th["sel"], th["sel_txt"], th["sub"]
     POP_BG, OVER_BG, TOAST_BG, SCAN_SEL = th["pop"], th["over"], th["toast"], th["scan_sel"]
     GOOD_C, GOOD_TXT, FOLD_C, LINK_C = th["good"], th["good_txt"], th["fold"], th["link"]
@@ -2080,6 +2091,13 @@ def set_look(i, sc=("Default", None, None, None)):
         if LIGHT and max(c) > 165:                  # a bright scheme colour would vanish on a light panel
             c = tuple(int(v * 165 / max(1, max(c))) for v in c)
         DECK_COL[:] = [c, c]
+    if extra:                                      # 0.8.7: each of the three chosen on its own
+        if extra.get("artist"):
+            ARTIST_C = ART_PINK = extra["artist"]   # the Wide header uses ART_PINK on the dark theme
+        if extra.get("track"):
+            HDR_C = extra["track"]
+        if extra.get("cdj"):
+            SEG_ON = extra["cdj"]
     Skin.cache.clear()
     Skin.paints.clear()
     Skin.hic.clear()
@@ -2844,7 +2862,8 @@ def bt_place(name, want, run=subprocess.run, connect=True, usb=_usb_radio):
                 if p.get("Paired") and p.get("Blocked"):
                     bt_set(run, path, "Blocked", False)
             return False, "unpaired"
-        bt_set(run, ad, "Powered", True, "org.bluez.Adapter1")      # never block the others for a dead one
+        if not bt_set(run, ad, "Powered", True, "org.bluez.Adapter1"):   # never block the others for a dead one
+            return False, PLACE_LABELS[want] + " adaptor will not power on"
         addr = str(devs[mine].get("Address")).upper()
         blocked = []                                    # only this device: another of the same name stays
         for path, p in devs.items():
@@ -5806,10 +5825,11 @@ GROUPS = {
     "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Back"],
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Back"],
-    "Outputs": ["Audio outputs", "HDMI output", "Reset devices", "Back"],
-    "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Reset devices",
-                  "Back"],
-    "Display": ["Look", "Colours", "Waveform colours", "Pop ups", "Pop up types", "Back"],
+    "Outputs": ["Audio outputs", "HDMI output", "Fix BT audio", "Reset devices", "Back"],
+    "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Internal BT", "USB BT",
+                  "Fix BT audio", "Reset devices", "Back"],
+    "Display": ["Colours", "Artist colour", "Track colour", "CDJ colour", "Waveform colours",
+                "Pop ups", "Pop up types", "Back"],
     "Pop up types": ["All", *POPUP_KINDS, "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
@@ -5823,9 +5843,10 @@ def menu_group(menu):
     """the name of the group this menu is, else None"""
     return next((n for n, g in GROUPS.items() if g is menu), None)
 # 0.3.62 esc > Audio outputs: the master and the phones on any PipeWire output, each output with a nickname
-AUDMENU = ["Master", "Phones", "Rename", "Refresh", "Back"]
-# 0.3.154: which radio a Bluetooth output uses; "auto": whichever it connects on
-PLACES = ("auto", "adaptor", "builtin")
+# 0.8.7: Master adaptor / Phones adaptor are back: each Bluetooth output keeps the radio it was set to
+AUDMENU = ["Master", "Master adaptor", "Phones", "Phones adaptor", "Rename", "Refresh", "Back"]
+# 0.3.154: which radio a Bluetooth output uses; 0.8.7: only explicit choices (Auto is a fallback only)
+PLACE_CHOICES = ("builtin", "adaptor")            # step order in the menu: Internal, USB
 PLACE_LABELS = {"auto": "Auto", "adaptor": "USB", "builtin": "Internal"}
 HDMI_DEFAULT = "NATIVE 1080"
 ADJ_IDLE = 4.0             # 0.3.124 (was 2): adjust mode ends after this long without Del / P
@@ -6023,10 +6044,11 @@ HELP = [
         ("Controller", "Sound, set up, test, mapping, FX buttons"),
         ("Sound", "Speaker tone, EQ presets, compressor"),
         ("Performance", "Buffer, radios, dropouts"),
-        ("Outputs", "Audio outputs, HDMI output"),
+        ("Outputs", "Audio outputs and their adaptors, HDMI output"),
+        ("", "Fix BT audio: BlueALSA, unblock, restart"),
         ("", "Reset devices: restart Bluetooth, asks"),
-        ("Bluetooth", "Speaker, volume, codec, buffer"),
-        ("Display", "Look, colours, waves, pop ups"),
+        ("Bluetooth", "Speaker, volume, codec, buffer, adaptor"),
+        ("Display", "Colours (artist, track, CDJ), waves, pop ups"),
         ("Network", "NAS: find, user, password, share")]),
     ("303 LEAD", [
         ("ESC > 303", "Open the lead page"),
@@ -6859,6 +6881,8 @@ class App:
         for k in ("bt_adapter", "bt_speaker", "bt_speaker_name"):    # always there: threads only change them
             if not isinstance(self.cfg.get(k), str):
                 self.cfg[k] = ""
+        if not re.match(r"^(internal|usb)\d*$", self.cfg["bt_adapter"]):
+            self.cfg["bt_adapter"] = ""      # 0.8.7: an old or hand-edited radio name is no preference
         BT.configure(adapter=self.cfg["bt_adapter"], speaker=self.cfg["bt_speaker"])
         self.seek_acc = [0.0, 0.0]
         # 0.3.32: a loaded track auto CUES (playhead on its cue, paused), never
@@ -6936,10 +6960,14 @@ class App:
         self.aud_devs, self.aud_busy, self.aud_t, self.aud_msg = [], False, -99.0, ""
         self.aud_moved = own_clash(self.aud["master"], self.aud["phones"])
         if self.aud_moved:                   # 0.3.156: a pair saved before 0.3.153
-            self.aud["phones"] = "auto"
+            self.aud["phones"] = "off"        # 0.8.7: no Auto to fall back to
+        self.aud_migrate()                   # 0.8.7: an old Auto becomes the output in use, saved
         # seeded here: threads only change these keys, never add them while the settings are written
         if not isinstance(self.cfg.get("bt_radio"), dict):
             self.cfg["bt_radio"] = {}
+        else:                                # 0.8.7: keep only explicit radio choices
+            self.cfg["bt_radio"] = {k: v for k, v in self.cfg["bt_radio"].items()
+                                    if k in ("master", "phones") and v in ("adaptor", "builtin")}
         if not isinstance(self.cfg.get("bt_pinned"), list):
             self.cfg["bt_pinned"] = []
         self.aud_ren, self.aud_due, self.aud_on = 0, 0.0, ""   # Rename's pick; when a change applies; the master's node
@@ -6962,7 +6990,6 @@ class App:
         self.keys.wake = self.ctl            # its MIDI wakes the key wait
         self.splash(0.3)                 # 0.3.136
         self.down = {}                   # key -> press time
-        self.cfg["bt_radio"] = {}        # 0.3.161: old per-output radio choices are dropped
         self.search = {}                 # 0.3.75: held search key -> [press time, next step, dt not yet applied]
         self.used = set()                # held keys that took a -/+ (so their release is not a tap)
         self.loop_last = 0               # 0.3.120: the deck Del / 0 size when both loops run
@@ -6980,6 +7007,8 @@ class App:
         self.tap_t = {}                  # key -> last tap time (double-tap: EQ kill, filter centre)
         self.mode = "mix"
         self.menu_i, self.help_i = 0, 0
+        self.menu_mem = {}               # 0.8.7: id(menu) -> the row last used there
+        self.pick_menu, self.pick = [], None   # 0.8.11: the one scrolling picker for every setting
         self.help_row = self.help_top = 0
         self.menu = MENU                 # or NETMENU / BTMENU (esc > Network / Bluetooth)
         self.edit = None                 # text entry in the network menu: [field, text]
@@ -6990,7 +7019,9 @@ class App:
         if no_rt:
             self.toast("No real-time priority: buffer " + self.cfg["buffer"], 4.0)
         self.confirm = None
-        self.ask = None                  # 0.3.97 the Reset devices dialog: None, else 0 = NO, 1 = YES chosen
+        self.ask = None                  # 0.3.97 the confirm dialog: None, else 0 = NO, 1 = YES chosen
+        self.ask_what = "reset"          # 0.8.7: "reset" (devices) or "fix" (Bluetooth audio)
+        self.pw = None                   # 0.8.13: the masked sudo password dialog {buf, msg, busy}
         self.reset_t = 0.0               # when a reset was asked for, until the service has finished it
         self.reset_seen = 0.0            # when the service took the request
         self.head_t = 0.0                # 0.3.111 sound-fault watch: headset mode since,
@@ -7061,7 +7092,7 @@ class App:
                               "paired": 0, "note": "", "err": ""},
                    "routed": "", "prev": ""}
         # 0.3.72 BT adaptor: the adaptors found (None: not read yet) and the one in use
-        self.radio = {"list": None, "cur": "", "busy": False, "poll": 0.0, "msg": ""}
+        self.radio = {"list": None, "cur": "", "busy": False, "poll": 0.0, "msg": "", "pending": None}
         self.usb = []                    # [(dev, label, size, mountpoint)] of the USB drives in
         self.usb_mp = {}                 # mount point -> (dev, label) of drives opened
         self.usb_t, self.usb_busy = -9.0, False
@@ -7238,23 +7269,109 @@ class App:
         threading.Thread(target=job, daemon=True).start()
 
     def radio_label(self):
+        """one short line for the hint: which radio is in use and which one is preferred"""
         r = self.radio
         if r["busy"]:
-            return "switching\u2026"
+            return "changing\u2026"
         if r["list"] is None:
             return "\u2026"
-        a = next((a for a in r["list"] if a["key"] == r["cur"]), None)
-        if not a:
+        if not r["list"]:
             return "none found"
-        return a["label"] + (" (only one)" if len(r["list"]) == 1 else "")
+        a = next((x for x in r["list"] if x["key"] == r["cur"]), None)
+        p = next((x for x in r["list"] if x["key"] == self.cfg.get("bt_adapter")), None)
+        s = (a["label"] + " in use") if a else "none in use"
+        if p and (not a or p["key"] != a["key"]):
+            s += ", " + p["label"] + " preferred"
+        return s + ("" if len(r["list"]) > 1 else " (only one)")
 
-    def radio_switch(self):
-        """0.3.72: use the next adaptor and move the speaker to it; then let the master find it again.
-        Only the master stream is ever routed: the phones cue stays where it is."""
+    def radio_power(self, kind):
+        """the Internal / USB row: On/Off of that radio, * = the preferred one"""
+        r = self.radio
+        self.radio_poll()
+        if r["list"] is None:
+            return "\u2026"
+        a = next((x for x in r["list"] if x["key"].startswith(kind)), None)
+        if a is None:
+            return "not found"
+        return ("On" if a["powered"] else "Off") + (" *" if self.cfg.get("bt_adapter") == a["key"] else "")
+
+    def radio_toggle(self, kind, prefer=False):
+        """0.8.7: enter uses the Internal / USB radio (turning it on if needed), z/c turns it on or off.
+        A radio turned on becomes preferred; turning the preferred one off moves it to another."""
+        r = self.radio
+        if r["busy"] or self.fix_busy or self.place_busy:
+            self.toast("Busy: an adaptor change is running", 2.5)
+            return
+        r["busy"] = True
+        run = self.bt_run or subprocess.run
+
+        def job():
+            try:
+                objs, err = BT.bluez()
+                ads = BT.adapters(objs)
+                r["list"] = ads or r["list"]
+                a = next((x for x in ads if x["key"].startswith(kind)), None)
+                if a is None:
+                    r["msg"] = ("Internal" if kind == "internal" else "USB") + " adaptor not found"
+                    return
+                if prefer:
+                    on = a["powered"] or BT._set(a["path"], BT.ADAPTER_IF, "Powered", True)[0]
+                    if not on:
+                        r["msg"] = a["label"] + " will not power on"
+                        return
+                    self.cfg["bt_adapter"] = a["key"]
+                    r["msg"] = a["label"] + " preferred"
+                else:
+                    on = not a["powered"]
+                    ok, why = BT._set(a["path"], BT.ADAPTER_IF, "Powered", on)
+                    if not ok:
+                        r["msg"] = "could not turn " + a["label"] + (" on" if on else " off") + ": " + why[:16]
+                        return
+                    if on:
+                        self.cfg["bt_adapter"] = a["key"]
+                    elif self.cfg.get("bt_adapter") == a["key"]:
+                        other = next((x for x in ads if x["key"] != a["key"] and x["powered"]), None)
+                        self.cfg["bt_adapter"] = other["key"] if other else ""
+                    r["msg"] = a["label"] + (" on" if on else " off")
+                if on:                                  # one radio at a time, when it is safe
+                    r["msg"] += self.radio_exclusive(a, ads, run)
+                self.cfg_dirty = time.monotonic()
+                r["list"], r["poll"] = None, 0.0       # read the new power state again
+                self.bt["routed"] = ""
+                self.bt_status_start(True)
+                self.aud_refresh(True)
+            except Exception as exc:             # a radio that vanished must not wedge the menu
+                r["msg"] = "failed: " + str(exc)[:30]
+            finally:
+                r["busy"] = False
+                self.toast("BT " + r["msg"], 3.0)
+        threading.Thread(target=job, daemon=True).start()
+
+    def radio_exclusive(self, a, ads, run):
+        """After radio a was turned on: turn the other powered radios off. Not when the speaker is
+        paired only there - that would lose it. Returns a message suffix."""
+        others = [x for x in ads if x["key"] != a["key"] and x["powered"]]
+        if not others:
+            return ""
+        mac = BT.SPEAKER or ""
+        name = self.cfg.get("bt_speaker_name") or mac
+        if name:
+            want = "adaptor" if a["key"].startswith("usb") else "builtin"
+            ad, _addr, devs = bt_look(name, want, run, mac=mac)
+            if not (ad and any(p.get("Paired") and p.get("Adapter") == ad for p in devs.values())):
+                return "; speaker not paired on " + a["label"] + ", other radio stays on"
+        off = [x["label"] for x in others if BT._set(x["path"], BT.ADAPTER_IF, "Powered", False)[0]]
+        return ("; " + ", ".join(off) + " off") if off else ""
+
+    def radio_switch(self, step=1):
+        """0.3.72 / 0.8.7: use step's adaptor (0: the preferred one) and move the speaker to it; then
+        let the master find it again. The choice is saved only when it worked. Only the master stream
+        is ever routed: the phones cue stays where it is."""
         r = self.radio
         if r["busy"]:
+            r["pending"] = step            # 0.8.7: the last press wins, applied when this one is done
             return
-        if self.place_busy:
+        if self.place_busy or self.fix_busy:
             r["msg"] = "Busy: an adaptor change is running"
             return
         if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
@@ -7272,27 +7389,45 @@ class App:
                 ads = BT.adapters(objs)
                 cur = BT.current(objs, ads)
                 r["list"], r["cur"] = ads, cur["key"] if cur else ""
-                if len(ads) < 2:
-                    r["msg"] = ("only one adaptor: plug in a USB one to switch" if ads
-                                else err or "no Bluetooth adaptor found")
+                if not ads:
+                    r["msg"] = err or "no Bluetooth adaptor found"
                     return
-                i = next((j for j, a in enumerate(ads) if a["key"] == r["cur"]), 0)
-                to = ads[(i + 1) % len(ads)]
+                pref = next((a for a in ads if a["key"] == self.cfg.get("bt_adapter")), None)
+                if step == 0:
+                    to = pref or next((a for a in ads if a["key"] == r["cur"]), ads[0])
+                else:
+                    base = pref or cur or ads[0]
+                    i = ads.index(base) if base in ads else 0
+                    to = ads[(i + step) % len(ads)]
+                if len(ads) < 2 and to["key"] == r["cur"]:
+                    self.cfg["bt_adapter"] = to["key"]
+                    self.cfg_dirty = time.monotonic()
+                    r["msg"] = to["label"] + " preferred (only one adaptor)"
+                    return
+                if to["key"] == r["cur"]:
+                    self.cfg["bt_adapter"] = to["key"]
+                    self.cfg_dirty = time.monotonic()
+                    r["msg"] = to["label"] + " preferred"
+                    return
                 r["msg"] = f"switching to {to['label']}\u2026"
                 ok, msg, key = BT.switch(to["key"], BT.SPEAKER, lambda m: r.update(msg=m))
                 r["cur"], r["msg"] = key, msg
-                self.cfg["bt_adapter"] = key
-                if ok:
-                    self.cfg["bt_radio"] = {}
-                self.cfg_dirty = self.cfg_dirty or time.monotonic()
+                if ok:                          # a failed switch changes nothing
+                    self.cfg["bt_adapter"] = key
+                    self.cfg["bt_radio"] = {}    # outputs follow the adaptor you just chose
+                    self.cfg_dirty = time.monotonic()
                 self.bt["devs"] = []
                 self.bt["routed"] = ""            # same sink name on a new adaptor: route the master again
                 self.bt_status_start(True)
-                if self.aud["master"] != "auto" or self.aud["phones"] != "auto":
-                    self.aud_refresh(True)
+                self.aud_refresh(True)
+            except Exception as exc:             # a radio that vanished mid-switch must not wedge the menu
+                r["msg"] = "switch failed: " + str(exc)[:30]
             finally:
                 r["busy"], r["poll"] = False, 0.0
                 self.toast("BT " + r["msg"], 3.0)
+                p, r["pending"] = r.get("pending"), None
+                if p is not None:                # a press made while this one ran
+                    self.radio_switch(p)
         threading.Thread(target=job, daemon=True).start()
 
     def use_speaker(self, mac, name):
@@ -7584,14 +7719,14 @@ class App:
         elif k in ("enter", "space", "y"):
             yes, self.ask = k == "y" or self.ask == 1, None
             if yes:
-                self.reset_devices()
+                (self.bt_fix if self.ask_what == "fix" else self.reset_devices)()
 
     def reset_devices(self):
         """power Bluetooth off and on and reconnect the speaker (all that needs no admin rights)"""
         if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
             self.toast("Bluetooth is off while DJ runs", 3.0)
             return False
-        if self.place_busy or self.reset_busy:
+        if self.place_busy or self.reset_busy or self.fix_busy:
             self.toast("Busy: an adaptor change is running", 3.0)
             return False
         mac = self.cfg.get("bt_speaker", "")
@@ -7619,6 +7754,114 @@ class App:
 
     def reset_check(self, now):
         """(the root edition waited for its service here)"""
+
+    def bt_fix(self):
+        """0.8.7: the Bluetooth audio repair, also in the Cleanup app: BlueALSA off (it grabs the
+        A2DP transport and WirePlumber never makes a sink), every paired device unblocked,
+        WirePlumber restarted, then the chosen output and the speaker reconnect are applied again."""
+        if self.fix_busy or self.place_busy or self.reset_busy:
+            self.toast("Busy: an adaptor change is running", 3.0)
+            return False
+        if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
+            self.toast("Bluetooth is off while DJ runs", 3.0)
+            return False
+        self.fix_busy = True
+        self.toast("Fixing Bluetooth audio\u2026", 5.0)
+        run = self.bt_run or subprocess.run
+
+        def job():
+            said = []
+            try:
+                # No password is ever handled: sudo only runs if it needs none (a terminal prompt
+                # would hang the app). The rest of the repair needs no admin rights.
+                r = run(["sudo", "-n", "systemctl", "stop", "bluealsa", "bluealsa-aplay"],
+                        capture_output=True, text=True, timeout=60)
+                out = ((getattr(r, "stderr", "") or "") + "\n" + (getattr(r, "stdout", "") or "")).strip()
+                if r.returncode == 0:
+                    said.append("BlueALSA off")
+                elif "password" in out.lower() or "terminal is required" in out.lower():
+                    said.append("BlueALSA: password")
+                    if self.pw is None:          # the dialog opens over the menu
+                        self.pw = {"buf": "", "msg": "", "busy": False}
+                else:
+                    said.append("BlueALSA: " + (out.splitlines()[-1][:24] if out else "failed"))
+                n = 0
+                objs, _err = BT.bluez()
+                for path, ifs in objs.items():
+                    p = ifs.get(BT.DEVICE_IF) or {}
+                    if p.get("Paired") and p.get("Blocked") and bt_set(run, path, "Blocked", False):
+                        n += 1
+                said.append(f"{n} unblocked")
+                r = run(["systemctl", "--user", "restart", "wireplumber"], capture_output=True, text=True,
+                        timeout=30)
+                said.append("WirePlumber restarted" if r.returncode == 0 else "WirePlumber failed")
+                objs, _err = BT.bluez()          # a radio BlueZ left powered off is powered again
+                on = sum(1 for a in BT.adapters(objs)
+                         if not a["powered"] and bt_set(run, a["path"], "Powered", True, BT.ADAPTER_IF))
+                if on:
+                    said.append(f"{on} radio on")
+                self.radio["list"], self.radio["poll"] = None, 0.0    # the menu reads them again
+                names = {v[3:] for v in (self.aud["master"], self.aud["phones"]) if v.startswith("bt:")}
+                if names and bt_reconnect(sorted(names), run=run):
+                    said.append("speaker reconnected")
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                said.append("failed: " + str(exc)[:24])
+            finally:
+                self.fix_busy = False
+                self.bt["routed"], self.bt["prev"] = "", ""
+                self.bt_born, self.bt_next = None, 3.0       # reconnect the speaker soon
+                self.aud_due = time.monotonic() + 5.0        # and put the master back on its output
+                self.bt_status_start(True)
+                self.toast("BT fix: " + ", ".join(said)[:60], 6.0)
+        threading.Thread(target=job, daemon=True).start()
+        return True
+
+    def pw_key(self, k):
+        """0.8.13: the masked sudo password for the BlueALSA stop. It goes to sudo's stdin only."""
+        p = self.pw
+        if p is None or p["busy"]:
+            return
+        if k in ("esc", "tab"):
+            self.pw = None
+            self.toast("BlueALSA skipped", 2.0)
+        elif k == "backspace":
+            p["buf"], p["msg"] = p["buf"][:-1], ""
+        elif k in ("enter", "kpenter"):
+            if not p["buf"]:
+                p["msg"] = "password required"
+                return
+            pw, p["buf"], p["busy"] = p["buf"], "", True
+            self.bt_fix_root(pw)
+        elif k in CHARS and len(p["buf"]) < 64:
+            p["buf"] += CHARS[k]["leftshift" in self.down or "rightshift" in self.down]
+            p["msg"] = ""
+
+    def bt_fix_root(self, password):
+        """0.8.13: stop BlueALSA with the password just typed, then restart the sound service again"""
+        def job():
+            p = self.pw
+            try:
+                r = subprocess.run(["sudo", "-S", "-p", "", "systemctl", "stop", "bluealsa", "bluealsa-aplay"],
+                                   input=password + "\n", capture_output=True, text=True, timeout=60)
+                out = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()
+                if r.returncode != 0:
+                    wrong = any(s in out.lower() for s in ("incorrect password", "sorry, try again",
+                                                          "no password was provided"))
+                    if p is not None:
+                        p.update(buf="", busy=False,
+                                 msg="wrong password" if wrong else (out.splitlines()[-1][:32] if out else "failed"))
+                    return
+                self.pw = None
+                subprocess.run(["systemctl", "--user", "restart", "wireplumber"], capture_output=True, timeout=30)
+                self.bt["routed"], self.bt["prev"] = "", ""
+                self.bt_born, self.bt_next = None, 3.0
+                self.aud_due = time.monotonic() + 5.0
+                self.bt_status_start(True)
+                self.toast("BlueALSA off: Bluetooth audio repaired", 3.0)
+            except (OSError, subprocess.SubprocessError) as exc:
+                if p is not None:
+                    p.update(buf="", busy=False, msg=str(exc)[:32])
+        threading.Thread(target=job, daemon=True).start()
 
     def fault_check(self, now):
         """0.3.111, once a second: act on a sound fault that does not clear by itself"""
@@ -9297,7 +9540,8 @@ class App:
             self.mode = "lib"
             self.list_dir()
         elif k == "esc":
-            self.mode, self.menu_i, self.menu = "menu", 0, MENU
+            self.mode, self.menu = "menu", MENU
+            self.menu_i = max(0, min(self.menu_mem.get(id(MENU), 0), len(MENU) - 1))   # 0.8.7: where you left
             self.btv_refresh()
 
     def search_tick(self, k, t0, now, dt):
@@ -9580,10 +9824,214 @@ class App:
         self.list_dir()
         self.sel = next((i for i, e in enumerate(self.entries) if e[0] == old), 0)
 
+    def menu_go(self, menu, i=0):
+        """open a menu at its remembered row (0.8.7), keeping this one's row"""
+        self.menu_mem[id(self.menu)] = self.menu_i
+        n = self.menu_mem.get(id(menu), i)
+        self.menu, self.menu_i = menu, max(0, min(n, len(menu) - 1))
+
+    def picker_open(self, labels, label, get, set_):
+        """0.8.11: every choice of one setting in a scrolling list (one list object, reused)"""
+        self.pick_menu[:] = list(labels)
+        self.pick = {"label": label, "get": get, "set": set_}
+        try:
+            cur = int(get())
+        except (TypeError, ValueError):
+            cur = 0
+        self.menu_mem[id(self.pick_menu)] = cur % len(self.pick_menu)
+        self.menu_go(self.pick_menu, cur % len(self.pick_menu))
+
+    def pick_item(self, m, k, labels, get, set_):
+        """0.8.11: enter shows every choice; z/c steps one (the old way stays for a quick nudge)"""
+        try:
+            cur = int(get())
+        except (TypeError, ValueError):
+            cur = 0
+        if k in ("enter", "space"):
+            self.picker_open(labels, m, get, set_)
+        else:
+            set_((cur + (-1 if k in ("left", "z") else 1)) % len(labels))
+            self.cfg_dirty = time.monotonic()
+
+    def picker_key(self, k):
+        """the picker: f/x scroll, enter applies once, esc cancels"""
+        p = self.pick or {}
+        if k in ("esc", "tab", "backspace"):
+            self.menu_back(p.get("label", "Colours"))
+        elif k in ("left", "right", "z", "c"):
+            self.menu_i = (self.menu_i + (-1 if k in ("left", "z") else 1)) % len(self.menu)
+        elif k in ("enter", "space"):
+            p["set"](self.menu_i)
+            self.cfg_dirty = time.monotonic()
+            self.menu_back(p.get("label", "Colours"))
+
+    def pick_spec(self, m):
+        """0.8.11: (labels, get index, set index) for a list-valued row, else None.
+        One table for every menu, so all of them open the same scrolling list."""
+        def ci(key, n, d=0):
+            try:
+                return int(self.cfg.get(key, d)) % n
+            except (TypeError, ValueError):
+                return d
+
+        if m == "Tempo range":
+            return [f"\u00b1{x}%" for x in RANGES], lambda: self.range_i, lambda i: setattr(self, "range_i", i)
+        if m == "Pitch step":
+            return [f"{x:g}%" for x in PITCH_STEPS], lambda: self.pstep_i, lambda i: setattr(self, "pstep_i", i)
+        if m == "RB cue source":
+            return list(RB_CUE_MODES), lambda: RB_CUE_MODES.index(self.rb_mode), \
+                lambda i: setattr(self, "rb_mode", RB_CUE_MODES[i])
+        if m == "RB cue priority":
+            return list(RB_PRIORITIES), lambda: RB_PRIORITIES.index(self.rb_priority), \
+                lambda i: setattr(self, "rb_priority", RB_PRIORITIES[i])
+        if m == "Split cue":
+            if self.eng.master_bt:
+                return None
+            return list(SPLIT_LABELS), lambda: self.eng.split, lambda i: setattr(self.eng, "split", i)
+        if m == "Phones cue":
+            labels = [" + ".join(n for n, f in zip(("A", "B", "Master"), s) if f) or "Off"
+                      for s in self.CUE_SETS]
+            cur = (int(bool(self.decks[0].pfl)), int(bool(self.decks[1].pfl)), int(bool(MIX.cue_mst)))
+
+            def set_cue(i):
+                a, b, mm = self.CUE_SETS[i]
+                self.decks[0].pfl, self.decks[1].pfl, MIX.cue_mst = bool(a), bool(b), mm
+            return labels, lambda: self.CUE_SETS.index(cur) if cur in self.CUE_SETS else 0, set_cue
+        if m == "Controller sound":
+            def set_cs(i):
+                v = CL_SOUND[i]
+                self.cfg["ctl_sound"] = v
+                self.cfg_dirty = time.monotonic()
+                self.ctl.sound_set(v)
+                self.toast({"auto": "Sound goes to the controller when it is plugged in",
+                            "manual": "Controller outputs in Audio outputs; nothing switches",
+                            "off": "Sound stays on the Cardputer"}[v], 2.5)
+            cur = self.ctl.sound()
+            return list(CL_SOUND), lambda: CL_SOUND.index(cur) if cur in CL_SOUND else 0, set_cs
+        if m in FXB_ITEMS:
+            j = FXB_ITEMS.index(m)
+
+            def set_fx(i, j=j):
+                self.fx_buttons[j] = i + 1
+                self.cfg["fx_btn"] = list(self.fx_buttons)
+                self.cfg_dirty = time.monotonic()
+            return list(FX_NAMES[1:]), lambda: self.fx_buttons[j] - 1, set_fx
+        if m == "BT buffer":
+            def set_btb(i):
+                self.btbuf = i
+                self.btbuf_apply()
+                self.toast("BT buffer: restart the device to apply", 2.0)
+            return list(BT_BUF_LABELS), lambda: self.btbuf, set_btb
+        if m == "Record start":
+            def set_rs(i):
+                self.rec_start_i = i
+                self.cfg["rec_start"] = i
+                self.cfg_dirty = time.monotonic()
+                self.toast("Record start: " + REC_STARTS[i], 1.8)
+            return list(REC_STARTS), lambda: self.rec_start_i, set_rs
+        if m == "Speaker":
+            names = list(SPEAKERS)
+
+            def set_spk(i):
+                self.cfg["speaker"] = names[i]
+                self.speaker_apply()
+                self.comp_apply()
+                self.save_cfg()
+            return names, lambda: names.index(self.cfg["speaker"]) if self.cfg["speaker"] in names else 0, set_spk
+        if m == "Compressor":
+            names = list(COMP_PRESETS) + (["Custom"] if "comp_set" in self.cfg else [])
+
+            def set_comp(i):
+                self.cfg["comp"] = names[i]
+                self.comp_apply()
+                self.save_cfg()
+            return names, lambda: names.index(self.cfg["comp"]) if self.cfg["comp"] in names else 0, set_comp
+        if m == "Safe buffer":
+            names = list(BUFFERS)
+
+            def set_sb(i):
+                self.cfg["buffer"] = names[i]
+                self.cfg["buffer_user"] = True
+                self.cfg.pop("buffer_auto", None)
+                if not self.eng.set_buffer(BUFFERS[names[i]]):
+                    self.toast("Smaller buffer from the next start", 2.5)
+                self.comp_apply()
+                self.save_cfg()
+            return names, lambda: names.index(self.cfg["buffer"]) if self.cfg["buffer"] in names else 0, set_sb
+        if m == "BT codec":
+            b = self.btc
+            if self.btc_busy or not isinstance(b, tuple) or not b[2]:
+                return None
+            ch = list(b[2])
+            return [c[1] for c in ch], lambda: next((n for n, c in enumerate(ch) if c[0] == b[1]), 0), \
+                lambda i: (self.toast(f"Codec {ch[i][1]}: the speaker reconnects", 2.5), self.btc_refresh(ch[i][0]))
+        if m in HDMI_MODES:
+            def set_hm(i):
+                self.hdmi_mode = HDMI_MODES[i]
+                self.save_cfg()
+                self.toast(f"HDMI {self.hdmi_mode} saved - next launch", 2.5)
+            return list(HDMI_MODES), lambda: HDMI_MODES.index(self.hdmi_mode), set_hm
+        if m in ("Master", "Phones"):
+            f = m.lower()
+            know = ["bt:" + bt_norm(self.cfg.get("bt_speaker_name"))] if self.cfg.get("bt_speaker_name") else []
+            labels = list(dict.fromkeys(([] if f == "master" else ["off"]) + [d["key"] for d in self.aud_devs]
+                                       + know))
+
+            def set_out(i, f=f, labels=labels):
+                new = labels[i]
+                other = "phones" if f == "master" else "master"
+                self.aud[f] = new
+                if own_clash(new, self.aud[other]):
+                    self.aud[other] = new
+                    self.aud_msg = "Same output: no separate cue"
+                self.aud_due, self.place_msg_t = time.monotonic() + 0.8, -99.0
+            return labels, lambda: labels.index(self.aud[f]) if self.aud[f] in labels else 0, set_out
+        if m in ("Master adaptor", "Phones adaptor"):
+            f = m.split()[0].lower()
+            cur = self.place_of(f)
+
+            def set_rad(i, f=f):
+                want = PLACE_CHOICES[i]
+                self.cfg["bt_radio"] = dict(self.cfg.get("bt_radio", {}), **{f: want})
+                self.save_cfg()
+                self.aud_msg = ""
+                if self.aud[f].startswith("bt:"):
+                    self.place_due = dict(self.place_due or {}, **{f: (time.monotonic() + 1.0, False)})
+                else:
+                    self.aud_msg = "Used when " + f.title() + " is a Bluetooth output"
+            return [PLACE_LABELS[x] for x in PLACE_CHOICES], \
+                lambda: PLACE_CHOICES.index(cur) if cur in PLACE_CHOICES else 0, set_rad
+        if m == "Colours":
+            def set_sch(i):
+                self.cols[self.view] = i
+                self.set_colours()
+                self.bg = self.make_bg()
+            return [s[0] for s in SCHEMES[0]], lambda: self.cols[self.view], set_sch
+        if m in COLOUR_ITEMS:
+            key = COLOUR_ITEMS[m]
+
+            def set_col(i, key=key):
+                self.cfg[key] = i
+                self.set_colours()
+                self.bg = self.make_bg()
+            return [n for n, _ in COLOUR_CHOICES], lambda: ci(key, len(COLOUR_CHOICES)), set_col
+        if m == "Waveform colours":
+            def set_wave(i):
+                self.wpal = i
+                set_wave_pal(i)
+                self.set_wave_cols()
+                for d in self.decks:
+                    if d.ov is not None:
+                        d.ov = self.colour_ov(d.ov[2])
+            return [p[0] for p in WAVE_PALS], lambda: self.wpal, set_wave
+        return None
+
     def menu_back(self, name):
         """to the menu that holds the entry `name`, with it selected"""
+        self.menu_mem[id(self.menu)] = self.menu_i
         g = next((g for g in GROUPS.values() if name in g), MENU)
         self.menu, self.menu_i = g, g.index(name)
+        self.menu_mem[id(g)] = self.menu_i
 
     def help_key(self, k):
         """0.3.104: up/down select, left/right page, esc back to the menu; other keys do nothing"""
@@ -10218,6 +10666,9 @@ class App:
         if self.ask is not None:
             self.ask_key(k)
             return
+        if self.pw is not None:                 # 0.8.13: the admin password dialog owns the keys
+            self.pw_key(k)
+            return
         if self.scan is not None:
             self.scan_key(k)
             return
@@ -10231,6 +10682,10 @@ class App:
             self.menu_i = (self.menu_i - 1) % len(self.menu)
         elif k in ("down", "x"):
             self.menu_i = (self.menu_i + 1) % len(self.menu)
+        elif k in ("enter", "space", "left", "right", "z", "c") and \
+                self.pick_spec(self.menu[self.menu_i]) is not None:
+            m = self.menu[self.menu_i]                 # 0.8.11: every list row opens the same picker
+            self.pick_item(m, k, *self.pick_spec(m))
         elif k in ("esc", "tab", "backspace") and self.menu is NETMENU:
             self.menu_back("Network")
         elif k in ("esc", "tab", "backspace") and self.menu is BTMENU:
@@ -10241,7 +10696,11 @@ class App:
             self.menu_back(menu_group(self.menu))
         elif k in ("esc", "tab", "backspace") and self.menu is AUDMENU:
             self.menu_back("Audio outputs")
+        elif self.menu is self.pick_menu and k in (
+                "esc", "tab", "backspace", "left", "right", "z", "c", "enter", "space"):
+            self.picker_key(k)
         elif k in ("esc", "tab"):
+            self.menu_mem[id(self.menu)] = self.menu_i      # 0.8.7: reopen where you left
             self.mode = "mix"
         elif self.menu is NETMENU and k in ("enter", "space", "left", "right", "z", "c"):
             self.net_menu_key(self.menu[self.menu_i], k)
@@ -10254,7 +10713,7 @@ class App:
         elif k in ("enter", "space", "left", "right", "z", "c"):
             m = self.menu[self.menu_i]
             if m in GROUPS:
-                self.menu, self.menu_i = GROUPS[m], 0
+                self.menu_go(GROUPS[m])
                 if m == "Bluetooth":
                     self.btc = None
                     self.btc_refresh()
@@ -10273,18 +10732,19 @@ class App:
             elif m in AUDIO_ITEMS:
                 self.audio_menu_key(m, k)
             elif m == "Network":
-                self.menu, self.menu_i = NETMENU, 0
+                self.menu_go(NETMENU)
             elif m == "Bluetooth audio":
-                self.menu, self.menu_i = BTMENU, 0
+                self.menu_go(BTMENU)
                 self.bt_status_start(True)
                 if self.bt_on and not (self.bt["status"] or {}).get("sink") and not self.bt["routed"]:
                     self.bt_scan_start()        # 0.3.162: look for speakers as soon as the page opens (not beside a playing speaker)
             elif m == "HDMI output":
-                self.menu, self.menu_i = HDMI_MENU, HDMI_MODES.index(self.hdmi_mode)
+                self.menu_go(HDMI_MENU, HDMI_MODES.index(self.hdmi_mode))
             elif m == "Audio outputs":
-                self.menu, self.menu_i = AUDMENU, 0
+                self.menu_go(AUDMENU)
                 self.aud_refresh()
             elif m == "Resume":
+                self.menu_mem[id(self.menu)] = self.menu_i
                 self.mode = "mix"
             elif m == "Controller sound":            # 0.3.190
                 cur = self.ctl.sound()
@@ -10312,11 +10772,14 @@ class App:
                 self.btbuf = (self.btbuf + (-1 if k in ("left", "z") else 1)) % len(BT_BUF_LABELS)
                 self.btbuf_apply()
                 self.toast("BT buffer: restart the device to apply", 2.0)
-            elif m == "BT adaptor":
+            elif m in ("Internal BT", "USB BT"):
+                kind = "internal" if m == "Internal BT" else "usb"
                 if k in ("enter", "space"):
-                    self.radio_switch()
+                    self.radio_toggle(kind, prefer=True)   # 0.8.7: use it (on if needed)
+                elif k in ("left", "right", "z", "c"):
+                    self.radio_toggle(kind)                 # on / off
                 else:
-                    self.radio["msg"] = "press enter to switch"
+                    self.radio["msg"] = "enter: use it  z/c: on/off"
             elif m in RADIOS:
                 key, dflt = RADIOS[m]
                 name, kind = m.replace(" while DJ", ""), key[:-4]
@@ -10352,7 +10815,7 @@ class App:
             elif m == "Quantize":
                 self.quant = not self.quant
             elif m == "Recording":
-                self.menu, self.menu_i = GROUPS["Recording"], 0
+                self.menu_go(GROUPS["Recording"])
             elif m == "Record start":
                 step = -1 if k in ("left", "z") else 1
                 self.rec_start_i = (self.rec_start_i + step) % len(REC_STARTS)
@@ -10363,8 +10826,8 @@ class App:
                 self.rec_toggle()                    # no held-key action; left/right ignored
             elif m == "Record video" and k in ("enter", "space"):
                 self.vid_toggle()
-            elif m == "Reset devices" and k in ("enter", "space"):
-                self.ask = 0
+            elif m in ("Reset devices", "Fix BT audio") and k in ("enter", "space"):
+                self.ask_what, self.ask = ("fix" if m == "Fix BT audio" else "reset"), 0
             elif m == "RB cue source":
                 i = RB_CUE_MODES.index(self.rb_mode)
                 self.rb_mode = RB_CUE_MODES[(i + 1) % len(RB_CUE_MODES)]
@@ -10377,29 +10840,10 @@ class App:
                 self.pstep_i = (self.pstep_i + (-1 if k in ("left", "z") else 1)) % len(PITCH_STEPS)
             elif m == "Waveform zoom":
                 self.zoom = (self.zoom + 1) % len(ZOOMS)
-            elif m == "Look":
-                self.look = (self.look + (-1 if k in ("left", "z") else 1)) % len(LOOKS)
-                self.set_colours()
-                self.bg = self.make_bg()
-                for d in self.decks:
-                    if d.ov is not None:
-                        d.ov = self.colour_ov(d.ov[2])
             elif m == "View":
                 self.view = (self.view + (-1 if k in ("left", "z") else 1)) % len(VIEWS)
                 self.set_colours()
                 self.bg = self.make_bg()
-            elif m == "Colours":
-                v = self.view
-                self.cols[v] = (self.cols[v] + (-1 if k in ("left", "z") else 1)) % len(SCHEMES[v])
-                self.set_colours()
-                self.bg = self.make_bg()
-            elif m == "Waveform colours":
-                self.wpal = (self.wpal + (-1 if k in ("left", "z") else 1)) % len(WAVE_PALS)
-                set_wave_pal(self.wpal)
-                self.set_wave_cols()
-                for d in self.decks:                   # recolour the loaded overviews from their band maps
-                    if d.ov is not None:
-                        d.ov = self.colour_ov(d.ov[2])
             elif m == "Analyse all":
                 if self.jobs.bulk_on:
                     self.jobs.bulk_stop()
@@ -10937,12 +11381,12 @@ class App:
     bt_run = None                                        # tests put a fake runner here
     place_off, place_msg_t = frozenset(), -99.0          # 0.3.156: not enforced after a move back
     pin_lock = threading.Lock()
-    scan_busy, reset_busy = False, False
+    scan_busy, reset_busy, fix_busy = False, False, False
 
     def bt_working(self):
         """a menu action, scan or reset that must not overlap an adaptor change"""
         job = self.bt["job"]
-        return bool(job and not job["done"]) or self.scan_busy or self.reset_busy
+        return bool(job and not job["done"]) or self.scan_busy or self.reset_busy or self.fix_busy
 
     def bt_unpin(self, run=subprocess.run):
         """quit: a radio choice blocks the other adaptor only while ZeroJ runs"""
@@ -10954,7 +11398,27 @@ class App:
             bt_place(name, "auto", run, connect=False)
 
     def place_of(self, f):
-        return "auto"                   # 0.3.161: one radio setting less; a speaker stays on whichever it connects on
+        """the radio an output was set to (0.8.7), else the preferred adaptor's, else Auto"""
+        v = self.cfg.get("bt_radio", {}).get(f)
+        if v in ("adaptor", "builtin"):
+            return v
+        key = self.cfg.get("bt_adapter") or ""
+        if key.startswith("usb"):
+            return "adaptor"
+        if key.startswith("internal"):
+            return "builtin"
+        return "auto"
+
+    def place_put(self, name, want, run, connect=True):
+        """bt_place, but a missing or dead radio falls back to the other one for this try;
+        the saved choice is not changed, so the preferred one is used again when it is back"""
+        ok, msg = bt_place(name, want, run, connect=connect)
+        if not ok and want != "auto" and (msg.endswith("adaptor not found") or "power on" in msg):
+            other = "builtin" if want == "adaptor" else "adaptor"
+            ok2, msg2 = bt_place(name, other, run, connect=connect)
+            if ok2 or not msg2.endswith("adaptor not found"):
+                return ok2, msg2 + " (" + PLACE_LABELS[want] + " unavailable)"
+        return ok, msg
 
     def place_wants(self):
         """[(device name, radio)] to enforce; one speaker chosen twice follows Master"""
@@ -11000,12 +11464,12 @@ class App:
                 mine = bt_macs(name, run)
                 if pair:
                     self.bt_held = self.bt_held - mine           # only this one is wanted again
-                ok, msg = bt_place(name, want, run, connect=pair or not any(m in self.bt_held for m in mine))
+                ok, msg = self.place_put(name, want, run, connect=pair or not any(m in self.bt_held for m in mine))
                 if msg == "unpaired" and pair:
                     self.aud_msg = "Pairing: put it in pairing mode now (45 s)"
                     ok, msg = bt_pair_on(name, want, run)
                     if ok:
-                        ok, msg = bt_place(name, want, run)
+                        ok, msg = self.place_put(name, want, run)
                 if msg == "unpaired":
                     msg = "Not paired there: pairing mode, then enter"
                 if msg == BT_BACK:
@@ -11018,11 +11482,14 @@ class App:
         threading.Thread(target=job, daemon=True).start()
 
     def place_release(self, mac):
-        """a device connected from the Bluetooth menu: its adaptor choice goes back to Auto"""
+        """a device connected from the Bluetooth menu: its adaptor choice goes back to the preferred one"""
         name = bt_norm(next((d["name"] for d in self.bt["devs"] if d["mac"] == mac), ""))
         hit = [f for f in ("master", "phones") if self.aud[f] == "bt:" + name and self.place_of(f) != "auto"]
         if hit:
-            self.cfg["bt_radio"] = dict(self.cfg.get("bt_radio", {}), **{f: "auto" for f in hit})
+            rd = dict(self.cfg.get("bt_radio", {}))
+            for f in hit:
+                rd.pop(f, None)
+            self.cfg["bt_radio"] = rd
             self.cfg_dirty = time.monotonic()
         return bool(hit)
 
@@ -11047,7 +11514,7 @@ class App:
             try:
                 for name, want in wants:               # 0.3.154: stay on the chosen radio
                     if name not in self.place_off:
-                        bt_place(name, want, connect=False)
+                        self.place_put(name, want, subprocess.run, connect=False)
                 freed = {n for n in old if bt_place(n, "auto", connect=False)[0]}
                 with self.pin_lock:                    # merged: the menu may have added one meanwhile
                     cur = set(self.cfg.get("bt_pinned", []))
@@ -11083,6 +11550,23 @@ class App:
         except OSError:
             self.usb_seen = 0
 
+    def aud_migrate(self):
+        """0.8.7: outputs are explicit now. An old Auto is resolved once to the output in use and saved."""
+        did = False
+        if self.aud["master"] == "auto":
+            v = default_sink() or ""
+            if "bluez" in v.lower():                # a Bluetooth sink is known by the speaker's name
+                name = bt_norm(self.cfg.get("bt_speaker_name") or "")
+                v = "bt:" + name if name else ""
+            v = v or BT.builtin_sink()
+            if v:
+                self.aud["master"], did = v, True
+        if self.aud["phones"] == "auto":
+            self.aud["phones"] = sinks()[1] or "off"   # the USB card, else no separate cue
+            did = True
+        if did:
+            self.cfg_dirty = time.monotonic()
+
     def aud_tick(self, now):
         """once a second: a change waits ~1 s (so stepping through the list doesn't hop the sound around);
         a chosen output is re-checked every 10 s (a speaker that comes back gets the master again)"""
@@ -11106,8 +11590,13 @@ class App:
             self.menu_back("Audio outputs")
         elif m in ("Master", "Phones"):
             f = m.lower()
-            keys = (["auto"] if f == "master" else ["auto", "off"]) + [d["key"] for d in self.aud_devs]
+            know = ["bt:" + bt_norm(self.cfg.get("bt_speaker_name"))] if self.cfg.get("bt_speaker_name") else []
+            keys = list(dict.fromkeys(([] if f == "master" else ["off"]) + [d["key"] for d in self.aud_devs]
+                                     + know))                          # 0.8.7: no Auto; a known speaker too
             cur = self.aud[f]
+            if not keys:
+                self.aud_msg = "No outputs found yet"
+                return
             other_f = "phones" if f == "master" else "master"
             other = self.aud[other_f]
             if cur not in keys:
@@ -11128,7 +11617,9 @@ class App:
                 self.place_due = {k: v for k, v in (self.place_due or {}).items() if k != f} or None
                 self.place_start(f, True)
             else:
-                want = PLACES[(PLACES.index(self.place_of(f)) + step) % len(PLACES)]
+                cur = self.place_of(f)
+                want = (PLACE_CHOICES[(PLACE_CHOICES.index(cur) + step) % len(PLACE_CHOICES)]
+                        if cur in PLACE_CHOICES else PLACE_CHOICES[0 if step > 0 else 1])
                 self.cfg["bt_radio"] = dict(self.cfg.get("bt_radio", {}), **{f: want})
                 self.save_cfg()
                 self.aud_msg = ""
@@ -11465,6 +11956,16 @@ class App:
             b["i"] = (b["i"] + 1) % len(rows) if rows else 0
         elif k in ("esc", "tab", "backspace", "left"):
             self.bt_close_ui()
+        elif rows and k == "p":                   # 0.8.7: toggle the preferred speaker
+            d = rows[b["i"]]
+            b["sel"] = d["mac"]
+            if (BT.SPEAKER or "").upper() == d["mac"].upper():
+                self.use_speaker("", "")
+                b["msg"] = "Preferred speaker cleared"
+            else:
+                self.use_speaker(d["mac"], d["name"])
+                b["msg"] = "Preferred: " + (d["name"] or d["mac"])
+            self.bt_devices_refresh(keep_msg=True)
         elif rows and k in ("enter", "space", "right", "c", "z"):
             d = rows[b["i"]]
             b["sel"] = d["mac"]
@@ -11544,17 +12045,17 @@ class App:
                 ok, err = False, "unknown action"
             if ok and what in ("connect", "pair"):
                 i = BT.info(mac)
-                if i["audio"]:                          # this is the speaker from now on
+                if i["audio"] and not BT.SPEAKER:        # first speaker: preferred; p toggles it later
                     self.use_speaker(mac, i["name"])
-                    if what == "connect" and not self.bt_on:
-                        self.bt_on = True
+                if i["audio"] and what == "connect" and not self.bt_on:
+                    self.bt_on = True
             elif ok and what == "forget" and mac == BT.SPEAKER and not BT.info(mac)["paired"]:
                 self.use_speaker("", "")
             freed = ok and what in ("connect", "pair") and self.place_release(mac)
             job["ok"], job["err"], job["done"] = ok, err, True
             b["msg"] = (f"{what.title()} OK" if ok else (err or f"{what} failed"))
             if freed:
-                b["msg"] += ": adaptor set to Auto"
+                b["msg"] += ": adaptor back to the preferred one"
             try:
                 self.bt_devices_refresh(keep_msg=True)
                 self.bt_status_start(True)          # a new connection may bring up an A2DP sink
@@ -12085,23 +12586,25 @@ class App:
         if self.menu is AUDMENU:
             if m in ("Master", "Phones"):
                 key = self.aud[m.lower()]
-                v = "Auto (USB)" if m == "Phones" and key == "auto" else self.aud_name(key, full)
+                v = self.aud_name(key, full)
                 if key not in ("auto", "off") and self.aud_devs and not self.aud_dev(key):
                     v += " (gone)"
                 return v
             if m in ("Master adaptor", "Phones adaptor"):
                 f = m.split()[0].lower()
-                return PLACE_LABELS[self.place_of(f)] if self.aud[f].startswith("bt:") or \
-                    self.place_of(f) != "auto" else "-"
+                v = self.place_of(f)
+                if v == "auto":
+                    return "-"
+                return PLACE_LABELS[v] + ("" if self.cfg.get("bt_radio", {}).get(f) in PLACE_CHOICES
+                                         else " (pref)")
             if m == "Rename":
                 return self.aud_name(self.aud_devs[self.aud_ren % len(self.aud_devs)]["key"], full) \
                     if self.aud_devs else "-"
             if m == "Refresh":
                 return "reading\u2026" if self.aud_busy else f"{len(self.aud_devs)} outputs"
             return ""
-        if m == "BT adaptor":
-            self.radio_poll()
-            return self.radio_label()
+        if m in ("Internal BT", "USB BT"):
+            return self.radio_power("internal" if m == "Internal BT" else "usb")
         if m in RADIOS:
             if self.radio_ok is None:
                 return "\u2026"
@@ -12139,6 +12642,8 @@ class App:
                 elapsed = self.rec.status()[1]
                 return f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
             return f"SAVING {self.vid.save_percent()}%" if self.vid.saving else "OFF"
+        if m == "Fix BT audio":
+            return "running\u2026" if self.fix_busy else ""
         if m == "Reset devices":
             return ""
         if m == "RB cue source":
@@ -12182,12 +12687,23 @@ class App:
             return BT_BUF_LABELS[self.btbuf]
         if m == "Auto mix":
             return self.cfg["automix"][self.cfg["automix_i"]]["name"]
+        if self.menu is self.pick_menu:
+            try:
+                cur = int((self.pick or {}).get("get", lambda: 0)())
+            except (TypeError, ValueError):
+                cur = 0
+            return "now" if m == self.menu[cur % len(self.menu)] else ""
+        if m in COLOUR_ITEMS:
+            try:
+                i = int(self.cfg.get(COLOUR_ITEMS[m], 0))
+            except (TypeError, ValueError):
+                i = 0
+            return COLOUR_CHOICES[i % len(COLOUR_CHOICES)][0]
         return {"Split cue": SPLIT_LABELS[self.eng.split_eff],
                 "Quantize": "On" if self.quant else "Off",
                 "Tempo range": f"\u00b1{RANGES[self.range_i]}%",
                 "Pitch step": f"{PITCH_STEPS[self.pstep_i]:g}%",
                 "Waveform zoom": f"{ZOOMS[self.zoom]} px/s",
-                "Look": LOOKS[self.look],
                 "View": VIEWS[self.view],
                 "Colours": SCHEMES[self.view][self.cols[self.view]][0],
                 "Waveform colours": WAVE_PALS[self.wpal][0]}.get(m, "")
@@ -12265,7 +12781,14 @@ class App:
             self.bg_text(dr, (cx - dr.textlength(s, font=f) / 2, self.GY + 2), s, f, col)
 
     def set_colours(self):
-        set_look(self.look, SCHEMES[self.view][self.cols[self.view]])
+        def pick(key):
+            try:
+                i = int(self.cfg.get(key, 0))
+            except (TypeError, ValueError):
+                i = 0
+            return COLOUR_CHOICES[i % len(COLOUR_CHOICES)][1]
+        set_look(self.look, SCHEMES[self.view][self.cols[self.view]],
+                 extra={"artist": pick("artist_c"), "track": pick("track_c"), "cdj": pick("cdj_c")})
 
     def make_bg(self):
         b = self.make_bg_plain()
@@ -13305,8 +13828,8 @@ class App:
         left = (d.n - d.heard()) / SR               # 0.3.36: the BPM moved to the tempo LCD, next to the pitch
         rt = f"-{mmssf(left)}"
         x2 = W - 2 - seg_width(rt, 9)
-        if clock:
-            clock_text(dr, x2, y, rt, HDR_RED if left < 30 else HDR_C)
+        if clock:                              # 0.8.7: the time left is CDJ display, not the track name
+            clock_text(dr, x2, y, rt, SEG_RED if left < 30 else SEG_ON)
         # 0.3.62: the title on a 5x7 dot-matrix LCD strip, "TITLE / ARTIST"
         title = (d.title + (f" / {d.artist}" if d.artist else "")).upper()
         right = ind_r if di == 1 else x2
@@ -14003,8 +14526,11 @@ class App:
     def draw_ask(self, dr):
         """0.3.97 the confirm dialog over the menu"""
         dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
-        for y, t, c in ((46, "RESET DEVICES?", SEL_TXT), (63, "Bluetooth restarts: sound drops.", TXT),
-                        (79, "The speaker is connected again.", TXT)):
+        fix = getattr(self, "ask_what", "reset") == "fix"
+        rows = ((46, "FIX BT AUDIO?" if fix else "RESET DEVICES?", SEL_TXT),
+                (63, "BlueALSA off, radios unblocked." if fix else "Bluetooth restarts: sound drops.", TXT),
+                (79, "WirePlumber restarts: sound drops." if fix else "The speaker is connected again.", TXT))
+        for y, t, c in rows:
             dr.text(((W - dr.textlength(t, font=F9B)) / 2, y), t, font=F9B, fill=c)
         for i, t in enumerate(("NO", "YES")):
             bx = 90 + i * 90
@@ -14013,6 +14539,21 @@ class App:
                          outline=SEL_TXT if on else DIM)
             dr.text((bx + 25 - dr.textlength(t, font=F10B) / 2, 101), t, font=F10B,
                     fill=SEL_TXT if on else DIM)
+
+    def draw_pw(self, dr):
+        """0.8.13: the masked sudo password dialog over the menu"""
+        p = self.pw
+        dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
+        for y, t, c in ((46, "ADMIN PASSWORD", SEL_TXT),
+                        (63, "For BlueALSA, the Bluetooth audio service.", TXT),
+                        (79, "It goes only to sudo's input, never saved.", TXT)):
+            dr.text(((W - dr.textlength(t, font=F9B)) / 2, y), t, font=F9B, fill=c)
+        dr.rectangle((58, 94, W - 59, 114), fill=BG, outline=CUE_COL)
+        s = "*" * len(p["buf"]) + ("_" if int(time.monotonic() * 2) % 2 else " ")
+        dr.text((64, 97), s[-30:], font=F10B, fill=SEL_TXT)
+        msg = p["msg"] or ("checking\u2026" if p["busy"] else "enter: stop it   esc: skip")
+        dr.text(((W - dr.textlength(msg, font=F9)) / 2, 118), msg, font=F9,
+                fill=BAD_C if p["msg"] else DIM)
 
     def draw_save_banner(self, dr):
         """0.3.101: a thin top strip: visible, but it leaves the decks and controls alone"""
@@ -14178,6 +14719,8 @@ class App:
         self.draw_menu_page(dr)
         if self.ask is not None:
             self.draw_ask(dr)
+        if self.pw is not None:
+            self.draw_pw(dr)
 
     def draw_menu_page(self, dr):
         if self.cl is not None:
@@ -14198,6 +14741,7 @@ class App:
             return
         net, btmenu = self.menu is NETMENU, self.menu is BTMENU
         hdmi, aud = self.menu is HDMI_MENU, self.menu is AUDMENU
+        colours = self.menu is self.pick_menu
         group = menu_group(self.menu)
         sound = self.menu[self.menu_i] in AUDIO_ITEMS
 
@@ -14212,9 +14756,10 @@ class App:
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
         title = (group.upper() if group else "NETWORK" if net else "BLUETOOTH" if btmenu else "HDMI OUTPUT" if hdmi else
-                 "AUDIO OUTPUTS" if aud else "MENU")
+                 "AUDIO OUTPUTS" if aud else "CHOICES" if colours else "MENU")
         lcd(4, 3, title, DECK_COL[0])
-        sub = ("" if group else "NAS, SMB" if net else "audio" if btmenu else "" if hdmi else "master, phones" if aud else f"ZeroJ {VERSION}")
+        sub = ("" if group else "NAS, SMB" if net else "audio" if btmenu else "" if hdmi else "master, phones" if aud else
+               (self.pick or {}).get("label", "Colours") if colours else f"ZeroJ {VERSION}")
         lcd(10 + len(title) * 6, 3, sub, DIM)
         pos = f"{self.menu_i + 1}/{len(self.menu)}"
         lcd(W - 3 - len(pos) * 6, 3, pos, DIM)
@@ -14267,7 +14812,10 @@ class App:
                 c1 = TXT if self.aud_msg else DIM
             s2 = "z/c: choose  enter on Rename: type a name"
             if self.menu[self.menu_i].endswith("adaptor"):
-                s2 = "z/c: radio  enter: connect, pairing if needed"
+                s2 = "z/c: Internal/USB (saved)  enter: move the speaker"
+        elif colours:
+            s1, c1 = "Every colour at once: f/x scrolls", TXT
+            s2 = "enter applies it once  esc cancels"
         elif sound:
             i = self.menu[self.menu_i]
             if i == "Safe buffer":
@@ -14318,11 +14866,12 @@ class App:
                 s2 = "enter: learn one again, clear, invert"
             if self.menu[self.menu_i] == "Auto mix":
                 s2 = "enter: the presets that space uses"
-            if self.menu[self.menu_i] == "BT adaptor":
-                s1, c1 = "To use BT USB while the app runs: Reset devices", TXT
-                s2 = self.radio["msg"] or ("plug in a USB Bluetooth adaptor to switch"
-                                           if len(self.radio["list"] or []) < 2 else
-                                           "enter: switch (one short hitch)")
+            if self.menu[self.menu_i] in ("Internal BT", "USB BT"):
+                s1, c1 = self.radio_label(), TXT
+                s2 = self.radio["msg"] or "enter: use it  z/c: on/off  * preferred"
+            if self.menu[self.menu_i] == "Fix BT audio":
+                s1, c1 = "No Bluetooth sound? One repair:", TXT
+                s2 = "BlueALSA off, radios unblocked, WirePlumber restarted"
             if self.menu[self.menu_i] == "Reset devices":
                 s1, c1 = "Needed to switch to BT USB while the app is running", TXT
                 s2 = "enter: reset (asks first)"
@@ -14398,7 +14947,10 @@ class App:
                 mac = d["mac"][-14:]
                 dr.text((x0 + 10, yy), lab, font=F10B if d["connected"] else F10,
                         fill=PLAY_COL if d["connected"] else TXT if d["paired"] else DIM)
-                dr.text((x0 + w - 9 - dr.textlength(mac, font=F9), yy + 1), mac, font=F9, fill=CUE_COL)
+                mx = x0 + w - 9 - dr.textlength(mac, font=F9)
+                if (BT.SPEAKER or "").upper() == d["mac"].upper():     # 0.8.7: the preferred speaker
+                    dr.text((mx - 10, yy + 1), "P", font=F9, fill=PLAY_COL)
+                dr.text((mx, yy + 1), mac, font=F9, fill=CUE_COL)
             else:
                 dr.text((x0 + 10, yy), "Scan again" if what == "again" else "Back", font=F10, fill=TXT)
         yy = y0 + 30 + vis * 15
@@ -14406,7 +14958,7 @@ class App:
               b["status"].get("note") or (f"{len(b['devs'])} devices: enter to use one" if scanning else
                                            "pick a speaker, then Connect")
         dr.text((x0 + 10, yy), fit(msg, F9, w - 20), font=F9, fill=TXT)
-        dr.text((x0 + 10, yy + 12), "f/x pick  enter use  c/z con/disc  esc back",
+        dr.text((x0 + 10, yy + 12), "f/x pick  enter use  c/z con/disc  p prefer",
                 font=F9, fill=DIM)
 
     def draw_help(self, dr):
