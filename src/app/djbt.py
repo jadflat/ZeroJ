@@ -549,6 +549,14 @@ def connect(mac, tries=2, _retry=False):
             if d["paired"]:
                 _set(d["path"], DEVICE_IF, "Trusted", True)
             return True, "connected"
+        if "in progress" in err.lower():          # 0.8.7: it is connected (or connecting) already
+            time.sleep(1.0)
+    # BlueZ says In Progress for a device that is already connected: that is a success
+    if any(x["mac"] == mac.upper() and x["connected"] and x["adapter"] == a["path"]
+           for x in _entries(bluez()[0])):
+        if d["paired"]:
+            _set(d["path"], DEVICE_IF, "Trusted", True)
+        return True, "connected"
     _restore(released)
     return False, err
 

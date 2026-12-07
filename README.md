@@ -176,6 +176,14 @@ Each tune is 32 steps in two A/B pages. The knobs are **cutoff**, **resonance**,
 Menu **Remap keys** changes the mixer keys. Menu **Mixing > Pitch step** sets the tempo step,
 **Mixing > Auto mix** the auto mix presets, **Sound > Equaliser** the 20-band equaliser.
 
+Menu **Display > Artist colour / Track colour / CDJ colour** sets each of those colours on its
+own (Default follows the colour scheme).
+
+Menu **Outputs > Audio outputs** keeps Master and Phones on the output you choose, and each
+Bluetooth output on the radio you choose (**Master adaptor**, **Phones adaptor**: Internal or USB).
+Menu **Bluetooth > Internal BT / USB BT** shows each radio On/Off (`*` preferred): enter uses one,
+z/c switches it. If the preferred radio is not plugged in, the other one is used until it is back.
+
 The time left on a track is shown as minutes:seconds:frames (75 frames a second).
 
 ## Help screens
@@ -301,10 +309,11 @@ and phones on 3/4; with 2, the master only.
 
 | Setup | How |
 |---|---|
-| Bluetooth speaker | Pairing mode on the speaker, then menu **Bluetooth > Bluetooth audio**: **On/Off** to on, **Scan**, choose the speaker, **Connect** |
+| Bluetooth speaker | Pairing mode on the speaker, then menu **Bluetooth > Bluetooth audio**: **On/Off** to on, **Scan**, choose the speaker, **Connect**. In **Devices**, `p` marks it preferred (`P`) |
 | USB headphones or sound card | Plug it in. It gets the cue (keys 1, 2, 3) |
 | One pair of headphones, no USB card | Headphones in the jack, menu **Headphones > Split cue**: **L cue / R master** or **L master / R cue** (each ear in mono); stays off while the master is on Bluetooth |
 | Bluetooth master, jack cue | Menu **Outputs > Audio outputs**: set **Phones** to **Line Out**. Bluetooth is heard later than the jack |
+| No Bluetooth sound | Menu **Bluetooth > Fix BT audio** (also in **Outputs**): BlueALSA off, devices unblocked, WirePlumber restarted |
 
 The built-in speaker and the jack cannot play at the same time (a plug in the jack cuts the speaker
 off).
