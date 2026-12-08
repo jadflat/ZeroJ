@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written 303 lead-tune bank
 
-VERSION = "0.8.13"
+VERSION = "0.8.16"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5642,8 +5642,9 @@ RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
-MENU = ["Resume", "Recording", "Record mix", "Record video", "Analyse all", "Mixing", "Headphones", "Controller", "Sound", "Performance", "Outputs", "Bluetooth",
-        "Display", "Network", "Remap keys", "Keys help", "Quit"]
+# 0.8.14: one row per thing: Record mix/video live in Recording, the key pages in Keys
+MENU = ["Resume", "Recording", "Analyse all", "Mixing", "Headphones", "Controller", "Sound",
+        "Performance", "Outputs", "Bluetooth", "Display", "Network", "Keys", "Quit"]
 # 0.8.2: 303 lead. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
 SYN_STEPS, SYN_PAGE = 64, 16
 SYN_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -5820,8 +5821,8 @@ GROUPS = {
     "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "Pitch step", "RB cue source", "RB cue priority", "Auto mix",
                "Back"],
     "Headphones": ["Phones cue", "Phones volume", "Split cue", "Back"],
-    "Controller": ["Controller sound", "Set up controller", "Test controller", "Edit mapping",   # 0.3.190
-                   "FX button 1", "FX button 2", "FX button 3", "Back"],   # 0.3.183
+    "Controller": ["Controller sound", "Controller device", "Set up controller", "Test controller",   # 0.3.190
+                   "Edit mapping", "FX button 1", "FX button 2", "FX button 3", "Back"],   # 0.3.183
     "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Back"],
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Back"],
@@ -5830,6 +5831,7 @@ GROUPS = {
                   "Fix BT audio", "Reset devices", "Back"],
     "Display": ["Colours", "Artist colour", "Track colour", "CDJ colour", "Waveform colours",
                 "Pop ups", "Pop up types", "Back"],
+    "Keys": ["Remap keys", "Keys help", "Back"],
     "Pop up types": ["All", *POPUP_KINDS, "Back"],
     "Recording": ["Record mix", "Record video", "Record start", "Back"],
 }
@@ -6041,7 +6043,7 @@ HELP = [
         ("Analyse all", "Every track, waits while decks play"),
         ("Mixing", "Gain, quantize, tempo, auto mix"),
         ("Headphones", "Phones cue, volume, split cue"),
-        ("Controller", "Sound, set up, test, mapping, FX buttons"),
+        ("Controller", "Sound, device, set up, test, mapping, FX buttons"),
         ("Sound", "Speaker tone, EQ presets, compressor"),
         ("Performance", "Buffer, radios, dropouts"),
         ("Outputs", "Audio outputs and their adaptors, HDMI output"),
@@ -6049,6 +6051,7 @@ HELP = [
         ("", "Reset devices: restart Bluetooth, asks"),
         ("Bluetooth", "Speaker, volume, codec, buffer, adaptor"),
         ("Display", "Colours (artist, track, CDJ), waves, pop ups"),
+        ("Keys", "Remap keys, the key help pages"),
         ("Network", "NAS: find, user, password, share")]),
     ("303 LEAD", [
         ("ESC > 303", "Open the lead page"),
@@ -6177,11 +6180,18 @@ CL_BY_ID = {f[0]: f for f in CL_FUNCS}
 
 
 def cl_key(st, d1):
-    """0.3.190: the lookup key of a message: note off as note on, pitch bend without its data"""
+    """The lookup key of a message: note off as note on, pitch bend without its data.
+    0.8.16: the MIDI channel is not part of it - one control can arrive on any channel."""
     k = st & 0xF0
     if k == 0x80:
         k = 0x90
-    return (k | (st & 0x0F), 0 if k == 0xE0 else d1)
+    return (k, 0 if k == 0xE0 else d1)
+
+
+def cl_status(st):
+    """The status byte as stored (channel kept, for its lights): note off as note on."""
+    k = st & 0xF0
+    return ((0x90 if k == 0x80 else k) | (st & 0x0F))
 
 
 def cl_text(st, d1, d2=None):
@@ -6199,8 +6209,8 @@ def cl_card_name(cid):
     return "DDJ-SB2" if cid == "DDJSB2" else cid
 
 
-def ctl_card(known=()):
-    """(card number, id): a controller ZeroJ knows or has learned first, else any other USB MIDI card (0.3.190)"""
+def ctl_cards():
+    """[(card number, id)] of every ALSA card with a raw MIDI endpoint"""
     cards = []
     try:
         with open("/proc/asound/cards") as f:
@@ -6210,6 +6220,17 @@ def ctl_card(known=()):
                     cards.append((int(m.group(1)), m.group(2)))
     except OSError:
         pass
+    return cards
+
+
+def ctl_card(known=(), want=""):
+    """(card number, id): the chosen one (0.8.16), else a controller ZeroJ knows or has learned,
+    else any other USB MIDI card (0.3.190)"""
+    cards = ctl_cards()
+    if want:
+        hit = next((c for c in cards if want in (c[1], str(c[0]), f"{c[0]}:{c[1]}")), None)
+        if hit:
+            return hit
     for cd in cards:
         if cd[1] in CTL_NAMES or cd[1] in known:
             return cd
@@ -6274,6 +6295,7 @@ class Ctl:
         self.mods, self.routed, self.busy, self.moving = [], False, False, False
         self.seek_acc = [0, 0]
         self.lmap = self.lprof = None             # 0.3.190: a learned controller: key -> function, function -> message
+        self.msb14 = {}                           # 0.8.16: a knob's high half, for its CC+32 low half
         self.lled = {}
         self.ddj, self.cname, self.halves = False, "", 0
 
@@ -6311,7 +6333,8 @@ class Ctl:
         if now < self.next_scan:
             return
         self.next_scan = now + 1.0
-        c = None if self.off else ctl_card(tuple((self.app.cfg.get("ctl_prof") or {}).keys()))
+        c = None if self.off else ctl_card(tuple((self.app.cfg.get("ctl_prof") or {}).keys()),
+                                          self.app.cfg.get("ctl_card") or "")
         if c and self.fd >= 0 and c != self.card:
             self.close_midi()                     # another controller came first
         if c and self.fd < 0:
@@ -6350,6 +6373,7 @@ class Ctl:
                 pass
         self.fd, self.card = -1, None
         self.lmap = self.lprof = None
+        self.msb14 = {}
         self.lled = {}
 
     def close(self):
@@ -6529,22 +6553,36 @@ class Ctl:
             self.ddj_handle(now, st, d1, d2)
 
     def learned(self, now, st, d1, d2):
-        """0.3.190: a learned control, sent on as the DDJ-SB2 message for its function"""
+        """0.3.190: a learned control, sent on as the DDJ-SB2 message for its function.
+        0.8.16: the channel is ignored, a button's polarity is kept, and a CC+32 is the low half
+        of a 14-bit knob when the CC it belongs to is mapped."""
         kind = st & 0xF0
         if kind == 0x80:
             kind, d2 = 0x90, 0
         fid = self.lmap.get(cl_key(st, d1))
+        lsb = False
+        if fid is None and kind == 0xB0 and d1 >= 0x20:
+            fid = self.lmap.get((kind, d1 - 0x20))
+            lsb = fid is not None
         if fid is None:
             return
         _, _, fk, (ost, od1) = CL_BY_ID[fid]
         mode, inv = self.lprof[fid][2], self.lprof[fid][3]
         if fk == "b":
             on = d2 > 0 if kind == 0x90 else d2 >= 64
+            if inv:
+                on = not on
             if (ost & 0x0F) in (7, 8) and self.shift[(ost & 0x0F) - 7]:
                 od1 |= 0x08                         # SHIFT + pad
             self.ddj_handle(now, ost, od1, 0x7F if on else 0)
         elif fk == "a":
-            v = ((d2 << 7) | d1) / 16383.0 if kind == 0xE0 else d2 / 127.0
+            if kind == 0xE0:
+                v = ((d2 << 7) | d1) / 16383.0
+            elif lsb:
+                v = ((self.msb14.get(fid, 0) << 7) | d2) / 16383.0
+            else:
+                self.msb14[fid] = d2                # the high half, if a low one follows
+                v = d2 / 127.0
             n = round((1.0 - v if inv else v) * 16383)
             self.ddj_handle(now, ost, od1, n >> 7)
             self.ddj_handle(now, ost, od1 + 0x20, n & 0x7F)
@@ -7007,7 +7045,9 @@ class App:
         self.tap_t = {}                  # key -> last tap time (double-tap: EQ kill, filter centre)
         self.mode = "mix"
         self.menu_i, self.help_i = 0, 0
-        self.menu_mem = {}               # 0.8.7: id(menu) -> the row last used there
+        # 0.8.15: menu name -> the row last used there, kept in the cfg between sessions
+        self.menu_mem = {k: v for k, v in (self.cfg.get("menu_pos") or {}).items()
+                         if isinstance(k, str) and isinstance(v, int)} if isinstance(self.cfg.get("menu_pos"), dict) else {}
         self.pick_menu, self.pick = [], None   # 0.8.11: the one scrolling picker for every setting
         self.help_row = self.help_top = 0
         self.menu = MENU                 # or NETMENU / BTMENU (esc > Network / Bluetooth)
@@ -7092,7 +7132,7 @@ class App:
                               "paired": 0, "note": "", "err": ""},
                    "routed": "", "prev": ""}
         # 0.3.72 BT adaptor: the adaptors found (None: not read yet) and the one in use
-        self.radio = {"list": None, "cur": "", "busy": False, "poll": 0.0, "msg": "", "pending": None}
+        self.radio = {"list": None, "cur": "", "busy": False, "poll": 0.0, "msg": ""}
         self.usb = []                    # [(dev, label, size, mountpoint)] of the USB drives in
         self.usb_mp = {}                 # mount point -> (dev, label) of drives opened
         self.usb_t, self.usb_busy = -9.0, False
@@ -7362,73 +7402,6 @@ class App:
                 return "; speaker not paired on " + a["label"] + ", other radio stays on"
         off = [x["label"] for x in others if BT._set(x["path"], BT.ADAPTER_IF, "Powered", False)[0]]
         return ("; " + ", ".join(off) + " off") if off else ""
-
-    def radio_switch(self, step=1):
-        """0.3.72 / 0.8.7: use step's adaptor (0: the preferred one) and move the speaker to it; then
-        let the master find it again. The choice is saved only when it worked. Only the master stream
-        is ever routed: the phones cue stays where it is."""
-        r = self.radio
-        if r["busy"]:
-            r["pending"] = step            # 0.8.7: the last press wins, applied when this one is done
-            return
-        if self.place_busy or self.fix_busy:
-            r["msg"] = "Busy: an adaptor change is running"
-            return
-        if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
-            r["msg"] = "Bluetooth is off while DJ runs"
-            return
-        r["busy"], r["msg"] = True, "reading the adaptors\u2026"
-
-        def job():
-            for _ in range(300):                    # 0.3.84: let an auto-reconnect under way finish first
-                if not self.bt_busy:
-                    break
-                time.sleep(0.1)
-            try:
-                objs, err = BT.bluez()
-                ads = BT.adapters(objs)
-                cur = BT.current(objs, ads)
-                r["list"], r["cur"] = ads, cur["key"] if cur else ""
-                if not ads:
-                    r["msg"] = err or "no Bluetooth adaptor found"
-                    return
-                pref = next((a for a in ads if a["key"] == self.cfg.get("bt_adapter")), None)
-                if step == 0:
-                    to = pref or next((a for a in ads if a["key"] == r["cur"]), ads[0])
-                else:
-                    base = pref or cur or ads[0]
-                    i = ads.index(base) if base in ads else 0
-                    to = ads[(i + step) % len(ads)]
-                if len(ads) < 2 and to["key"] == r["cur"]:
-                    self.cfg["bt_adapter"] = to["key"]
-                    self.cfg_dirty = time.monotonic()
-                    r["msg"] = to["label"] + " preferred (only one adaptor)"
-                    return
-                if to["key"] == r["cur"]:
-                    self.cfg["bt_adapter"] = to["key"]
-                    self.cfg_dirty = time.monotonic()
-                    r["msg"] = to["label"] + " preferred"
-                    return
-                r["msg"] = f"switching to {to['label']}\u2026"
-                ok, msg, key = BT.switch(to["key"], BT.SPEAKER, lambda m: r.update(msg=m))
-                r["cur"], r["msg"] = key, msg
-                if ok:                          # a failed switch changes nothing
-                    self.cfg["bt_adapter"] = key
-                    self.cfg["bt_radio"] = {}    # outputs follow the adaptor you just chose
-                    self.cfg_dirty = time.monotonic()
-                self.bt["devs"] = []
-                self.bt["routed"] = ""            # same sink name on a new adaptor: route the master again
-                self.bt_status_start(True)
-                self.aud_refresh(True)
-            except Exception as exc:             # a radio that vanished mid-switch must not wedge the menu
-                r["msg"] = "switch failed: " + str(exc)[:30]
-            finally:
-                r["busy"], r["poll"] = False, 0.0
-                self.toast("BT " + r["msg"], 3.0)
-                p, r["pending"] = r.get("pending"), None
-                if p is not None:                # a press made while this one ran
-                    self.radio_switch(p)
-        threading.Thread(target=job, daemon=True).start()
 
     def use_speaker(self, mac, name):
         """remember the speaker picked in the app ("" = none)"""
@@ -9541,7 +9514,7 @@ class App:
             self.list_dir()
         elif k == "esc":
             self.mode, self.menu = "menu", MENU
-            self.menu_i = max(0, min(self.menu_mem.get(id(MENU), 0), len(MENU) - 1))   # 0.8.7: where you left
+            self.menu_i = max(0, min(self.menu_mem.get("main", 0), len(MENU) - 1))   # where you left
             self.btv_refresh()
 
     def search_tick(self, k, t0, now, dt):
@@ -9824,10 +9797,33 @@ class App:
         self.list_dir()
         self.sel = next((i for i, e in enumerate(self.entries) if e[0] == old), 0)
 
+    def menu_key_name(self, menu=None):
+        """A stable name for a menu, to remember its row between sessions (0.8.15)."""
+        menu = self.menu if menu is None else menu
+        if menu is MENU:
+            return "main"
+        g = menu_group(menu)
+        if g:
+            return "group:" + g
+        return next((n for n, m in (("net", NETMENU), ("bt", BTMENU), ("hdmi", HDMI_MENU),
+                                   ("aud", AUDMENU)) if menu is m), "")
+
+    def menu_remember(self, menu=None, i=None):
+        """Save the row in the cfg, so the next start reopens there (0.8.15)."""
+        name = self.menu_key_name(menu)
+        if not name:
+            return
+        v = self.menu_i if i is None else i
+        if self.menu_mem.get(name) != v:
+            self.menu_mem[name] = v
+            self.cfg["menu_pos"] = dict(self.menu_mem)
+            self.cfg_dirty = time.monotonic()
+
     def menu_go(self, menu, i=0):
         """open a menu at its remembered row (0.8.7), keeping this one's row"""
-        self.menu_mem[id(self.menu)] = self.menu_i
-        n = self.menu_mem.get(id(menu), i)
+        self.menu_remember()
+        name = self.menu_key_name(menu)
+        n = self.menu_mem.get(name, i) if name else i
         self.menu, self.menu_i = menu, max(0, min(n, len(menu) - 1))
 
     def picker_open(self, labels, label, get, set_):
@@ -9838,7 +9834,6 @@ class App:
             cur = int(get())
         except (TypeError, ValueError):
             cur = 0
-        self.menu_mem[id(self.pick_menu)] = cur % len(self.pick_menu)
         self.menu_go(self.pick_menu, cur % len(self.pick_menu))
 
     def pick_item(self, m, k, labels, get, set_):
@@ -9908,6 +9903,16 @@ class App:
                             "off": "Sound stays on the Cardputer"}[v], 2.5)
             cur = self.ctl.sound()
             return list(CL_SOUND), lambda: CL_SOUND.index(cur) if cur in CL_SOUND else 0, set_cs
+        if m == "Controller device":            # 0.8.16: which MIDI card when several are plugged in
+            cards = ctl_cards()
+            cur = self.cfg.get("ctl_card") or ""
+
+            def set_card(i, cards=cards):
+                self.cfg["ctl_card"] = "" if i <= 0 or i - 1 >= len(cards) else cards[i - 1][1]
+                self.ctl.close_midi()          # the next scan opens the chosen one
+                self.cfg_dirty = time.monotonic()
+            return (["Auto"] + [f"{c[1]} ({c[0]})" for c in cards],
+                    lambda: next((n + 1 for n, c in enumerate(cards) if c[1] == cur), 0), set_card)
         if m in FXB_ITEMS:
             j = FXB_ITEMS.index(m)
 
@@ -10028,10 +10033,10 @@ class App:
 
     def menu_back(self, name):
         """to the menu that holds the entry `name`, with it selected"""
-        self.menu_mem[id(self.menu)] = self.menu_i
+        self.menu_remember()
         g = next((g for g in GROUPS.values() if name in g), MENU)
         self.menu, self.menu_i = g, g.index(name)
-        self.menu_mem[id(g)] = self.menu_i
+        self.menu_remember(g, self.menu_i)
 
     def help_key(self, k):
         """0.3.104: up/down select, left/right page, esc back to the menu; other keys do nothing"""
@@ -10115,9 +10120,10 @@ class App:
         if now < cl["t"] or (cl["ui"] == "setup" and key in cl["ign"]):
             return
         f = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")]
-        mode = None
+        mode, inv = None, 0
         if f[2] == "b":
-            mode = "n" if kind == 0x90 and d2 > 0 else "c" if kind == 0xB0 and d2 == 127 else None
+            mode = "n" if kind == 0x90 and d2 > 0 else "c" if kind == 0xB0 and d2 in (0, 127) else None
+            inv = 1 if kind == 0xB0 and d2 == 0 else 0     # a button that sends 0 when pressed
         elif f[2] == "a":
             mode = "a" if kind == 0xB0 else "p" if kind == 0xE0 else None
         elif kind == 0xB0 and d2 not in (0, 64):
@@ -10127,7 +10133,7 @@ class App:
         m = cl["map"]
         for k2 in [k2 for k2, v in m.items() if cl_key(v[0], v[1]) == key]:
             del m[k2]                               # one control, one job
-        m[f[0]] = [key[0], key[1], mode, 0]
+        m[f[0]] = [cl_status(st), key[1], mode, inv]
         cl["ign"].update({key, (key[0], key[1] + 0x20)})
         cl["t"] = now + 0.5
         if cl["ui"] == "edit":
@@ -10700,7 +10706,7 @@ class App:
                 "esc", "tab", "backspace", "left", "right", "z", "c", "enter", "space"):
             self.picker_key(k)
         elif k in ("esc", "tab"):
-            self.menu_mem[id(self.menu)] = self.menu_i      # 0.8.7: reopen where you left
+            self.menu_remember()                           # reopen where you left
             self.mode = "mix"
         elif self.menu is NETMENU and k in ("enter", "space", "left", "right", "z", "c"):
             self.net_menu_key(self.menu[self.menu_i], k)
@@ -10744,7 +10750,7 @@ class App:
                 self.menu_go(AUDMENU)
                 self.aud_refresh()
             elif m == "Resume":
-                self.menu_mem[id(self.menu)] = self.menu_i
+                self.menu_remember()
                 self.mode = "mix"
             elif m == "Controller sound":            # 0.3.190
                 cur = self.ctl.sound()
@@ -10840,10 +10846,6 @@ class App:
                 self.pstep_i = (self.pstep_i + (-1 if k in ("left", "z") else 1)) % len(PITCH_STEPS)
             elif m == "Waveform zoom":
                 self.zoom = (self.zoom + 1) % len(ZOOMS)
-            elif m == "View":
-                self.view = (self.view + (-1 if k in ("left", "z") else 1)) % len(VIEWS)
-                self.set_colours()
-                self.bg = self.make_bg()
             elif m == "Analyse all":
                 if self.jobs.bulk_on:
                     self.jobs.bulk_stop()
@@ -12670,6 +12672,8 @@ class App:
             return FX_NAMES[self.fx_buttons[FXB_ITEMS.index(m)]]
         if m == "Controller sound":
             return CL_SOUND_LABELS[self.ctl.sound()]
+        if m == "Controller device":
+            return self.cfg.get("ctl_card") or "Auto"
         if m in ("Set up controller", "Test controller", "Edit mapping"):
             if self.ctl.fd < 0:
                 return "none"

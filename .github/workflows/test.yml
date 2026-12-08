@@ -1,0 +1,47 @@
+name: PC Test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy Pillow
+
+      - name: Install Zig 0.17.0
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Stage app and test files
+        run: |
+          mkdir -p .ci-stage/bin
+          cp src/app/*.py .ci-stage/
+          cp tools/test_bt_adaptor.py .ci-stage/
+
+      - name: Compile PC-native Linux libraries with zig cc
+        run: |
+          zig cc -target x86_64-linux-gnu -O2 -shared -s -std=gnu99 src/native/djeng.c -o .ci-stage/bin/libdjeng.so
+          zig cc -target x86_64-linux-gnu -O2 -shared -s -std=gnu99 src/native/czmix.c -o .ci-stage/bin/libczmix.so
+          zig cc -target x86_64-linux-gnu -O2 -ffast-math -shared -s -std=gnu99 src/native/czhdmi.c -o .ci-stage/bin/libczhdmi.so
+
+      - name: Run version check
+        run: python -B tools/check_version.py
+
+      - name: Check store manifest
+        run: python -B tools/check_manifest.py
+
+      - name: Run bt adaptor test
+        run: python -B .ci-stage/test_bt_adaptor.py

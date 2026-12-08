@@ -49,16 +49,16 @@ levels, equaliser, pitch step) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.8.3_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** `cz-dj_0.8.16_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.8.3_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.8.16_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.8.3_arm64.deb
+   sudo apt install ./cz-dj_0.8.16_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -196,9 +196,10 @@ scroll; the second picture shows the end.
 <tr><td align="center"><img src="docs/help-2.png" alt="Nudge, search" width="420"><br><sub>Nudge, search</sub></td><td align="center"><img src="docs/help-3.png" alt="Mixer" width="420"><br><sub>Mixer</sub></td></tr>
 <tr><td align="center"><img src="docs/help-4.png" alt="Crossfader, phones" width="420"><br><sub>Crossfader, phones</sub></td><td align="center"><img src="docs/help-4-end.png" alt="Crossfader, phones (end)" width="420"><br><sub>Crossfader, phones (end)</sub></td></tr>
 <tr><td align="center"><img src="docs/help-5.png" alt="Library" width="420"><br><sub>Library</sub></td><td align="center"><img src="docs/help-5-end.png" alt="Library (end)" width="420"><br><sub>Library (end)</sub></td></tr>
-<tr><td align="center"><img src="docs/help-6.png" alt="Recording" width="420"><br><sub>Recording</sub></td><td align="center"><img src="docs/help-6-end.png" alt="Recording (end)" width="420"><br><sub>Recording (end)</sub></td></tr>
+<tr><td align="center"><img src="docs/help-6.png" alt="Recording" width="420"><br><sub>Recording</sub></td></tr>
 <tr><td align="center"><img src="docs/help-7.png" alt="Menu" width="420"><br><sub>Menu</sub></td><td align="center"><img src="docs/help-7-end.png" alt="Menu (end)" width="420"><br><sub>Menu (end)</sub></td></tr>
-<tr><td align="center"><img src="docs/help-8.png" alt="USB drives" width="420"><br><sub>USB drives</sub></td></tr>
+<tr><td align="center"><img src="docs/help-8.png" alt="303 Lead" width="420"><br><sub>303 Lead</sub></td><td align="center"><img src="docs/help-8-end.png" alt="303 Lead (end)" width="420"><br><sub>303 Lead (end)</sub></td></tr>
+<tr><td align="center"><img src="docs/help-9.png" alt="USB drives" width="420"><br><sub>USB drives</sub></td></tr>
 </table>
 
 ## DJ controller (Pioneer DDJ-SB2)
