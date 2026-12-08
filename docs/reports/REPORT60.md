@@ -587,7 +587,7 @@ DLLs were rebuilt from this worktree with Zig 0.17.0 (`djeng`, `czmix` v4, `czhd
 | check | result |
 |---|---|
 | Full matrix (panel v0/v1, NATIVE inline v0/v1, NATIVE async v0/v1 × mix/busy), 3 repeats | **36/36 PASS** |
-| UI smoke: library, menu, Keys help, 303 Lead; panel and NATIVE inline Twin | **8/8 PASS** |
+| UI smoke: library, menu, Keys help, lead; panel and NATIVE inline Twin | **8/8 PASS** |
 | `CZDJ_PDIFF=0/1` × `CZDJ_FSYNC=0/1`; `CZDJ_SCALE=3/4/6` | **10/10 PASS** |
 | Python exceptions / traceback / crash markers in 54 `run.out` | **none** |
 | `crash.log` / `dropouts.log` with an exception | **none** |
@@ -673,7 +673,7 @@ Every matrix shot and the UI smoke shots were opened and viewed, not only checke
   `LINE`/`WIFI`, pads, crossfader and master meters. No missing strip or text.
 * **NATIVE inline v1**: full 1920×1020 frame plus 640×340 `_panel` twin — HIRES overlays sharp
   (title dots, `120.00` 7-segment, LOOP rows, mixer labels), no lost or doubled overlay.
-* **library / menu / Keys help (both pages) / 303 Lead (both steps)** on panel and NATIVE: text,
+* **library / menu / Keys help (both pages) / lead (both steps)** on panel and NATIVE: text,
   selection bars and glyphs render; these are the frames that fall back from the numpy canvas to PIL
   (`polygon`, `ellipse`, `arc`). Committed under `baseline/head-9076ab8/screens/`.
 * **SCALE 3/4/6**: frame sizes and content correct; no crash or black frame.
@@ -706,10 +706,10 @@ size/contrast/colour sanity, and (c) visual inspection. All timing is the Window
    LCD strips. Check `build_deb.py` output and `cmix_version()` on the board before trusting the panel
    screenshot.
 3. **The mid-frame numpy→PIL fallback is only smoke-tested on the pages we scripted.** Menus, library,
-   help and the 303 page switch the canvas to PIL when they draw `polygon`/`ellipse`/`arc`; every
+   help and the lead page switch the canvas to PIL when they draw `polygon`/`ellipse`/`arc`; every
    panel submenu (controller learn, EQ, network, recording, dialogs) was not individually opened. A
    subpage that draws a numpy-incompatible primitive before/after an LCD strip could still lose text.
-   The board run should page through the menu and the 303 library, not only the mix screen.
+   The board run should page through the menu and the lead library, not only the mix screen.
 
 # Frame-tail (p95/p99) analysis — branch `fps/p95`
 
