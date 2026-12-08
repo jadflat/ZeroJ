@@ -1,4 +1,4 @@
-"""ZeroJ 303 lead tunes: 64-step A/B/C/D phrases (16 steps per page).
+"""ZeroJ lead tunes: 64-step A/B/C/D phrases (16 steps per page).
 
 Kept separate from the UI so the bank can be auditioned and edited on its own.
 Accent and slide indexes are 0-based inside each 16-step phrase.

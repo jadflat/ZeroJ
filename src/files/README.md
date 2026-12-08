@@ -1,4 +1,4 @@
-# ZeroJ 0.8.16
+# ZeroJ 0.8.17
 
 A two-deck DJ app for the M5Stack Cardputer Zero.
 
@@ -11,7 +11,6 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Decks** | Two decks with waveforms, beat grids, BPM, sync, cue, loops and four hot cues each |
 | **Mixer** | Three-band EQ with kills, filter, volume and gain per deck, crossfader, auto mix with presets |
 | **Sound** | 20-band master equaliser with ten presets and your own curve, speaker tone, compressor |
-| **303 lead** *(not in the menu in 0.8.3; synth code dormant)* | A playable TB-303-style lead: 16 written lead tunes, 64-step A/B/C/D phrases, saw/square, resonant filter, env mod, accent, slide and legato live keys; syncs to the master deck |
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
@@ -32,16 +31,16 @@ levels, equaliser, pitch step) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.8.16_arm64.deb` from the Releases page of the ZeroJ repository on GitHub.
+1. **Download** `cz-dj_0.8.17_arm64.deb` from the Releases page of the ZeroJ repository on GitHub.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.8.16_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_0.8.17_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.8.16_arm64.deb
+   sudo apt install ./cz-dj_0.8.17_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -126,32 +125,6 @@ Pairs like **q / p** are deck A / deck B.
 | tab | Library |
 | esc | Menu |
 
-## 303 lead
-
-*Removed for now in 0.8.3: the 303 Lead menu entry is removed; the synth code stays dormant. When re-enabled it opens* a playable TB-303-style lead. It plays into the master (so it is in the
-recordings too) over the decks. With **sync** on it follows the master deck's tempo and the first note
-lands on that deck's next beat; turn sync off to use its own tempo. The tune and knobs are saved.
-**TAB** opens the lead tune library: 16 written acid, Goa and techno lead lines across 64-step A/B/C/D phrases, each loading its own
-notes, accents, slides and sound.
-
-| Key | Does |
-|---|---|
-| space | Start / stop the tune |
-| up / down | Pick the steps or one of the knobs |
-| left / right | Pick a step, or turn the selected knob |
-| enter | Note on / off on a step; on a knob: reset it |
-| del / 0 | Nudge the note, or change the selected knob |
-| z / x | Note down / up an octave |
-| 1 / 2 | Accent / slide on the selected step |
-| 3 / 4 / 5 | Saw or square, sync to master or own tempo, mute |
-| tab | Lead tune library: 16 tunes, each with its own sound |
-| a w s e d f t g y h u j k o l p | Live keys from C4 up, legato |
-| - / = | Live keys down / up an octave |
-| , / . | Previous / next A-B page |
-
-Each tune is 32 steps in two A/B pages. The knobs are **cutoff**, **resonance**, **env mod**, **decay** (the 303 has no sustain),
-**accent**, **level** and **tempo**. Steps light orange for an accent and blue for a slide.
-
 Menu **Remap keys** changes the mixer keys. Menu **Mixing > Pitch step** sets the tempo step,
 **Mixing > Auto mix** the auto mix presets, **Sound > Equaliser** the 20-band equaliser.
 
@@ -194,61 +167,7 @@ switches by itself) or **Off** (the sound stays on the Cardputer).
 | SHIFT + FX1 / FX2 knob | The effect's own control (below); a new effect starts at its default |
 | LOAD | Load the selected track on that deck |
 
-Menu **Controller > FX button 1-3** sets which effect each button gives (z / c to change; saved). Defaults: JET, CRUSH, ALIEN.
-Or on the controller: hold an FX button and press another one on the same deck. The list of all 50 effects opens for the button you held: turn BROWSE to choose, FX button 1 (or BROWSE press) picks it and switches it on, FX button 2 backs out.
-
-| Effect | What it does | SHIFT + knob |
-|---|---|---|
-| JET | Jet flanger sweeping by itself | Feedback |
-| ZIP | Slows the record down (volume = how far) | Slower or faster |
-| WAH | Resonant filter | Low-pass (down) or high-pass (up) |
-| ECHO | 3/4-beat echo; off: it rings out | Feedback |
-| CRUSH | Fewer bits, lower sample rate | How hard |
-| TRANS | Cuts the sound on the beat | 1/2 to 1/16 beat |
-| PHASER | Four-stage phaser sweeping by itself | Feedback |
-| ROLL | Repeats the part from when it went on (or the knob came up) | 1/16 to 1 beat |
-| ALIEN | Ring modulator, a sci-fi voice | Pitch |
-| FILTER | Gentle filter | Low-pass (down) or high-pass (up) |
-| DELAY | Beat delay, a few repeats; off: it rings out | 1/4, 1/2, 3/4, 1 or 2 beats |
-| DUB ECHO | 3/4-beat echo, darker each repeat | Feedback |
-| SPIRAL | Short repeats building up | 1/16 to 1/2 beat |
-| REVERB | Reverb; off: it rings out | Room size |
-| FLANGER | Flanger swept on the beat | Cycle: 1 to 16 beats |
-| NOISE | Filtered white noise | Tone |
-| PITCH | Pitch shift | -1 to +1 octave (default +6 semitones) |
-| ROBOT | Ringing metal voice | Pitch |
-| BRAKE | The record slows to a stop (the deck plays on underneath) | 0.3 to 3 s |
-| BACKSPIN | The record is thrown back and runs down | How long |
-| REV ROLL | ROLL played backwards | 1/16 to 1 beat |
-| HPF ECHO | Echo, thinner each repeat; rings out | Cutoff |
-| LPF ECHO | Echo, darker each repeat; rings out | Cutoff |
-| CRUSH ECHO | Echo, more crushed each repeat; rings out | How hard |
-| PING PONG | Echo bouncing left and right; rings out | 1/4 to 1 beat |
-| TAPE ECHO | Tape echo: wobbly, warm; rings out | Feedback |
-| UP ECHO | Each repeat higher; rings out | 1 to 12 semitones |
-| DOWN ECHO | Each repeat lower; rings out | 1 to 12 semitones |
-| REV DELAY | Repeats come back reversed; rings out | 1/2, 1 or 2 beats |
-| TREMOLO | Level pulsing on the beat | 4 to 1/4 beat |
-| AUTOPAN | Sound moving left and right on the beat | 4 to 1/4 beat |
-| FILTER LFO | Low-pass sweeping on the beat | 4 to 1/4 beat |
-| NOISE LFO | Noise sweeping on the beat | 4 to 1/4 beat |
-| CHORUS | Thick, doubled sound | Depth |
-| DISTORTION | Overdrive | Drive |
-| GATE COMP | Down: gate (quiet parts cut); up: compressor | Gate or compression |
-| SPACE | Big room; rings out | Darker (down) or thinner (up) |
-| SWEEP | Down: gate; up: band-pass | Gate or band |
-| REVERB UP | Reverb shimmering an octave up; rings out | Shimmer |
-| REVERB DOWN | Reverb an octave down; rings out | Shimmer |
-| SPIRAL UP | SPIRAL, each repeat higher; rings out | 1/16 to 1/2 beat |
-| SPIRAL DOWN | SPIRAL, each repeat lower; rings out | 1/16 to 1/2 beat |
-| MOBIUS SAW | Flanger rising for ever | 16 to 1 beat a sweep |
-| MOBIUS TRI | Flanger rising, then falling | 16 to 1 beat a sweep |
-| ENIGMA JET | JET with an octave-up copy | Feedback |
-| MT DELAY | Taps at 1/4, 1/2, 3/4 and 1 beat; rings out | Feedback |
-| SLICER | The 2 beats from when it went on, cut in 8 and reordered | Pattern (5) |
-| REV GRAIN | The sound reversed in pieces | 1/8 to 1 beat |
-| FORMANT | Vowel filter, a talking sound | A, E, I, O, U |
-| RISER | Thins the bass and sweeps noise up over 1 to 8 bars | 1, 2, 4 or 8 bars |
+The DDJ-SB2's FX buttons give 50 effects: filters, echoes and delays, reverb, roll/loop, crush, pitch, brake/backspin, noise, chorus, distortion, gate/compressor, formant and riser. Menu **Controller > FX button 1-3** sets the three defaults (JET, CRUSH, ALIEN); hold one FX button and press another on the same deck to choose any effect with BROWSE. SHIFT + the FX knob sets that effect's own control.
 
 The sampler pads and the MASTER LEVEL, PHONES LEVEL and headphone MIX knobs are not used (they send
 nothing to ZeroJ).
