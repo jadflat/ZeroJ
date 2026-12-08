@@ -30,10 +30,12 @@ def makes(adapter="", radio=None, master="auto", phones="auto"):
     f.bt = {"devs": [], "routed": "", "status": {}, "busy_route": False, "prev": ""}
     f.place_busy = f.bt_busy = f.fix_busy = False
     f.bt_run = None
-    f.radio = {"list": None, "cur": "", "busy": False, "poll": 0.0, "msg": "", "pending": None}
+    f.radio = {"list": None, "cur": "", "busy": False, "poll": 0.0, "msg": ""}
     f.toasts = []
     f.place_of = lambda x: Z.App.place_of(f, x)
     f.radio_exclusive = lambda a, ads, run: Z.App.radio_exclusive(f, a, ads, run)
+    f.menu_key_name = lambda menu=None: Z.App.menu_key_name(f, menu)
+    f.menu_remember = lambda menu=None, i=None: Z.App.menu_remember(f, menu, i)
     f.pick_menu, f.pick = [], None
     f.pw = None
     return f
@@ -153,57 +155,6 @@ def wait_radio(f, secs=5):
     assert not f.radio["busy"], "radio job did not finish"
 
 
-def radio_app(adapter="internal", switch=None):
-    f = makes(adapter=adapter)
-    f.radio["cur"] = adapter
-    f.bt_status_start = lambda force=False: None
-    f.aud_refresh = lambda force=False: None
-    f.toast = lambda msg, secs: f.toasts.append(msg)
-    ads = [dict(key="internal", label="Internal"), dict(key="usb", label="USB")]
-    old = Z.BT.bluez, Z.BT.adapters, Z.BT.current, Z.BT.switch
-    Z.BT.bluez = lambda: ({}, "")
-    Z.BT.adapters = lambda objs=None: ads
-    Z.BT.current = lambda objs=None, ads=None: next(a for a in ads if a["key"] == f.radio["cur"])
-    Z.BT.switch = switch or (lambda key, mac="", say=None: (True, "speaker on " + key, key))
-    return f, old
-
-
-def restore(old):
-    Z.BT.bluez, Z.BT.adapters, Z.BT.current, Z.BT.switch = old
-
-
-@test
-def radio_switch_saves_only_when_it_worked():
-    f, old = radio_app("internal")
-    try:
-        Z.App.radio_switch(f, 1)               # to USB
-        wait_radio(f)
-        assert f.cfg["bt_adapter"] == "usb", f.cfg["bt_adapter"]
-        assert f.cfg["bt_radio"] == {}, "outputs should follow the new adaptor"
-
-        f.cfg["bt_adapter"], f.cfg["bt_radio"] = "internal", {"master": "adaptor"}
-        f.radio["cur"] = "internal"
-        Z.BT.switch = lambda key, mac="", say=None: (False, "speaker busy", "internal")
-        Z.App.radio_switch(f, 1)
-        wait_radio(f)
-        assert f.cfg["bt_adapter"] == "internal", "a failed switch changed the preference"
-        assert f.cfg["bt_radio"] == {"master": "adaptor"}, "a failed switch changed the outputs"
-    finally:
-        restore(old)
-
-
-@test
-def radio_switch_enter_applies_the_preference():
-    f, old = radio_app("usb")
-    try:
-        Z.App.radio_switch(f, 0)               # already on the preferred one
-        wait_radio(f)
-        assert f.cfg["bt_adapter"] == "usb"
-        assert "preferred" in f.radio["msg"], f.radio["msg"]
-    finally:
-        restore(old)
-
-
 @test
 def adaptor_list_and_preference_label():
     f = makes(adapter="usb")
@@ -262,16 +213,6 @@ def radio_rows_toggle_power_and_preference():
         assert f.cfg["bt_adapter"] == "internal", "preference did not move to the radio left on"
     finally:
         Z.BT._set, Z.BT.bluez, Z.BT._bus, Z.BT.SPEAKER, Z.bt_look = old
-
-
-@test
-def a_press_while_switching_is_queued():
-    f = makes()
-    f.radio["busy"] = True
-    Z.App.radio_switch(f, -1)
-    assert f.radio["pending"] == -1, f.radio
-    Z.App.radio_switch(f, 0)
-    assert f.radio["pending"] == 0, "the last press should win"
 
 
 @test
@@ -483,21 +424,16 @@ def bt_place_uses_the_wanted_radio():
 def menu_position_is_remembered_per_menu():
     f = makes()
     f.menu_mem = {}
-    m1, m2 = ["a", "b", "c"], ["x", "y"]
-    f.menu, f.menu_i = m1, 2
-    Z.App.menu_go(f, m2)                  # first visit: top
-    assert f.menu is m2 and f.menu_i == 0
+    f.menu, f.menu_i = Z.MENU, 2
+    Z.App.menu_go(f, Z.GROUPS["Display"])        # first visit: top
+    assert f.menu is Z.GROUPS["Display"] and f.menu_i == 0
     f.menu_i = 1
-    Z.App.menu_go(f, m1)                  # the first menu reopens where it was
-    assert f.menu_i == 2, f.menu_i
-    Z.App.menu_go(f, m2)
-    assert f.menu_i == 1, "the second menu lost its row"
-    # menu_back remembers the group and puts the main menu on it
-    f.menu, f.menu_i = Z.GROUPS["Display"], 1
     Z.App.menu_back(f, "Display")
     assert f.menu is Z.MENU and f.menu_i == Z.MENU.index("Display"), (f.menu_i,)
-    Z.App.menu_go(f, Z.GROUPS["Display"])
+    Z.App.menu_go(f, Z.GROUPS["Display"])        # the group reopens where it was
     assert f.menu_i == 1, "the group lost its row"
+    # and the rows are saved in the cfg, so the next session reopens there
+    assert f.cfg.get("menu_pos") == {"main": Z.MENU.index("Display"), "group:Display": 1}, f.cfg.get("menu_pos")
 
 
 @test
@@ -563,6 +499,55 @@ def separate_colour_overrides():
         assert Z.ART_PINK == Z.ART_PINK_BASE, "a chosen artist colour stuck after Default"
     finally:
         Z.ARTIST_C, Z.ART_PINK, Z.HDR_C, Z.SEG_ON = old
+
+
+@test
+def controller_keys_ignore_the_channel():
+    assert Z.cl_key(0x93, 0x0B) == Z.cl_key(0x90, 0x0B)
+    assert Z.cl_key(0x83, 0x0B) == Z.cl_key(0x90, 0x0B)      # note off = note on
+    assert Z.cl_key(0xE5, 0x01) == (0xE0, 0)                # bend: no data in the key
+    assert Z.cl_status(0x83) == 0x93 and Z.cl_status(0xB5) == 0xB5
+
+
+@test
+def learned_knob_uses_14bit_and_button_polarity():
+    f = Fake()
+    f.msb14 = {}
+    sent = []
+    f.ddj_handle = lambda now, st, d1, d2: sent.append((st, d1, d2))
+    f.shift = [False, False]
+    f.lmap = {(0xB0, 0x13): "vol0", (0x90, 0x0B): "play0"}
+    f.lprof = {"vol0": [0xB0, 0x13, "a", 0], "play0": [0x90, 0x0B, "n", 1]}
+    old = Z.CL_BY_ID
+    Z.CL_BY_ID = dict(old)
+    Z.CL_BY_ID["vol0"] = ("vol0", "A VOLUME", "a", (0xB0, 0x13))
+    Z.CL_BY_ID["play0"] = ("play0", "A PLAY", "b", (0x90, 0x0B))
+    try:
+        Z.Ctl.learned(f, 0.0, 0xB5, 0x13, 100)      # the knob's high half, on channel 6
+        assert f.msb14["vol0"] == 100
+        sent.clear()
+        Z.Ctl.learned(f, 0.0, 0xB5, 0x33, 64)       # CC+32: its low half
+        n = round((((100 << 7) | 64) / 16383.0) * 16383)
+        assert sent[-2][2] == n >> 7 and sent[-1][2] == n & 0x7F, sent
+        assert sent[-2][1] == 0x13 and sent[-1][1] == 0x33
+        sent.clear()
+        Z.Ctl.learned(f, 0.0, 0x92, 0x0B, 0)        # a button that sends 0 when pressed (inverted)
+        assert sent == [(0x90, 0x0B, 0x7F)], sent
+    finally:
+        Z.CL_BY_ID = old
+
+
+@test
+def controller_card_can_be_chosen():
+    old = Z.ctl_cards
+    Z.ctl_cards = lambda: [(0, "Foo"), (1, "Bar")]
+    try:
+        assert Z.ctl_card((), "Bar") == (1, "Bar")
+        assert Z.ctl_card((), "1") == (1, "Bar")
+        assert Z.ctl_card(("Foo",), "") == (0, "Foo")
+        assert Z.ctl_card((), "Nope") == (0, "Foo")
+    finally:
+        Z.ctl_cards = old
 
 
 def main():

@@ -68,8 +68,12 @@ desktop entry (the current board keeps 0.8.3 in `/home/pi/zeroj-083`).
 
 ## 5. Store
 
-- The listing is `listing/meta.json` with the icon and 320x170 screenshots in
-  `listing/`; regenerate the screenshots when the UI changed.
+- The store manifest is `packaging/app-builder.json`; check it with
+  `python -B tools/check_manifest.py` before submitting.
+- `listing/meta.json` is the older listing text; the store manifest uses
+  repo-root-relative paths to the icon (square 128..512, 256 recommended) and
+  the 320x170 screenshots in `listing/screenshots/`; regenerate them when the
+  UI changed.
 - Share code: `ZERJ`. Check it is still free right before submitting.
 - Publish through the Cardputer Zero AppBuilder flow (`czdev publish --deb`)
   or a metadata PR to the packages repo; record the `.deb` SHA-256.

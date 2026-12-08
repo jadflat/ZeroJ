@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.16
+
+- **Learned controllers fit more hardware:** the MIDI channel is ignored (a control on any
+  channel works), a button that sends CC 0 when pressed keeps its polarity, a knob's CC+32 low
+  half gives it 14-bit resolution, and with several MIDI devices plugged in Controller >
+  Controller device picks the one to use.
+
+## 0.8.15
+
+- **The menu reopens where you left it, even after a restart:** each menu's row is saved in the
+  settings (main menu, each group, Bluetooth, Audio outputs, HDMI).
+- Removed the unused View / adaptor-switch code the new radio rows replaced.
+
+## 0.8.14
+
+- **Shorter main menu:** Record mix and Record video are only inside Recording, and
+  Remap keys / Keys help moved into a Keys group - one row per thing (14 rows, was 17).
+
 ## 0.8.13
 
 - **BlueALSA can be stopped with a password:** Fix BT audio first tries sudo without a password;

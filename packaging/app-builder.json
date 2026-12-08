@@ -1,0 +1,38 @@
+{
+  "package_name": "cz-dj",
+  "version": "0.8.16",
+  "app_name": "ZeroJ",
+  "bin_name": "cz-dj",
+  "store": {
+    "summary": "Two-deck DJ mixer: sync, loops, hot cues, EQ, headphone cue, recording, 303 lead",
+    "categories": [
+      "Media"
+    ],
+    "screenshots": [
+      "listing/screenshots/1-twin-view.png",
+      "listing/screenshots/3-library.png",
+      "listing/screenshots/4-equaliser.png",
+      "listing/screenshots/5-menu.png",
+      "listing/screenshots/6-bluetooth.png",
+      "listing/screenshots/7-colours.png"
+    ],
+    "icon": "listing/cz-dj.png",
+    "license": "MIT",
+    "author": {
+      "display_name": "ZeroJ",
+      "github": "jadflat"
+    },
+    "share_code": "ZERJ",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": false,
+      "external_display": true
+    },
+    "description": "Two decks with waveforms, beat grids, sync, loops, four hot cues per deck, three-band EQ and filter, crossfader and auto mix. A 20-band equaliser with presets, speaker tone and compressor. A playable TB-303-style lead with 16 written A/B tunes, saw/square, resonant filter, env mod, accent, slide, legato live keys and master-deck sync; it plays into the mix. Pitch step 0.02, 0.05 or 0.1 %. Mixer keys can be remapped and a USB or Bluetooth keyboard used. Settings are saved, and the artist, track-name and CDJ-display colours can each be set. Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones; the main output can also be a Bluetooth speaker, on the internal or a USB radio.\n\nMusic from the card, a USB drive (a track's Rekordbox cue point is read, the drive is never written to) or a network share. Record the mix to WAV, or screen and mix to MP4. Optional HDMI view.\n\nA Pioneer DDJ-SB2 works when plugged in, with its sound card and 50 effects on its FX buttons. Other class-compliant USB MIDI controllers can be taught in the menu.\n\nIf your system lets only an administrator mount USB drives, ZeroJ shows the command to type, and the README gives an optional one-time rule; the app never asks for a password.\n\nRuns as the normal user: no services, no admin rules. At the first start it writes two Bluetooth and routing settings to the user's WirePlumber folder and restarts the sound session once; remove them with cz-dj --remove-settings.",
+    "source_repo": "https://github.com/jadflat/ZeroJ"
+  }
+}
