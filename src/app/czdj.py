@@ -56,9 +56,9 @@ except Exception:
     rbmeta = localmeta = None                  # an older install still runs
 import rbcue as R                              # read-only Rekordbox cue reader (0.3.27)
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
-import syntunes                                # 0.8.2: the written 303 lead-tune bank
+import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.16"
+VERSION = "0.8.17"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5645,7 +5645,7 @@ RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
 # 0.8.14: one row per thing: Record mix/video live in Recording, the key pages in Keys
 MENU = ["Resume", "Recording", "Analyse all", "Mixing", "Headphones", "Controller", "Sound",
         "Performance", "Outputs", "Bluetooth", "Display", "Network", "Keys", "Quit"]
-# 0.8.2: 303 lead. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
+# 0.8.2: lead synth. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
 SYN_STEPS, SYN_PAGE = 64, 16
 SYN_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 SYN_PARAMS = (("Cutoff", "cutoff"), ("Resonance", "res"), ("Env mod", "env"), ("Decay", "decay"),
@@ -5670,7 +5670,7 @@ def syn_note_name(n):
 
 
 # 0.7.5: the pattern library. Each preset is 16 steps; acc/slides are step indexes and the
-# sound is loaded with it, so a preset is a whole 303 idea rather than just a note row.
+# sound is loaded with it, so a preset is a whole lead idea rather than just a note row.
 SYN_SOUND = {k: SYN_DEFAULT[k] for k in ("wave", "cutoff", "res", "env", "decay", "accent", "slide", "gate")}
 
 
@@ -6053,20 +6053,6 @@ HELP = [
         ("Display", "Colours (artist, track, CDJ), waves, pop ups"),
         ("Keys", "Remap keys, the key help pages"),
         ("Network", "NAS: find, user, password, share")]),
-    ("303 LEAD", [
-        ("ESC > 303", "Open the lead page"),
-        ("SPACE", "Start / stop the tune"),
-        ("UP / DOWN", "Pick the steps or a knob"),
-        ("LEFT / RIGHT", "Pick a step / turn the knob"),
-        ("ENTER", "Note on/off; knob: reset"),
-        ("DEL / 0", "Nudge a note / change a knob"),
-        ("Z / X", "Note down / up an octave"),
-        ("1 / 2 / 3", "Accent, slide, saw/square"),
-        ("4 / 5", "Sync to master / mute"),
-        ("TAB", "Lead tune library: 16 tunes"),
-        ("A W S E ...", "Live keys from C4 up"),
-        ("- / =", "Live keys down / up an octave"),
-        (", / .", "Previous / next A/B page")]),
     ("USB DRIVES", [
         ("Refused?", "some systems let only an"),
         ("", "administrator mount drives"),
@@ -6966,7 +6952,7 @@ class App:
         self.cfg["geq_on"] = bool(self.cfg.get("geq_on", True))
         self.geq_ui, self.geq_i, self.geq_flat_t = False, 0, 0.0
         self.geq_apply()
-        self.syn = self.syn_load()                    # 0.7.0: 303 synth settings and pattern
+        self.syn = self.syn_load()                    # 0.7.0: lead synth settings and pattern
         self.syn_row, self.syn_step = 0, 0             # page focus: 0 steps, 1..7 a parameter
         self.syn_live, self.syn_live_key = {}, None
         self.syn_swallow = set()                       # live keys held when the page closed
@@ -9290,7 +9276,7 @@ class App:
         if v == 0 and not self.mixing_keys():
             skip = k in self.syn_swallow or (self.mode == "synth" and k in self.syn_live)
             if not skip:
-                self.release_decks(k)             # a 303 live key must not also cue a deck
+                self.release_decks(k)             # a lead live key must not also cue a deck
             self.syn_swallow.discard(k)
         if self.edit is not None and self.edit[0] == "MixName":
             if v:
@@ -10296,7 +10282,7 @@ class App:
         lcd(4, y + 2, "Press the new key" if self.km_wait else "f/x pick  enter change", TXT, 52)
         lcd(4, y + 13, "esc cancels" if self.km_wait else "keys swap places  esc back", DIM, 52)
 
-    # -- 0.7.0: 303 synth ----------------------------------------------------------------
+    # -- 0.7.0: lead synth ---------------------------------------------------------------
     def syn_load(self):
         """the saved pattern and knobs, made safe; a saved play state never auto-starts"""
         s = {k: (list(v) if isinstance(v, list) else v) for k, v in SYN_DEFAULT.items()}
@@ -10388,7 +10374,7 @@ class App:
             s["on"] = True
             self.syn_follow = True
         self.syn_apply()
-        self.toast(("303 playing" + ("  sync" if s["sync"] else "")) if s["play"] else "303 stopped", 1.2)
+        self.toast(("Lead playing" + ("  sync" if s["sync"] else "")) if s["play"] else "Lead stopped", 1.2)
 
     def syn_pick_open(self):
         """TAB: the pattern library. A live key held now must not cue a deck on release."""
@@ -10418,7 +10404,7 @@ class App:
         self.syn_step, self.syn_follow = 0, True
         self.syn_pick = None
         self.syn_apply()
-        self.toast("303: " + p["name"], 1.4)
+        self.toast("Lead: " + p["name"], 1.4)
 
     def syn_adjust(self, field, delta):
         s = self.syn
@@ -10503,15 +10489,15 @@ class App:
         elif k == "3":
             s["wave"] = 0 if s["wave"] else 1
             self.syn_apply()
-            self.toast("303 wave: " + ("square" if s["wave"] else "saw"), 0.9)
+            self.toast("Lead wave: " + ("square" if s["wave"] else "saw"), 0.9)
         elif k == "4":
             s["sync"] = not s["sync"]
             self.syn_apply()
-            self.toast("303 sync: " + ("master" if s["sync"] else "own tempo"), 0.9)
+            self.toast("Lead sync: " + ("master" if s["sync"] else "own tempo"), 0.9)
         elif k == "5":
             s["on"] = not s["on"]
             self.syn_apply()
-            self.toast("303 " + ("on" if s["on"] else "muted"), 0.9)
+            self.toast("Lead " + ("on" if s["on"] else "muted"), 0.9)
         elif k in dict(SYN_LIVE):
             off = dict(SYN_LIVE)[k]
             note = self.syn_live_oct + off
@@ -10543,7 +10529,7 @@ class App:
         """the tune library: 8 rows at a time, selected name and a tiny A/B preview"""
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
-        dr.text((4, 2), "303 LEAD TUNES", font=F10B, fill=CUE_COL)
+        dr.text((4, 2), "LEAD TUNES", font=F10B, fill=CUE_COL)
         n = len(SYN_PRESETS)
         i = self.syn_pick = min(self.syn_pick, n - 1)
         pos = f"{i + 1}/{n}"
@@ -10585,7 +10571,7 @@ class App:
         s, m = self.syn, MIX
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
-        dr.text((4, 2), "303 LEAD", font=F10B, fill=CUE_COL)
+        dr.text((4, 2), "LEAD", font=F10B, fill=CUE_COL)
         md = self.decks[m.master & 1]
         bpm = md.eff_bpm() if (s["sync"] and md.loaded and md.playing) else s["bpm"]
         bpm_txt = ("SYNC " if s["sync"] and md.loaded and md.playing else "") + f"{bpm:5.1f} BPM"
