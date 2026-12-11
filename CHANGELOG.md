@@ -6,6 +6,9 @@
   loading: the analyser rebuilds it.
 - The waveforms and jog wheels hold 60 fps on HDMI 1080: their draw threads now run at a
   low real-time priority, so a busy moment no longer makes them skip a frame.
+- The audio engine also locks the maths library, the C library calls it makes and its own
+  stack in memory, so a swapped-out page can no longer stall the sound (one 128 ms hitch with
+  Bluetooth and video recording on, before the fix).
 
 ## 0.8.18
 

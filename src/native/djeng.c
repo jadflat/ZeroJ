@@ -2362,10 +2362,41 @@ static int lock_obj(struct dl_phdr_info *info, size_t size, void *data) {
     return 1;
 }
 
+/* 0.8.19: libm too (the EQ, filter and synth maths and their tables, 0.6 MB): on the card, with a video and a WAV
+   being written, one fault there held a block for 128 ms */
+static int lock_libm(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size; (void)data;
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "/libm.so")) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && mlock((void *)(info->dlpi_addr + ph->p_vaddr), ph->p_memsz) == 0) locked++;
+    }
+    return 1;
+}
+
+/* 0.8.19: and the pages of the libc calls the audio thread makes (not all of libc: the lock limit is 8 MB) */
+static void lock_libc(void) {
+    static const char *const fn[] = { "memcpy", "memset", "pthread_mutex_lock", "pthread_mutex_unlock", "write",
+                                      "clock_gettime", "syscall", "getrusage", "ioctl", "__errno_location", "fmod",
+                                      "nanosleep" };
+    for (size_t i = 0; i < sizeof fn / sizeof *fn; i++) {
+        void *a = dlsym(RTLD_DEFAULT, fn[i]);
+        if (a && mlock((void *)((uintptr_t)a & ~(uintptr_t)4095), 8192) == 0) locked++;
+    }
+}
+
+/* 0.8.19: the audio thread runs on its own locked stack, so a swapped-out stack page cannot stall it either */
+#define ASTACK (256 << 10)
+static void *astack;
+
 /* pin what the audio thread touches (our code and buffers, the rings, the shared struct) so it is never swapped */
 static void pin(DjMix *m) {
     Dl_info di;
     if (dladdr((void *)djeng_mix, &di)) dl_iterate_phdr(lock_obj, di.dli_fbase);
+    dl_iterate_phdr(lock_libm, 0);
+    lock_libc();
+    if (!astack && posix_memalign(&astack, 4096, ASTACK)) astack = 0;
+    if (astack) { memset(astack, 0, ASTACK); if (mlock(astack, ASTACK) == 0) locked++; }
     if (mlock(m, sizeof *m) == 0) locked++;
     for (int k = 0; k < 2; k++) {
         if (!rg[k].buf) {
@@ -2441,7 +2472,14 @@ API int djeng_start(DjMix *m, int fd, int block) {
     rrunning = 1;
     if (pthread_create(&rth, 0, reader_loop, 0)) rrunning = 0;
     running = 1;
-    if (pthread_create(&th, 0, audio_loop, 0)) { running = 0; return -1; }
+    pthread_attr_t at, *pa = 0;
+    if (astack && pthread_attr_init(&at) == 0) {
+        if (pthread_attr_setstack(&at, astack, ASTACK) == 0) pa = &at;
+        else pthread_attr_destroy(&at);
+    }
+    int bad = pthread_create(&th, pa, audio_loop, 0);
+    if (pa) pthread_attr_destroy(pa);
+    if (bad) { running = 0; return -1; }
     made = 1;
     struct sched_param sp = { .sched_priority = 20 };
     if (pthread_setschedparam(th, SCHED_FIFO, &sp) == 0) return 1;   /* real-time if allowed */
