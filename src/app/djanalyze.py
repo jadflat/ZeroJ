@@ -401,7 +401,7 @@ def relevel(path, cache=CACHE):
         d = load(npz)
         if int(d.get("ver", 1)) != 3 or os.path.getsize(pcm) != int(d["frames"]) * 4:
             return None
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
         return None
     r = subprocess.run(["ffmpeg", "-v", "info", "-nostats", "-hide_banner", "-nostdin", "-f", "s16le", "-ar", str(SR),
                         "-ac", "2", "-i", pcm, "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
