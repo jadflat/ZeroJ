@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include <sys/ioctl.h>
 #endif
@@ -1118,12 +1119,28 @@ EXPORT int hd_text_draw(double now, uint16_t *fb, int stride, int ox, int oy, in
 EXPORT void hd_scroll_stop(void) { sc_stop = 1; }
 EXPORT void hd_scroll_start(void) { sc_stop = 0; }
 
+/* 0.8.19: the draw threads run at real-time priority 2 (below the engine's 20 and the player's 15) where
+   the limits allow it, so the busy Python thread and kswapd can no longer make them miss a frame: on HDMI
+   1080 about 1 tick in 11 came 18-40 ms late, none with this. CZDJ_DRAW_RT=0 leaves them as they were. */
+static void hd_draw_rt(void)
+{
+#ifndef _WIN32
+    const char *e = getenv("CZDJ_DRAW_RT");
+    int pr = e ? atoi(e) : 2;
+    if (pr > 0) {
+        struct sched_param sp = { .sched_priority = pr > 10 ? 10 : pr };
+        pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    }
+#endif
+}
+
 /* the thread's body (one long ctypes call, so it needs no GIL): paced by the display's vertical sync where the
    driver has it, else by the clock at fps. stats: frames drawn, their draw time in us. */
 EXPORT void hd_scroll_run(int fd, double fps, int s, uint16_t *fb, int stride, int ox, int oy, int cw, int chh,
                           volatile uint32_t *stats)
 {
     double period = 1.0 / (fps > 5 ? fps : 60), due = sc_now();
+    hd_draw_rt();
     while (!sc_stop) {
         double t = sc_now();
         int n = hd_scroll_draw(t, s, fb, stride, ox, oy, cw, chh);
@@ -1164,6 +1181,7 @@ EXPORT void hd_scroll_run2(int fd, double fps, int s, uint16_t *fb, int stride, 
                            uint16_t *pfb, int pstride, int pw, int ph, volatile uint32_t *stats)
 {
     double period = 1.0 / (fps > 5 ? fps : 60), due = sc_now();
+    hd_draw_rt();
     while (!sc_stop) {
         double t = sc_now();
         int n = hd_scroll_draw2(t, s, fb, stride, ox, oy, cw, chh, pfb, pstride, pw, ph);
@@ -1471,6 +1489,7 @@ EXPORT void hd_jog_run(int fd, double fps, uint16_t *fb, int stride, int ox, int
                        volatile uint32_t *stats)
 {
     double period = 1.0 / (fps > 5 ? fps : 60), due = sc_now();
+    hd_draw_rt();
     while (!jog_stop) {
         double t = sc_now();
         int n = hd_jog_draw(t, fb, stride, ox, oy, cw, chh);
@@ -1655,6 +1674,7 @@ EXPORT void hd_jog_run2(int fd, double fps, uint16_t *fb, int stride, int ox, in
                         uint16_t *pfb, int pstride, int pw, int ph, volatile uint32_t *stats)
 {
     double period = 1.0 / (fps > 5 ? fps : 60), due = sc_now();
+    hd_draw_rt();
     while (!jog_stop) {
         double t = sc_now();
         int n = fb ? hd_jog_draw(t, fb, stride, ox, oy, cw, chh) : 0;
