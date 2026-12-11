@@ -34,10 +34,10 @@ FILES = ([(f"{LIB_DIR}/{n}", f"app/{n}", 0o644) for n in APP_FILES] +
          [("usr/bin/cz-dj", "files/cz-dj", 0o755),
           ("usr/share/APPLaunch/applications/cz-dj.desktop", "files/cz-dj.desktop", 0o644),
           ("usr/share/APPLaunch/share/images/cz-dj.png", "files/cz-dj.png", 0o644),
-          ("usr/share/doc/cz-dj/copyright", "files/copyright", 0o644),
-          ("usr/share/doc/cz-dj/README.md", "files/README.md", 0o644)])
-ALLOWED = (r"usr/bin/cz[-_.]?dj[^/]*", r"usr/(share|lib)/cz[-_.]?dj[^/]*/.+", r"usr/share/APPLaunch/.+",
-           r"usr/share/doc/cz-dj/.+")
+          (f"{LIB_DIR}/copyright", "files/copyright", 0o644),
+          (f"{LIB_DIR}/README.md", "files/README.md", 0o644)])
+# the store accepts only /usr/bin/cz-dj, /usr/lib/cz-dj, the desktop entry and the APPLaunch icon
+ALLOWED = (r"usr/bin/cz[-_.]?dj[^/]*", r"usr/(share|lib)/cz[-_.]?dj[^/]*/.+", r"usr/share/APPLaunch/.+")
 
 
 def read(rel):

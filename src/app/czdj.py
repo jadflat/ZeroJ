@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.17"
+VERSION = "0.8.18"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -174,6 +174,7 @@ class FrameDbg:
 MUSIC =os.path.expanduser(os.environ.get("CZDJ_MUSIC", "~/djmusic"))
 CACHE = os.path.expanduser(os.environ.get("CZDJ_CACHE", A.CACHE))
 CFG = os.path.expanduser(os.environ.get("CZDJ_CFG", "~/.config/cardputerzero/czdj.json"))
+CFG_LK = threading.Lock()                    # 0.8.18: the NAS and scan threads save too
 # 0.3.101: the recordings browser, the rename editor and the external video player.
 REC_LABEL = "Recordings"
 VIDEO_TOOL_ENV = "CZDJ_VIDEO"                 # "python|fake.py" for the PC test; ffmpeg on the device
@@ -3394,9 +3395,11 @@ class Engine:
             self.phones_busy = False
 
     def _phones_off(self):
+        p, self.phones = self.phones, None
+        if p is None:                             # already off (a job and close ran into each other)
+            return
         LIB.djeng_phones(-1)
         time.sleep(0.05)                          # let the audio thread finish a write in progress
-        p, self.phones = self.phones, None
         self.split = self.split_want
         try:
             p.stdin.close()
@@ -3441,7 +3444,7 @@ def needs_bulk(path):
     try:
         with np.load(A.paths(path, CACHE)[1], allow_pickle=False) as z:
             return int(z["ver"]) < A.VERSION or bool("partial" in z.files and int(z["partial"]))
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
         return True
 
 
@@ -3651,6 +3654,10 @@ def join(codec):
     emit(part_frac())
     return p.wait()
 if join(["libmp3lame", "-compression_level", "7"]) and join(["aac", "-aac_coder", "fast"]):
+    try:
+        os.remove(part)                          # no half-muxed .part left beside the recordings
+    except OSError:
+        pass
     sys.exit(1)
 if fadv and hasattr(os, "posix_fadvise"):
     try:
@@ -4104,7 +4111,12 @@ class CardCopy:
                     self.lasterr = "source gone"
                     continue
                 if not it["isdir"]:
-                    st = os.stat(src)
+                    try:
+                        st = os.stat(src)           # the stick can be pulled while the scan runs
+                    except OSError:
+                        self.failed += 1
+                        self.lasterr = "source gone"
+                        continue
                     add(it, src, it["dest"], st.st_size, st.st_mtime)
                     continue
 
@@ -4117,7 +4129,12 @@ class CardCopy:
                         p = os.path.join(base, n)
                         if n.startswith(".") or not n.lower().endswith(A.EXTS) or os.path.islink(p):
                             continue
-                        st = os.stat(p)
+                        try:
+                            st = os.stat(p)         # the stick can be pulled while the scan runs
+                        except OSError:
+                            self.failed += 1
+                            self.lasterr = "source gone"
+                            continue
                         add(it, p, os.path.join(it["dest"], os.path.relpath(p, src)), st.st_size, st.st_mtime)
                     if self.stop.is_set():
                         break
@@ -4472,7 +4489,7 @@ class Jobs:
                         bad = self.bulk_bad
                         self.bulk_on, self.bulk_msg = False, f"done, {bad} failed" if bad else "all done"
                 continue
-            npz = None
+            npz = p = None
             try:
                 # idle disk priority: its writes must not hold up the decks' reads from the SD card
                 io = analysis_prefix(self.hold())
@@ -4504,8 +4521,14 @@ class Jobs:
                     elif line.startswith("E "):
                         self.err[path] = line[2:].strip()
                 p.wait()
-            except (OSError, ValueError):
+            except (OSError, ValueError):            # a cut-off progress line, or no child at all
                 npz = None
+                if p is not None:
+                    try:
+                        p.kill()
+                        p.wait()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
             prune_cache()
             with self.cv:
                 self.cur = None
@@ -4570,7 +4593,7 @@ def current(npz):
     """the cached analysis is from this version of djanalyze"""
     try:
         return int(A.load(npz).get("ver", 1)) >= A.VERSION
-    except (OSError, ValueError):
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile):   # a cache cut short: analyse again
         return False
 
 
@@ -4615,7 +4638,7 @@ def track_meta(path, lazy=False):
                     m = (str(d["title"]), str(d["artist"]), float(d["bpm"]), secs)
                 if not any((m[0], m[1], m[2])):
                     m = None
-            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+            except (OSError, ValueError, KeyError, TypeError, EOFError, zipfile.BadZipFile):
                 m = None
     # meta_patch.diff: repair a poor cache row from embedded tags only when its title is
     # the raw filename or its artist is blank. Cache BPM/duration always win; with no
@@ -4632,10 +4655,11 @@ def track_meta(path, lazy=False):
         return m
 
     # A Rekordbox track: the small in-memory DB, never a filesystem walk here.
-    if rbmeta and _rb_index is not None and _rb_root and _under(path, _rb_root):
-        rm = _rb_index.get(path)
+    idx = _rb_index                                  # one read: the USB scan thread clears it
+    if rbmeta and idx is not None and _rb_root and _under(path, _rb_root):
+        rm = idx.get(path)
         if rm:
-            r = (rm.title, rm.artist, _rb_index.bpm_for(rm), rm.seconds)
+            r = (rm.title, rm.artist, idx.bpm_for(rm), rm.seconds)
             if any(r):
                 return r
 
@@ -6059,7 +6083,7 @@ HELP = [
         ("Once", "open the drive: the message shows"),
         ("", "what to type in a terminal"),
         ("Always", "one-time rule: see README.md in"),
-        ("", "the cz-dj folder in usr/share/doc"),
+        ("", "the cz-dj folder in usr/lib"),
         ("Unplug", "any time: nothing is written")]),
 ]
 
@@ -6882,8 +6906,11 @@ class App:
         for d in self.decks:
             d.pfl = False                # headphones: no cue at start, the master off
         MIX.cue_mst = 0
-        MIX.pvol = min(1.0, max(0.0, float(self.cfg.get("pvol", 0.8))))
-        MIX.mvol = min(1.0, max(0.0, float(self.cfg.get("mvol", 0.4))))    # 0.3.66: master level
+        for _k, _d in (("pvol", 0.8), ("mvol", 0.4)):      # 0.8.18: a hand-edited value must not stop the start
+            try:
+                setattr(MIX, _k, min(1.0, max(0.0, float(self.cfg.get(_k, _d)))))
+            except (TypeError, ValueError):
+                setattr(MIX, _k, _d)
         self.btv, self.btv_acc = (None, None), 0.0   # 0.3.66: (Bluetooth sink, its volume %) for esc > BT volume
         try:
             self.btbuf = int(self.cfg.get("btbuf", 0)) % len(BT_BUF_LABELS)
@@ -6898,8 +6925,11 @@ class App:
             self.spk = SpeakerKeep(lambda: self.eng.spk_on or jack_in())   # 0.3.175: the jack needs the switch on too
             self.spk.start()
         self.quant = bool(self.cfg.get("quant", True))
-        self.pstep_i = int(self.cfg.get("pstep", 0)) % len(PITCH_STEPS)
-        self.range_i = int(self.cfg.get("trange", 0)) % len(RANGES)       # default ±8%
+        try:                                               # 0.8.18: a hand-edited value must not stop the start
+            self.pstep_i = int(self.cfg.get("pstep", 0)) % len(PITCH_STEPS)
+            self.range_i = int(self.cfg.get("trange", 0)) % len(RANGES)   # default ±8%
+        except (TypeError, ValueError):
+            self.pstep_i, self.range_i = 0, 0
         self.cfg_dirty = 0.0             # cue points changed: saved half a second later
         self.cfg["cfg_ver"] = CFG_VER
         for k in ("bt_adapter", "bt_speaker", "bt_speaker_name"):    # always there: threads only change them
@@ -6924,15 +6954,18 @@ class App:
         os.makedirs(CACHE, exist_ok=True)
         self.drops = DropLog(self.eng, os.path.join(CACHE, "dropouts.log"))
         self.drops.diag = getattr(LIB, "djeng_diag", None)
-        self.zoom = int(self.cfg.get("zoom", 1)) % len(ZOOMS)
-        self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
-        set_wave_pal(self.wpal)
-        self.look = int(self.cfg.get("look", 0)) % len(LOOKS)   # 0.3.44: Pioneer (0) by default
         # 0.8.2: one view only, Twin CDJ Wide (the split Twin screen is gone). The saved view is
         # ignored; the Wide colours were col2 on older builds, or col1 on a view2 cfg.
         self.view = 0
-        _c = self.cfg.get("col2", self.cfg.get("col1", 0)) if not self.cfg.get("view2")             else self.cfg.get("col1", 0)
-        self.cols = [int(_c) % len(SCHEMES[0])]
+        try:                                                # 0.8.18: a hand-edited value must not stop the start
+            self.zoom = int(self.cfg.get("zoom", 1)) % len(ZOOMS)
+            self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
+            self.look = int(self.cfg.get("look", 0)) % len(LOOKS)   # 0.3.44: Pioneer (0) by default
+            _c = self.cfg.get("col2", self.cfg.get("col1", 0)) if not self.cfg.get("view2")             else self.cfg.get("col1", 0)
+            self.cols = [int(_c) % len(SCHEMES[0])]
+        except (TypeError, ValueError):
+            self.zoom, self.wpal, self.look, self.cols = 1, 2, 0, [0]
+        set_wave_pal(self.wpal)
         self.set_colours()
         if self.cfg.get("comp") not in (*COMP_PRESETS, "Custom"):
             self.cfg["comp"] = "Off"
@@ -7188,12 +7221,13 @@ class App:
         _c0 = time.perf_counter()
         try:
             os.makedirs(os.path.dirname(CFG), exist_ok=True)
-            with open(CFG + ".tmp", "w") as f:
-                json.dump(self.cfg, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(CFG + ".tmp", CFG)
-        except OSError:
+            with CFG_LK:                             # two writers must not interleave in the .tmp
+                with open(CFG + ".tmp", "w") as f:
+                    json.dump(dict(self.cfg), f)     # a copy: a worker may add a key meanwhile
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(CFG + ".tmp", CFG)
+        except (OSError, RuntimeError):
             pass
         if getattr(self, "fd", None) is not None:
             self.fd.sync("save_cfg", time.perf_counter() - _c0)
@@ -8002,11 +8036,17 @@ class App:
                     self.list_dir()
                     self.sel = next((i for i, e in enumerate(self.entries) if e[0] == cur), self.sel)
             self.usb_busy = False
+
+        def run():
+            try:
+                job()
+            finally:
+                self.usb_busy = False       # an error in the scan must not switch the hotplug look off
         if wait:
-            job()
+            run()
         elif not self.usb_busy:
             self.usb_busy = True
-            threading.Thread(target=job, daemon=True).start()
+            threading.Thread(target=run, daemon=True).start()
 
     def usb_open(self, dev):
         lab = next((x[1] for x in self.usb if x[0] == dev), dev)
@@ -10020,7 +10060,8 @@ class App:
     def menu_back(self, name):
         """to the menu that holds the entry `name`, with it selected"""
         self.menu_remember()
-        g = next((g for g in GROUPS.values() if name in g), MENU)
+        # 0.8.18: the rows of the picker lists (Master, Phones, HDMI modes) are in these menus too
+        g = next((g for g in (*GROUPS.values(), AUDMENU, HDMI_MENU, BTMENU, NETMENU) if name in g), MENU)
         self.menu, self.menu_i = g, g.index(name)
         self.menu_remember(g, self.menu_i)
 
@@ -11533,9 +11574,9 @@ class App:
                 self.usb_seen = t
                 return
             self.usb_seen = t
-            with open(f) as h:
+            with open(f, errors="replace") as h:     # a drive label can be in any bytes
                 self.toast(h.readline().strip()[:60], 4.0)
-        except OSError:
+        except (OSError, ValueError):
             self.usb_seen = 0
 
     def aud_migrate(self):
@@ -11616,10 +11657,11 @@ class App:
                 else:
                     self.aud_msg = "Used when " + f.title() + " is a Bluetooth output"
         elif m == "Rename":
-            if not self.aud_devs:
+            devs = self.aud_devs                     # one read: the refresh thread replaces the list
+            if not devs:
                 self.aud_msg = "No outputs found yet"
             elif k in ("enter", "space"):
-                d = self.aud_devs[self.aud_ren % len(self.aud_devs)]
+                d = devs[self.aud_ren % len(devs)]
                 self.edit = ["Name", self.aud["names"].get(d["key"], "")]
                 self.name_key = d["key"]
             else:
@@ -12014,9 +12056,9 @@ class App:
                 if known is not None and not known.get("paired"):
                     b["msg"] = "Pairing…"
                     ok, err = BT.trust_pair(mac)       # 0.3.163: one step: pair, then connect
-                if ok:
+                if ok:                                  # only after a pairing that worked
                     d = next((d for d in BT.devices()[0] if d["mac"] == mac), None)
-                ok, err = BT.trust_pair(mac) if d and not d["paired"] else (True, "")
+                    ok, err = BT.trust_pair(mac) if d and not d["paired"] else (True, "")
                 if ok:                                  # a new speaker is paired first
                     ok, err = BT.connect(mac)
             elif what == "disconnect":
@@ -12161,7 +12203,10 @@ class App:
                 if t == "N":
                     sc["sub"] = v
                 elif t == "P":
-                    sc["prog"] = float(v)
+                    try:
+                        sc["prog"] = float(v)      # a cut-off line (the scan was killed) is ignored
+                    except ValueError:
+                        pass
                 elif t == "H":
                     ip, _, name = v.partition(" ")
                     h = sc["hosts"] + [(ip, name.strip())]
@@ -12391,8 +12436,9 @@ class App:
                 return
             if f == "Name":                      # esc > Audio outputs > Rename; empty = the default name
                 key, self.name_key = self.name_key, None
-                if key is None and self.aud_devs:
-                    key = self.aud_devs[self.aud_ren % len(self.aud_devs)]["key"]
+                devs = self.aud_devs                # one read: the refresh thread replaces the list
+                if key is None and devs:
+                    key = devs[self.aud_ren % len(devs)]["key"]
                 if key is not None:
                     t = t.strip()[:20]
                     if t:
@@ -12503,8 +12549,12 @@ class App:
                 conf = (f'monitor.bluez.rules = [ {{ matches = [ {{ node.name = "~bluez_output.*" }} ], '
                         f'actions = {{ update-props = {{ node.latency = "{BT_BUF_SAMPLES[idx]}/48000" '
                         'session.suspend-timeout-seconds = 0 } } } ]\n')
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                tmp = path + ".%d.tmp" % threading.get_ident()   # two quick taps must not interleave
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
                     f.write(conf)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
             except OSError:
                 pass
         threading.Thread(target=job, daemon=True).start()
@@ -12586,8 +12636,8 @@ class App:
                 return PLACE_LABELS[v] + ("" if self.cfg.get("bt_radio", {}).get(f) in PLACE_CHOICES
                                          else " (pref)")
             if m == "Rename":
-                return self.aud_name(self.aud_devs[self.aud_ren % len(self.aud_devs)]["key"], full) \
-                    if self.aud_devs else "-"
+                devs = self.aud_devs                # one read: the refresh thread replaces the list
+                return self.aud_name(devs[self.aud_ren % len(devs)]["key"], full) if devs else "-"
             if m == "Refresh":
                 return "reading\u2026" if self.aud_busy else f"{len(self.aud_devs)} outputs"
             return ""

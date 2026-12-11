@@ -2,14 +2,15 @@
 
 ## 1. Version
 
-One version, three places (plus the notes):
+One version, four places (plus the notes):
 
 | Where | What |
 |---|---|
 | `src/app/czdj.py` | `VERSION = "x.y.z"` (shown in the app and the intro) |
 | `control` | `@VERSION@`, filled in by `build_deb.py` |
 | `CHANGELOG.md` | the top `## x.y.z` heading |
-| `tools/check_version.py` | checks the three agree: `python -B tools/check_version.py` |
+| `packaging/app-builder.json` | `"version"`: the store manifest must match the `.deb` |
+| `tools/check_version.py` | checks the four agree: `python -B tools/check_version.py` |
 
 Bump it for every change that reaches the board, then add the CHANGELOG entry.
 
@@ -53,8 +54,9 @@ dpkg-deb --contents dist/cz-dj_<ver>_arm64.deb
 ```
 
 Expect: `/usr/bin/cz-dj`, `/usr/lib/cz-dj/*.py`, `bin/*.so`, `fb_mirror`,
-`hvs_mirror`, the desktop entry and icon, and `usr/share/doc/cz-dj/`. No
-services, no setuid, no maintainer scripts.
+`hvs_mirror`, `copyright`, `README.md`, the desktop entry and icon. Nothing
+outside `/usr/bin/cz-dj`, `/usr/lib/cz-dj` and `/usr/share/APPLaunch` (the
+store's install-path rule). No services, no setuid, no maintainer scripts.
 
 ## 4. Install on the board
 

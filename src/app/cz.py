@@ -266,7 +266,10 @@ class Keys:
 
     def poll(self, timeout):
         """Yields key names (e.g. 'up', 'enter', 'esc', 'a') on press and auto-repeat."""
-        if not select.select([self.dev.fd], [], [], timeout)[0]:
+        try:
+            if not select.select([self.dev.fd], [], [], timeout)[0]:
+                return
+        except (OSError, ValueError):            # the keyboard was unplugged (USB or Bluetooth)
             return
         cmds = self.vol() if self.volume else None
         try:
@@ -285,7 +288,7 @@ class Keys:
                             run_volume_cmd(cmds[n])
                         continue
                     yield n
-        except BlockingIOError:
+        except OSError:                           # BlockingIOError, or the device went away
             return
 
     def grab(self):

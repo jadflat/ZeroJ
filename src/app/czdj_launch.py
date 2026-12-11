@@ -288,9 +288,12 @@ def apply(mode):
     if mode == PANEL:
         return
     active = run(["systemctl", "--user", "is-active", "--quiet", SERVICE]) == 0
-    try:
-        with open(state_path(), "w") as f:
+    try:                                               # atomic: a kill mid-write left cleanup nothing to undo
+        with open(state_path() + ".tmp", "w") as f:
             json.dump({"mirror": active}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(state_path() + ".tmp", state_path())
     except OSError:
         pass
     if active:                                         # two mirrors, or one over the app's own picture

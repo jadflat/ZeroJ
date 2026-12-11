@@ -6,7 +6,7 @@ Cache: <cache>/<key>.pcm  s16le stereo 44100 Hz (the deck plays it with np.memma
        <cache>/<key>.npz  frames, bpm, grid0 (s), gain, wave (N x 4 uint8: peak, low, mid, high per 1/100 s),
                           title, artist
 Run as its own process (nice) so the player's audio thread never waits on it."""
-import hashlib, json, os, re, subprocess, sys, tempfile, threading, time
+import hashlib, json, os, re, subprocess, sys, tempfile, threading, time, zipfile
 import numpy as np
 
 SR = 44100
@@ -63,7 +63,8 @@ def key_of(path):
         if path not in NET:
             raise
         size, mt = NET[path]
-    return hashlib.sha1(f"{os.path.abspath(path)}|{size}|{int(mt)}".encode()).hexdigest()[:16]
+    # surrogateescape: a name that is not UTF-8 (from a Windows/FAT stick) still has a stable key
+    return hashlib.sha1(f"{os.path.abspath(path)}|{size}|{int(mt)}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
 def paths(path, cache=CACHE):
@@ -222,7 +223,7 @@ class Stream:
     finish() is True when every byte came"""
 
     def __init__(self, cmd, size):
-        self.cmd, self.size, self.got, self.head, self.err = cmd, size, 0, b"", tempfile.TemporaryFile("w+")
+        self.cmd, self.size, self.got, self.head, self.err = cmd, size, 0, b"", tempfile.TemporaryFile("w+b")
 
     def start(self, sink):
         self.sp = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=self.err)
@@ -272,7 +273,7 @@ class Stream:
 
     def why(self):
         self.err.seek(0)
-        t = self.head.decode("latin-1") + " " + self.err.read()
+        t = self.head.decode("latin-1") + " " + self.err.read().decode("utf-8", "replace")
         m = re.search(r"NT_STATUS_\w+", t)
         return m.group(0) if m else f"stream broke ({self.got} of {self.size} bytes)"
 
@@ -289,7 +290,7 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
     old_partial = False
     try:
         old_partial = int(load(npz).get("partial", 0)) == 1
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):   # a cache cut short by a power loss
         pass
     report = early and not old_partial       # no R/U for a restarted analysis: its pcm is a different file
     inplace = report
@@ -299,7 +300,7 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
                 os.remove(f)
             except OSError:
                 pass
-    log = tempfile.TemporaryFile("w+")         # ffmpeg's log (a file: a full pipe would stall the decode)
+    log = tempfile.TemporaryFile("w+b")        # ffmpeg's log (a file: a full pipe would stall the decode)
     p = subprocess.Popen(["ffmpeg", "-v", "info", "-nostats", "-hide_banner", "-nostdin" if stream is None else "-y",
                           "-i", path if stream is None else "pipe:0", "-map", "0:a:0",
                           "-af", f"aformat=channel_layouts=stereo,volume={HEADROOM:.6f},ebur128=framelog=quiet,"
@@ -371,7 +372,7 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
     bpm, first = tempo(fe[:, 4])
     first_s = (first * HOP + WIN / 2 - HOP / 2) / SR
     log.seek(0)
-    txt = log.read()
+    txt = log.read().decode("utf-8", "replace")     # a file name that is not UTF-8 is in the log
     lufs = lufs_of(txt)
     log.close()
     if stream:                                         # no ffprobe on a stream: the tags from ffmpeg's log
