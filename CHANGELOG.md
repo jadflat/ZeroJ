@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.18
+
+- **Store prep:** the package keeps its documentation in `/usr/lib/cz-dj` (the store's
+  install-path rule), `sudo` is a dependency, and the listing now says that the Bluetooth audio
+  repair can ask for the administrator password (opening a USB drive never does).
+- **Crash fixes:** unplugging a USB or Bluetooth keyboard, a damaged analysis cache, a damaged
+  settings value at start-up, and the Master/Phones/HDMI choice lists each stopped the app.
+- The Rekordbox scan cannot leave the USB look off, a NAS copy in progress is not pruned, and a
+  host name that is not valid UTF-8 no longer stops Find NAS.
+- The launcher writes its HDMI state atomically, and the analyser reads ffmpeg's log for a track
+  whose name is not UTF-8.
+
 ## 0.8.17
 
 - Removed the dormant synth text from the app help and public docs.

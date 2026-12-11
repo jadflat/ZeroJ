@@ -501,10 +501,12 @@ def pair(mac, _retry=False):
         if not _retry and _other(a):
             return pair(mac, _retry=True)
         return False, "adaptor will not power on: " + err
+    s = _Session(45)
+    if not s.p:                                # nothing would answer the agent's questions
+        return False, "bluetoothctl did not start"
     if d["blocked"]:                           # a block left by an earlier _release would refuse the pairing
         _set(d["path"], DEVICE_IF, "Blocked", False)
     released = _release(others) if d["audio"] else []
-    s = _Session(45)
     result = [(False, "pairing failed")]
     try:
         s.wait("Agent registered", 4)

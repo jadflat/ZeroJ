@@ -317,6 +317,8 @@ def prune(cache, keep=()):
     fs = []
     for root, _, names in os.walk(os.path.join(cache, "net")):
         for n in names:
+            if n.endswith(".part"):                    # a copy that is still coming in
+                continue
             f = os.path.join(root, n)
             try:
                 st = os.stat(f)
@@ -348,7 +350,7 @@ def own_ip():
 def nb_name(ip):
     """the host's NetBIOS name (nmblookup), else its DNS name, else ''"""
     try:
-        r = subprocess.run(["nmblookup", "-A", ip], capture_output=True, text=True, timeout=3)
+        r = subprocess.run(["nmblookup", "-A", ip], capture_output=True, text=True, errors="replace", timeout=3)
         for ln in r.stdout.splitlines():
             m = re.match(r"^\s+(\S+)\s+<00> -\s+(<GROUP>)?", ln)
             if m and not m.group(2):
