@@ -5,6 +5,16 @@
   "bin_name": "cz-dj",
   "store": {
     "summary": "Two-deck DJ mixer with sync, loops, hot cues, EQ, headphone cue and recording",
+    "locales": {
+      "zh-CN": {
+        "title": "ZeroJ",
+        "summary": "双碟 DJ 混音器：同步、循环、Hot Cue、均衡器、耳机监听与录音"
+      },
+      "ja": {
+        "title": "ZeroJ",
+        "summary": "2デッキ DJ ミキサー：シンク、ループ、ホットキュー、EQ、ヘッドホンキュー、録音"
+      }
+    },
     "categories": [
       "Media"
     ],
