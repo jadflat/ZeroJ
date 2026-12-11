@@ -4,6 +4,8 @@
 
 - A damaged analysis cache (for example after a power loss) no longer stops a track from
   loading: the analyser rebuilds it.
+- The waveforms and jog wheels hold 60 fps on HDMI 1080: their draw threads now run at a
+  low real-time priority, so a busy moment no longer makes them skip a frame.
 
 ## 0.8.18
 
