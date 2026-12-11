@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.19
+
+- A damaged analysis cache (for example after a power loss) no longer stops a track from
+  loading: the analyser rebuilds it.
+
 ## 0.8.18
 
 - **Store prep:** the package keeps its documentation in `/usr/lib/cz-dj` (the store's
