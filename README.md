@@ -35,7 +35,8 @@ levels, equaliser, pitch step) are saved.
 <table>
 <tr><td align="center"><img src="docs/twin-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
 <tr><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td></tr>
-<tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td></tr>
+<tr><td align="center"><img src="docs/compressor.png" alt="Compressor on the Punchy preset" width="420"><br><sub>Compressor on the Punchy preset</sub></td><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
+<tr><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td></tr>
 </table>
 
 <p align="center"><img src="docs/waveform-colours.png" alt="Some of the 36 waveform colour sets" width="860"><br><sub>Some of the 36 waveform colour sets (menu <b>Display &gt; Waveform colours</b>)</sub></p>
