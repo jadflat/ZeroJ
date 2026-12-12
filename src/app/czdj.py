@@ -58,7 +58,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.19"
+VERSION = "0.8.25"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -181,6 +181,8 @@ VIDEO_TOOL_ENV = "CZDJ_VIDEO"                 # "python|fake.py" for the PC test
 VIDEO_FB_SIZE = {"fb0": (320, 170), "fb1": (1920, 1080)}   # fallback when the screen is unknown
 REC_STARTS = ("Immediately", "On play", "In 10 s", "In 15 s", "In 30 s")
 REC_START_DELAY = (0, 0, 10, 15, 30)
+REC_KINDS = ("Video", "Mix only")                # 0.8.20: what Start recording / Shift+R records
+REC_ENDS = ("Shift + R", "Auto @ last track end")   # 0.8.20: Shift+R always ends it too
 WARM_PREFIX = "mix_warm"                         # pre-started capture, removed if Record is cancelled
 # 0.3.101 task E: each skip measure is separately switchable for an A/B test; all default Off.
 E_NO_ANALYSE = bool(int(os.environ.get("CZDJ_E_NO_ANALYSE", "0")))
@@ -2131,7 +2133,8 @@ class DjDeck(C.Structure):
         [("eq", C.c_float * 3), ("filt", C.c_float), ("vol", C.c_float), ("kill", C.c_int32 * 3)] + \
         [(k, C.c_double) for k in ("pos", "rate_now", "trim", "ofs")] + \
         [(k, C.c_float) for k in ("level", "amp", "g")] + [("snap_n", C.c_int32), ("blip", C.c_int32)] + \
-        [("fx", C.c_int32), ("fx_dir", C.c_int32), ("fx_pos", C.c_float), ("fx_k_on", C.c_int32), ("fx_k", C.c_float), ("fx_p_on", C.c_int32), ("fx_p", C.c_float)]
+        [("fx", C.c_int32), ("fx_dir", C.c_int32), ("fx_pos", C.c_float), ("fx_k_on", C.c_int32), ("fx_k", C.c_float), ("fx_p_on", C.c_int32), ("fx_p", C.c_float)] + \
+        [("spos", C.c_double)]                  # 0.8.25: the loop's shadow position
 
 
 class DjMix(C.Structure):
@@ -3093,10 +3096,10 @@ class DropLog:
         new["xrun"] = xnew
         why = ""
         if self.diag is not None:                  # 0.3.85 engine: why the slowest block of this second was slow
-            a = (C.c_int64 * 5)()
+            a = (C.c_int64 * 6)()                  # 0.8.19: [5] = minor faults of the slowest block
             self.diag(a)
             new["fault"], self.flt = max(0, a[0] - self.flt), a[0]
-            why = (f"  mix {a[2] / 1000:.0f} ms (cpu {a[3] / 1000:.0f}, faults {a[4]}) lock {a[1] / 1000:.0f} ms")
+            why = (f"  mix {a[2] / 1000:.0f} ms (cpu {a[3] / 1000:.0f}, faults {a[4]}, minor {a[5]}) lock {a[1] / 1000:.0f} ms")
         new.setdefault("fault", 0)
         hit = [k for k in self.KINDS if new[k]]
         for k in hit:
@@ -3485,8 +3488,31 @@ def disk_free(path):
         return 1 << 62
 
 
-VID_FPS = 10
+VID_FPS = int(os.environ.get("CZDJ_VID_FPS", "10"))   # 0.8.19: tests try 25 (fbenc paces itself)
+VID_HALF = os.environ.get("CZDJ_VID_HALF", "1") != "0"   # 0.8.19: H.264 at half size: its CMA grab is 5 MB, not 18
+FBENC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fbenc")   # 0.8.19: half-size grab + hardware H.264
+VID_SESSION = os.environ.get("CZDJ_VID_SESSION", "0") == "1"   # 0.8.19: the session encoder (test only)
 VID_MIN_FREE = 500 << 20                       # video + WAV + the MP4 made from them
+
+
+def lit_window(col):
+    """0.8.19: a lit button's "lit window" look: (body, inner rim, label, label halo). The key looks pressed in
+    (dark body in its colour, coloured rim, sunken lip) and its label glows"""
+    def sc(k):
+        return tuple(max(0, min(255, int(c * k))) for c in col)
+    return sc(0.16), sc(0.55), tuple(int(c * 0.55 + 255 * 0.45) for c in col), sc(0.40)
+
+
+PBTN_CACHE = {}                                  # 0.8.19: pbutton sprites
+LIT_LIP = ((3, 3, 5), (60, 60, 70))                # sunken lip: top/left shadow, bottom/right highlight
+
+
+def lit_text(dr, xy, label, f, fg, halo):
+    """a glowing label: a 1 px halo in the button's colour, then the bright label"""
+    x, y = xy
+    for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        dr.text((x + ox, y + oy), label, font=f, fill=halo)
+    dr.text((x, y), label, font=f, fill=fg)
 
 
 def ffmpeg_seconds(line):
@@ -3565,6 +3591,10 @@ lead = float(data[6]) if len(data) > 6 else 0.0      # video pre-roll before the
 threads = bool(data[7]) if len(data) > 7 else False
 fadv = bool(data[8]) if len(data) > 8 else False
 wav_t0 = float(data[9]) if len(data) > 9 else 0.0    # 0.3.102: wall clock when the WAV opened
+raw = float(data[10]) if len(data) > 10 else 0.0    # 0.8.19: frames per second of a raw H.264 stream (0: an MKV)
+vin = ["-r", "%g" % raw, "-f", "h264"] if raw else []   # -r: the stream's own timing would win over -framerate
+pin = ["-f", "h264"] if raw else []                 # ffprobe has no -r
+secs = float(data[11]) if len(data) > 11 else 0.0   # 0.8.19: how long fbenc filmed, wall seconds   # 0.8.19: the raw stream has no timestamps
 a = max(0.0, (os.path.getsize(wav) - 44) / 192000.0)
 def fnum(v):
     try:
@@ -3575,19 +3605,34 @@ start = 0.0
 try:
     info = json.loads(subprocess.check_output(
         probe + ["-v", "error", "-show_entries", "format=duration,start_time",
-                 "-of", "json", video]))
+                 "-of", "json", *pin, video]))
     fmt = info.get("format") or {}
     dur = fnum(fmt.get("duration"))
     start = fnum(fmt.get("start_time"))
-except (OSError, ValueError, TypeError, KeyError):
+except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
     dur = 0.0
+if raw:                                              # 0.8.19: a raw stream has no duration: count its pictures
+    try:
+        n = subprocess.check_output(probe + ["-v", "error", *pin, "-count_packets", "-select_streams", "v:0",
+                                             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", video])
+        n = int(n.split()[0])
+        if secs > 1.0 and abs(n / secs - raw) > 0.02 * raw:
+            raw = n / secs                           # the encoder dropped pictures (25 fps under load): keep time
+            vin = ["-r", "%.4f" % raw, "-f", "h264"]
+        dur, start = n / raw, 0.0
+    except (OSError, ValueError, IndexError, subprocess.CalledProcessError):
+        dur = 0.0
 epoch = start > 1e8                                  # 0.3.102: -copyts writes wall-clock times
 d = dur - start if epoch else dur                    # format=duration is the END epoch then
 if d <= 0:
     d = max(0.1, a)
 VID_AV_TRIM = 0.15                                  # 0.3.100: sound trailed the picture by 0.11 and 0.26 s
 offset = start - wav_t0 if epoch and wav_t0 > 0 else None
-if offset is not None and abs(offset) <= 60:
+if raw:
+    # 0.8.19: the session encoder starts the file at its next IDR, so the picture is late by lead: the audio
+    # skips exactly that and the video is kept whole.
+    vskip, askip = max(0.0, -lead), max(0.0, lead)   # fbenc: lead < 0 when the picture began first
+elif offset is not None and abs(offset) <= 60:
     # 0.3.102: real timestamps. This covers the warm pre-roll, so lead is not subtracted as well.
     askip = max(0.0, offset)
     vskip = max(0.0, -offset)
@@ -3630,9 +3675,11 @@ def part_frac():
 def join(codec):
     th = ["-threads", "1"] if threads else []
     cmd = nice + ff + ["-nostdin", "-loglevel", "error", *th, "-progress", "pipe:1", "-y",
-        "-ss", "%.3f" % vskip, "-i", video, "-ss", "%.3f" % askip, "-i", wav,
+        *([] if raw and not vskip else ["-ss", "%.3f" % vskip]), *vin, "-i", video,
+        "-ss", "%.3f" % askip, "-i", wav,
         "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a"] + codec + [
-        "-b:a", "192k", "-shortest", "-shortest_buf_duration", "1", "-flush_packets", "1",
+        "-b:a", "192k", *(["-t", "%.3f" % total] if raw else ["-shortest", "-shortest_buf_duration", "1"]),
+        "-flush_packets", "1",
         "-f", "mp4", part]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
     def relay():
@@ -3689,6 +3736,10 @@ class VidRec:
         self.cap_t0 = 0.0                          # 0.3.103: first wall-clock capture out_time
         self.save_t0, self.shown, self.shown_t = None, 0.0, None   # 0.3.103: save creep state
         self.now = None                            # 0.3.103: optional test clock
+        self.sess = self.se = None                 # 0.8.19: the session encoder / this recording running on it
+        self.first_t = 0.0                         # 0.8.19: fbenc's wall clock of its first frame
+        self.film_s = 0.0                           # 0.8.19: how long fbenc filmed (seconds), 0: unknown
+        self.rd = None                             # the capture's progress reader thread
 
     def bump(self, lo, hi, frac=1.0):
         """stage weights: advance, never go backwards, and never claim 100 early"""
@@ -3720,6 +3771,18 @@ class VidRec:
         """a daemon reader: -progress lines never touch the audio or the UI thread's read path"""
         try:
             for line in pipe:
+                if cap and line.startswith("t0="):   # 0.8.19: fbenc's first frame, for the mux's offset
+                    try:
+                        self.first_t = float(line[3:])
+                    except ValueError:
+                        pass
+                    continue
+                if cap and line.startswith("frames="):   # 0.8.19: fbenc's last line: "frames=<n> secs=<s>"
+                    try:
+                        self.film_s = float(line.split()[1].split("=")[1])   # the seconds it ran
+                    except (ValueError, IndexError):
+                        pass
+                    continue
                 sec = ffmpeg_seconds(line)
                 if sec is None:
                     continue
@@ -3756,7 +3819,7 @@ class VidRec:
 
     @property
     def active(self):
-        return self.p is not None
+        return self.p is not None or self.se is not None
 
     @property
     def closing(self):
@@ -3774,10 +3837,22 @@ class VidRec:
     def nice(self, n):
         return ["nice", "-n", str(n)] if os.path.exists("/usr/bin/nice") else []
 
+    def half(self):
+        """0.8.19: True when fbenc films the screen: half size, straight into the hardware encoder. ffmpeg spent
+        ~22 s paging in its libraries under a playing set before its first frame; fbenc starts in 0.04 s"""
+        w, h = self.size
+        return (VID_HALF and VID_ENCODERS[self.enc][0] == "h264_v4l2m2m" and 640 < w <= 1920 and h <= 1088
+                and os.access(FBENC, os.X_OK))
+
     def command(self):
         w, h = self.size
         enc, opts = VID_ENCODERS[self.enc]
-        if enc == "h264_v4l2m2m" and 640 < w <= 1920 and h <= 1088:
+        if self.half():
+            # 0.8.19: every other row, pixel pairs averaged (17.6 ms of CPU a frame); at 960x540 the encoder takes
+            # ~5 MB of CMA, not ~18 MB, which stalled PipeWire when a recording started. Raw H.264 out; stdout
+            # has t0= (its first frame's wall clock) and out_time_us= progress lines
+            return self.nice(5) + [FBENC, self.dev, str(VID_FPS), self.video]
+        if enc == "h264_v4l2m2m" and 640 < w <= 1920 and h <= 1088 and not VID_HALF:
             pix, opts = ["-pix_fmt", "rgb565le"], ["-b:v", "3M", "-num_output_buffers", "2"]   # 0.3.98
         else:
             w, h = (w // 2, h // 2) if w > 640 else (w * 2, h * 2)
@@ -3793,15 +3868,27 @@ class VidRec:
     def spawn(self):
         self.t0 = time.monotonic()
         self.cap_t0 = 0.0                          # 0.3.103: each capture has its own epoch base
+        self.first_t, self.film_s = 0.0, 0.0
+        if self.half():
+            self.video = os.path.splitext(self.video)[0] + ".h264"
+        elif self.video.endswith(".h264"):         # fbenc gave out: ffmpeg writes an MKV again
+            self.video = os.path.splitext(self.video)[0] + ".mkv"
         self.p = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-        threading.Thread(target=self.read_progress, args=(self.p.stdout, True), daemon=True).start()
+        self.rd = threading.Thread(target=self.read_progress, args=(self.p.stdout, True), daemon=True)
+        self.rd.start()
 
     def start(self, dev, size, wav, warm=False):
         self.dev, self.size, self.wav, self.enc = dev, size, wav, 0
         base = os.path.splitext(wav)[0]
         self.video, self.out = base + "_screen.mkv", base + ".mp4"
         self.warm_wait, self.warm_t, self.lead = bool(warm), time.monotonic() if warm else 0.0, 0.0
+        s = None if warm else self.sess            # 0.8.19: a ready session encoder films this one instead
+        if s is not None and s.ok and s.dev == dev and s.size == size:
+            self.se, self.video = s, base + "_screen.h264"
+            self.t0, self.cap_t0 = time.monotonic(), 0.0
+            s.record_begin(self.video, self.wav_t0)
+            return
         self.spawn()
 
     def retarget(self, wav):
@@ -3809,7 +3896,7 @@ class VidRec:
         if not self.warm_wait:
             return
         old, base = self.video, os.path.splitext(wav)[0]
-        self.wav, self.video, self.out = wav, base + "_screen.mkv", base + ".mp4"
+        self.wav, self.video, self.out = wav, base + "_screen" + os.path.splitext(old)[1], base + ".mp4"
         self.lead = max(0.0, time.monotonic() - self.warm_t)
         if old != self.video:
             try:
@@ -3842,7 +3929,7 @@ class VidRec:
     def died(self):
         """True: the capture stopped by itself and no other encoder is left to try"""
         if self.p is None or self.p.poll() is None:
-            return False
+            return False if self.se is None else not self.se.alive   # 0.8.19: the session encoder gave out
         if time.monotonic() - self.t0 < 8 and self.enc + 1 < len(VID_ENCODERS):
             self.enc += 1
             try:
@@ -3856,6 +3943,7 @@ class VidRec:
         """end the capture; a thread then ends the WAV (wav_stop: an fsync, seconds on the card) and starts
         the mux"""
         p, self.p = self.p, None
+        s, self.se = self.se, None                 # 0.8.19: the session encoder stays, its recording ends here
         self.done, self.pct = False, 0.0
         self.dur = max(0.2, time.monotonic() - self.t0)
         self.save_t0 = (self.now or time.monotonic)()   # 0.3.103: save creep starts at stop
@@ -3863,36 +3951,265 @@ class VidRec:
         self.cap_t0 = 0.0                          # 0.3.103: rebase the capture flush after stop
         self.warm_wait = False
         self.stage = "wav"
-        if p is None:
+        if p is None and s is None:
             return
-        if p.poll() is None:
+        if p is not None and p.poll() is None:
             p.send_signal(signal.SIGINT if os.name != "nt" else signal.SIGTERM)
-        self.fin = threading.Thread(target=self.finish, args=(p, wav_stop))
+        self.fin = threading.Thread(target=self.finish, args=(p, wav_stop, s))
         self.fin.start()
 
-    def finish(self, p, wav_stop):
+    def finish(self, p, wav_stop, s=None):
         self.bump(0, 12, 0.0)                       # WAV close: no signal from mixrec, so mark entry and exit
         try:
+            if s is not None:                       # 0.8.19: the last pictures come out and close the file
+                s.record_end()
+                self.lead = s.lead                  # how late the first one was: the mux skips that much audio
+            elif self.video.endswith(".h264") and self.first_t > 0 and self.wav_t0 > 0:
+                self.lead = self.first_t - self.wav_t0   # 0.8.19 fbenc: < 0 when a warm start began before the WAV
             wav_stop()
         finally:
             self.bump(0, 12, 1.0)
             self.stage = "capture"
-            try:
-                p.wait(10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-            self.bump(12, 32, 1.0)                  # p.wait() returned: the MKV is complete
+            if p is not None:
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                if self.rd is not None:
+                    self.rd.join(2.0)               # 0.8.19: fbenc's frames= line is read before the mux
+            self.bump(12, 32, 1.0)                  # the capture file is complete
         if not (os.path.isfile(self.video) and os.path.getsize(self.video)):
             self.stage = "failed"
             return
         self.stage = "mux"
         arg = json.dumps([self.tool("ffmpeg"), self.tool("ffprobe"), self.video, self.wav, self.out,
-                          self.nice(19), self.lead, E_SAVE_THREADS, E_SAVE_FADVISE, self.wav_t0])
+                          self.nice(19), self.lead, E_SAVE_THREADS, E_SAVE_FADVISE, self.wav_t0,
+                          VID_FPS if self.video.endswith(".h264") else 0, self.film_s])
         self.mux = subprocess.Popen([sys.executable, "-c", VID_MUX, arg], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                     bufsize=1, start_new_session=True)
         threading.Thread(target=self.read_mux, args=(self.mux.stdout,), daemon=True).start()
+
+
+class VidSession:
+    """0.8.19: one h264_v4l2m2m encoder for the whole session. Starting it takes ~28 MB of CMA, which stalls PipeWire
+    while a deck plays, so it starts while nothing is audible, is primed with one frame and is then fed only while
+    a recording lasts. It reads the framebuffer itself; its Annex-B output is cut at IDR pictures: one file per
+    recording, which VID_MUX then takes as a raw H.264 stream"""
+
+    def __init__(self, vid, dev, size):
+        self.vid, self.dev, self.size = vid, dev, size
+        self.p, self.th = None, None                # the encoder and its feeder thread
+        self.lk, self.go = threading.Lock(), threading.Event()   # go: set when a recording begins
+        self.quit, self.fail = False, ""            # the app is closing / why it is unusable
+        self.primed, self.fed = False, 0.0          # its first picture came out / when the priming frame was taken
+        self.rec, self.t0, self.n, self.last = None, 0.0, 0, -1e9   # the recording being fed
+        self.n_out = self.n_in = 0                  # frames ever fed / pictures the encoder returned
+        self.want, self.k = False, 0                # waiting for the IDR / pictures dropped before it
+        self.path, self.fh, self.frames = "", None, 0   # the .h264 being written and its pictures
+        self.lead, self.wav_t0, self.wall0 = 0.0, 0.0, 0.0   # the first picture's time against the WAV's
+        self.sps, self.pps = b"", b""               # the latest parameter sets, written before a file's IDR
+
+    @staticmethod
+    def fits(size):
+        """the picture the old path gives to h264_v4l2m2m as rgb565le: the HDMI framebuffer"""
+        w, h = size
+        return VID_ENCODERS[0][0] == "h264_v4l2m2m" and 640 < w <= 1920 and h <= 1088
+
+    @property
+    def alive(self):
+        return self.p is not None and self.p.poll() is None and not self.fail
+
+    @property
+    def ok(self):
+        """ready to film. Primed once a picture came out (the CMA is taken by then); an encoder that holds its
+        one frame until a second arrives counts as primed 2 s after it took the first"""
+        return self.alive and (self.primed or self.fed > 0 and self.fed + 2.0 < time.monotonic())
+
+    def command(self):
+        w, h = self.size
+        return (self.vid.nice(5) + self.vid.tool("ffmpeg") +
+                ["-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
+                 "-framerate", str(VID_FPS), "-i", "pipe:0", "-c:v", "h264_v4l2m2m", "-b:v", "3M",
+                 "-num_output_buffers", "2", "-g", str(VID_FPS * 2), "-f", "h264", "pipe:1"])
+
+    def start(self):
+        if self.th is None and not self.quit:
+            self.th = threading.Thread(target=self._run, daemon=True)   # the first frame takes seconds
+            self.th.start()
+
+    def _snap(self, mm, stride):
+        """W*H*2 bytes as ffmpeg expects them: rows are copied when the framebuffer's stride is wider"""
+        w, h = self.size
+        if stride == w * 2:
+            # 0.8.19: a view, not a copy: os.write() reads the framebuffer in the kernel with the GIL released;
+            # a Python copy of its 4 MB (uncached memory) takes ~30 ms with the GIL held
+            return memoryview(mm)[:stride * h]
+        return b"".join(mm[y * stride:y * stride + w * 2] for y in range(h))
+
+    def _put(self, frame):
+        with self.lk:
+            self.n += 1
+            self.n_out += 1
+        fd = self.p.stdin.fileno()
+        while frame:
+            frame = frame[os.write(fd, frame):]
+
+    def _run(self):
+        """the feeder: opens the framebuffer, starts the encoder, primes it with one frame, then feeds VID_FPS
+        frames a second while a recording lasts. On time each frame is a new picture; behind schedule the same
+        one is sent again, so the frame count keeps the wall clock the mux expects"""
+        import mmap
+        w, h = self.size
+        try:
+            stride = w * 2
+            try:
+                with open("/sys/class/graphics/%s/stride" % os.path.basename(self.dev)) as f:
+                    stride = max(stride, int(f.read().split()[0]))
+            except (OSError, ValueError, IndexError):
+                pass
+            fd = os.open(self.dev, os.O_RDONLY)
+            try:
+                mm = mmap.mmap(fd, stride * h, access=mmap.ACCESS_READ)
+            finally:
+                os.close(fd)
+            self.p = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+            threading.Thread(target=self._read, daemon=True).start()
+            self._put(self._snap(mm, stride))      # prime: the encoder takes its memory now, while nothing plays
+            self.fed = time.monotonic()
+            frame = None
+            while not self.quit:
+                with self.lk:
+                    rec = self.rec
+                if rec is None:
+                    frame = None
+                    self.go.wait()                 # nothing to do until a recording begins
+                    self.go.clear()
+                    continue
+                due = rec + self.n / VID_FPS
+                now = time.monotonic()
+                if now < due:
+                    time.sleep(min(0.004, due - now))
+                    continue
+                if due > self.last + 0.5 / VID_FPS:   # on time: a fresh picture
+                    frame, self.last = self._snap(mm, stride), due
+                self._put(frame)                   # behind: the same picture again, to catch up
+        except (OSError, ValueError) as exc:
+            self.fail = self.fail or str(exc) or type(exc).__name__
+
+    def _quiet(self, fd):
+        """True when the encoder has said all it has for now (a fifth of a second without a byte)"""
+        try:
+            return not select.select([fd], [], [], 0.2)[0]
+        except (OSError, ValueError):                # a pipe this system cannot wait on: never assume
+            return False
+
+    def _cut(self, buf):
+        """feeds every complete NAL unit at the start of buf to _nal(); returns the unfinished rest"""
+        if not buf.startswith(b"\x00\x00\x01") and not buf.startswith(b"\x00\x00\x00\x01"):
+            j = buf.find(b"\x00\x00\x01")           # anything before the first start code is not a NAL unit
+            if j < 0:
+                return buf[-2:]                     # a start code may be split across reads
+            buf = buf[j:]
+        while True:
+            i = buf.find(b"\x00\x00\x01", 3)         # never the leading start code's own bytes
+            if i < 0:
+                return buf
+            self._nal(buf[:i - 1 if buf[i - 1] == 0 else i])   # a leading zero belongs to the next one
+            buf = buf[i:]
+
+    def _read(self):
+        """always drains the encoder, even idle: idle output is dropped, a recording keeps what follows its IDR.
+        A NAL unit ends at the next start code, so when the encoder falls silent the last one is taken as it is"""
+        buf = b""
+        try:
+            fd = self.p.stdout.fileno()
+            while True:
+                data = os.read(fd, 1 << 16)         # blocks: nothing happens while the encoder is idle
+                while data:
+                    buf = self._cut(buf + data)
+                    if self._quiet(fd):
+                        break
+                    data = os.read(fd, 1 << 16)
+                if buf:                             # quiet, or the end: the last NAL unit is complete
+                    self._nal(buf)
+                    buf = b""
+                if not data:
+                    return
+        except (OSError, ValueError) as exc:
+            self.fail = self.fail or str(exc) or "encoder output"
+
+    def _nal(self, nal):
+        """one NAL unit with its start code. Type is header & 0x1f: 1 a P picture's slice, 5 an IDR's, 7 SPS, 8 PPS"""
+        k = 3 if nal[2] == 1 else 4                 # the header follows 00 00 01, or 00 00 00 01
+        if len(nal) <= k:
+            return
+        t = nal[k] & 0x1f
+        with self.lk:
+            if t == 7:
+                self.sps = nal
+            elif t == 8:
+                self.pps = nal
+            elif 1 <= t <= 5 and len(nal) > k + 1 and nal[k + 1] & 0x80:   # the first slice of a picture
+                self.n_in += 1
+                self.primed = True
+                if self.fh is None:
+                    if not (self.want and t == 5):
+                        if self.want:
+                            self.k += 1            # before the IDR this recording starts at
+                        return
+                    self.lead = max(0.0, self.wall0 - self.wav_t0 + self.k / VID_FPS)   # the picture's real time
+                    self.fh = open(self.path, "wb")
+                    for x in (self.sps, self.pps):
+                        self.fh.write(x)
+                self.frames += 1
+            if self.fh is None:
+                return                             # idle, or a later slice of a dropped picture
+            self.fh.write(nal)
+            if self.rec is None and self.n_in >= self.n_out:
+                self._shut()                       # the recording ended and the last picture is in the file
+
+    def _shut(self):
+        fh, self.fh = self.fh, None
+        if fh is not None:
+            fh.close()
+
+    def record_begin(self, path, wav_t0):
+        """feed from now on; the file starts at the next IDR, up to 2 s away (-g 20)"""
+        with self.lk:
+            self.path, self.wav_t0, self.wall0 = path, wav_t0, time.time()
+            self.rec = self.t0 = time.monotonic()
+            self.want, self.k, self.frames, self.lead, self.n, self.last = True, 0, 0, 0.0, 0, -1e9
+        self.go.set()
+
+    def record_end(self):
+        """no more frames; True once the file is closed with a picture in it. An encoder that returned nothing
+        for over 3 s is given up on, so later recordings take the old path"""
+        with self.lk:
+            self.rec, self.want = None, False
+        end = time.monotonic() + 2.0
+        while self.fh is not None and self.alive and time.monotonic() < end:
+            time.sleep(0.01)                        # the encoder still holds the last pictures
+        with self.lk:
+            self._shut()
+            if not self.frames and time.monotonic() - self.t0 > 3.0:
+                self.fail = self.fail or "no picture"
+            return self.frames > 0
+
+    def close(self):
+        """app quit: its input ends, so the encoder flushes and leaves; it is killed 2 s later if it is still there"""
+        self.quit = True
+        self.go.set()
+        p, self.p = self.p, None
+        if p is None:
+            return
+        try:
+            p.stdin.close()
+            p.wait(2)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            p.kill()
 
 
 class VideoPlay:
@@ -5660,7 +5977,7 @@ DECK_KEYS = [
     dict(loop="6", cue="p", play="o", sync="i", filt="u", vol="y",
          minus="l", plus="enter", bands=("h", "j", "k"), nback="n", nfwd="m"),
 ]
-LOOP_SIZES = (0.25, 0.5, 1, 2, 4, 8, 16, 32)
+LOOP_SIZES = (0.03125, 0.0625, 0.125, 0.25, 0.5, 1, 2, 4, 8, 16, 32)   # 0.8.24: 1/32 1/16 1/8 added
 DTAP = 0.35                            # double-tap window (EQ kill, filter centre)
 RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
@@ -5857,7 +6174,7 @@ GROUPS = {
                 "Pop ups", "Pop up types", "Back"],
     "Keys": ["Remap keys", "Keys help", "Back"],
     "Pop up types": ["All", *POPUP_KINDS, "Back"],
-    "Recording": ["Record mix", "Record video", "Record start", "Back"],
+    "Recording": ["Start recording", "End recording", "Record type", "Record start", "Record end", "Back"],
 }
 
 
@@ -6052,9 +6369,11 @@ HELP = [
         ("SHIFT+SPACE", "Clear all ticks"),
         ("USB", "Rekordbox drives open at Contents")]),
     ("RECORDING", [
-        ("Record mix", "The master to a WAV; again: stop"),
-        ("Record video", "Screen and mix to MP4; again: stop"),
+        ("Start recording", "Video or mix only (Record type)"),
+        ("End recording", "Stop and save; cancels a wait"),
+        ("SHIFT+R", "Mix screen: start / end recording"),
         ("Record start", "Now, on play, or after 10-30 s"),
+        ("Record end", "Shift+R, or auto at the last track end"),
         ("N", "After a save: rename   OK: close"),
         ("Recordings", "Library folder of the saved mixes"),
         ("N", "There: rename the mix"),
@@ -7087,6 +7406,11 @@ class App:
         self.fix_last, self.fix_quiet = -1e9, 0.0      # last own reset, no action before
         self.key_last = 0.0
         self.vid = VidRec()
+        self.vids = None                            # 0.8.19: the session encoder; vid_tick starts it while silent
+        src = self.vid_source() if E_VIDEO_WARM else None
+        if src is not None and VID_SESSION and VidSession.fits(src[1]):
+            self.vids = VidSession(self.vid, src[0], src[1])
+            self.vid.sess = self.vids
         self.popup = None                        # 0.3.101 finished / failed save dialog
         self.quit_ask = None                     # quit while saving / playing: None, 0 = keep open, 1 = quit
         self.fxpick = None                       # 0.3.188: the effect list: [deck, FX button, effect]
@@ -7102,6 +7426,12 @@ class App:
             self.rec_start_i = int(self.cfg.get("rec_start", 0)) % len(REC_STARTS)
         except (TypeError, ValueError):
             self.rec_start_i = 0
+        try:                                     # 0.8.20: Record type and Record end
+            self.rec_kind_i = int(self.cfg.get("rec_kind", 0)) % len(REC_KINDS)
+            self.rec_end_i = int(self.cfg.get("rec_end", 0)) % len(REC_ENDS)
+        except (TypeError, ValueError):
+            self.rec_kind_i = self.rec_end_i = 0
+        self.rec_end_seen = False                 # 0.8.20: a deck played out since last frame
         try:                                     # 0.3.183: the effect on each controller FX button
             self.cfg.pop("fx_buttons", None)     # 0.3.184: new defaults, new key
             fb = [int(v) for v in self.cfg.get("fx_btn", FXB_DEF)]
@@ -7215,7 +7545,7 @@ class App:
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
-                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
+                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, rec_kind=self.rec_kind_i, rec_end=self.rec_end_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
         _c0 = time.perf_counter()
@@ -7465,7 +7795,8 @@ class App:
         mode = self.rec_start_i
         arm = {"kind": kind, "mode": mode, "at": time.monotonic() + REC_START_DELAY[mode],
                "src": src, "warm": False}
-        if kind == "video" and E_VIDEO_WARM and mode and src is not None:
+        if (kind == "video" and E_VIDEO_WARM and mode and src is not None
+                and not (self.vids is not None and self.vids.ok)):   # 0.8.19: a primed encoder needs no pre-start
             try:
                 self.vid.start(src[0], src[1], os.path.join(self.rec.out_dir, WARM_PREFIX), warm=True)
                 arm["warm"] = True
@@ -7510,6 +7841,41 @@ class App:
         else:
             self.toast("REC \u25cf " + str(self.rec.path or msg or "~/djmix"), 2.0)
         return True
+
+    def recording_any(self):
+        """0.8.20: a recording running or waiting to start"""
+        return self.rec_arm is not None or self.rec.active or self.vid.active
+
+    def rec_begin_ui(self):
+        """0.8.20: Start recording / Shift+R: the Record type, with the Record start wait"""
+        if self.recording_any():
+            self.toast("Already recording: End recording stops it", 2.0)
+            return
+        if self.rec_kind_i == 0:
+            self.vid_toggle()
+        else:
+            self.rec_toggle()
+
+    def rec_end_ui(self, say=None):
+        """0.8.20: End recording / Shift+R / auto end: stop and save, or cancel a wait"""
+        if self.rec_arm is not None:
+            self.rec_arm_cancel()
+        elif self.vid.active:
+            self.vid_stop(say)
+        elif self.rec.active:
+            self.rec_toggle()
+        else:
+            self.toast("Not recording", 1.5)
+
+    def rec_auto_end(self):
+        """0.8.20: Record end = auto: a deck reaching its track end while no deck plays ends the recording"""
+        new, self.rec_end_seen = self.rec_end_seen, False
+        if (new and self.rec_end_i == 1 and self.rec_arm is None and (self.rec.active or self.vid.active)
+                and not any(d.playing or d.preview for d in self.decks)):
+            if self.vid.active:
+                self.rec_end_ui("Last track ended: saving video")
+            else:
+                self.rec_end_ui()
 
     def rec_check(self, now):
         """called on every UI frame: cheap reads only; arming never blocks the audio thread"""
@@ -7587,7 +7953,13 @@ class App:
     def vid_tick(self):
         """once a second"""
         v = self.vid
+        s = self.vids
+        if s is not None and s.th is None and not self.master_audible():
+            s.start()                               # 0.8.19: its memory is taken while nothing plays
         if v.active and not v.warm_wait:
+            if v.se is not None:                    # 0.8.19: no -progress from the session encoder: count its frames
+                v.cap_s = max(v.cap_s, v.se.n / VID_FPS)
+                v.bump(12, 32, v.cap_s / max(0.2, v.dur))
             if v.died():
                 self.vid_stop("Video capture failed")
             elif not self.rec.active:
@@ -7609,7 +7981,8 @@ class App:
                 self.popup = ("ok", base, mmss(v.dur), os.path.dirname(v.out))
                 self.toast("Saved " + os.path.basename(v.out), 4.0)
             else:
-                kept = "WAV kept" + (" + MKV kept" if os.path.isfile(v.video) else "")
+                kept = "WAV kept" + (" + %s kept" % ("H264" if v.video.endswith(".h264") else "MKV")
+                                     if os.path.isfile(v.video) else "")   # 0.8.19: the session encoder leaves a .h264
                 self.popup = ("fail", "Video join failed", kept)
                 self.toast("Video join failed: files kept", 4.0)
             if self.rec_view or self.mode == "lib":
@@ -8897,25 +9270,50 @@ class App:
         if not d.loaded:
             return
         if d.loop:
+            if d.loop_beats < 1 and (d.playing or d.preview) and 0 <= d.c.spos < d.n:
+                d.jump = d.c.spos            # 0.8.25: a short loop rolls: back in time with the other deck
             d.loop = None
             return
         p = d.pos
-        s = d.floor_beat(p) if self.quant else p
-        d.loop = (max(0.0, s), max(0.0, s) + d.loop_beats * d.beatlen())
+        L = d.loop_beats * d.beatlen()
+        if d.loop_beats < 1 and L > 0:
+            s = self.loop_grid(d, p, L)           # 0.8.25: a short loop is always on its beat grid, in time
+        else:
+            s = d.floor_beat(p) if self.quant else p
+        d.loop = (max(0.0, s), max(0.0, s) + L)
         self.loop_last = d.idx
 
+    @staticmethod
+    def loop_grid(d, p, L):
+        """0.8.25: the start of the L-long slice of the beat grid that holds p"""
+        s = d.floor_beat(p)
+        return s + math.floor((p - s) / L) * L
+
     def loop_size(self, d, sign):
-        i = LOOP_SIZES.index(d.loop_beats) if d.loop_beats in LOOP_SIZES else 4
+        i = LOOP_SIZES.index(d.loop_beats if d.loop_beats in LOOP_SIZES else 4)
         i = int(np.clip(i + sign, 0, len(LOOP_SIZES) - 1))
         d.loop_beats = LOOP_SIZES[i]
         self.loop_last = d.idx
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
         if d.loop:
+            L = d.loop_beats * d.beatlen()
+            sp = d.c.spos
+            bl = d.beatlen()
+            if d.loop_beats < 1 and L > 0 and bl > 0 and 0 <= sp < d.n:
+                t = sp - round((sp - d.pos) / bl) * bl   # 0.8.25: in time with the track's shadow, whole beats
+                s = self.loop_grid(d, t, L)              # back to stay on the same bit of the track
+                d.loop = (s, s + L)
+                if d.playing or d.preview:
+                    d.jump = t
+                return self.loop_size_pop(d)
             s = d.loop[0]
-            e = s + d.loop_beats * d.beatlen()
+            e = s + L
             d.loop = (s, e)
             if d.pos >= e:
                 d.jump = s + (d.pos - s) % (e - s)
+        self.loop_size_pop(d)
+
+    def loop_size_pop(self, d):
         lb = d.loop_beats
         self.pop(f"Loop {d.name} {lb:g} beats" if lb >= 1 else f"Loop {d.name} 1/{round(1 / lb)} beat", 0.8)
 
@@ -9410,6 +9808,13 @@ class App:
                 self.fx_sel_held.discard(k)
                 return
             self.fx_sel_held.discard(k)
+        if k == "r" and v == 1 and shift:             # 0.8.20: Shift+R: start / end recording
+            self.used.add(k)                          # its release must not tap the filter
+            if self.recording_any():
+                self.rec_end_ui()
+            else:
+                self.rec_begin_ui()
+            return
         if k in HOT_KEYS and (shift or k in self.hot_hold):
             self.hot_key(k, v)
             return
@@ -9633,6 +10038,7 @@ class App:
             if d.end and d.loaded and not d.playing:
                 d.end = False
                 d.jump = d.cue
+                self.rec_end_seen = True        # 0.8.20: auto record end sees it (the flag is cleared here)
 
     def lib_show(self):
         """keep the selected row visible in the 8 rows x 16 px browser (nav_patch.diff)"""
@@ -9960,6 +10366,19 @@ class App:
                 self.cfg_dirty = time.monotonic()
                 self.toast("Record start: " + REC_STARTS[i], 1.8)
             return list(REC_STARTS), lambda: self.rec_start_i, set_rs
+        if m in ("Record type", "Record end"):                # 0.8.20
+            kind = m == "Record type"
+            labels = REC_KINDS if kind else REC_ENDS
+            def set_re(i, kind=kind, labels=labels):
+                if kind:
+                    self.rec_kind_i = i
+                    self.cfg["rec_kind"] = i
+                else:
+                    self.rec_end_i = i
+                    self.cfg["rec_end"] = i
+                self.cfg_dirty = time.monotonic()
+                self.toast(m + ": " + labels[i], 1.8)
+            return list(labels), (lambda: self.rec_kind_i) if kind else (lambda: self.rec_end_i), set_re
         if m == "Speaker":
             names = list(SPEAKERS)
 
@@ -10855,10 +11274,10 @@ class App:
                 self.cfg["rec_start"] = self.rec_start_i
                 self.cfg_dirty = time.monotonic()
                 self.toast("Record start: " + REC_STARTS[self.rec_start_i], 1.8)
-            elif m == "Record mix" and k in ("enter", "space"):
-                self.rec_toggle()                    # no held-key action; left/right ignored
-            elif m == "Record video" and k in ("enter", "space"):
-                self.vid_toggle()
+            elif m == "Start recording" and k in ("enter", "space"):
+                self.rec_begin_ui()
+            elif m == "End recording" and k in ("enter", "space"):
+                self.rec_end_ui()
             elif m in ("Reset devices", "Fix BT audio") and k in ("enter", "space"):
                 self.ask_what, self.ask = ("fix" if m == "Fix BT audio" else "reset"), 0
             elif m == "RB cue source":
@@ -12663,10 +13082,25 @@ class App:
             return ("On" if self.bt_on else "Off") + (
                 " \u00b7 " + (self.bt["status"].get("name") or self.bt["status"].get("mac"))[:None if full else 12]
                 if self.bt_on and self.bt["status"].get("mac") else "")
-        if self.rec_arm is not None and m in ("Record mix", "Record video"):
+        if self.rec_arm is not None and m == "Start recording":
             a = self.rec_arm
             return ("IN %ds" % max(0, math.ceil(a["at"] - time.monotonic())) if a["mode"] > 1
                     else "REC PAUSE")
+        if m == "Record type":
+            return REC_KINDS[self.rec_kind_i]
+        if m == "Record end":
+            return REC_ENDS[self.rec_end_i]
+        if m == "End recording":
+            return "cancel wait" if self.rec_arm is not None else ""
+        if m == "Start recording":
+            if self.vid.active:
+                elapsed = self.rec.status()[1]
+                return f"VIDEO {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
+            if self.vid.saving:
+                return f"SAVING {self.vid.save_percent()}%"
+            rec, elapsed, mib, _dropped = self.rec.status()
+            return (f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} {mib:.1f}M"
+                    if rec else REC_KINDS[self.rec_kind_i])
         if m == "Record start":
             return REC_STARTS[self.rec_start_i]
         if m == "Recording":
@@ -13188,7 +13622,7 @@ class App:
         """0.3.67: x0 / w let Twin CDJ draw the same CDJ wave in each 160 px half;
         the Classic call keeps its defaults and is unchanged. 0.8.0: h gives Twin CDJ Wide its shorter lane."""
         h = self.WH if h is None else h
-        if h == self.WH and CDRAW and self._c_wave(fr, d, y0, x0, w):
+        if CDRAW and self._c_wave(fr, d, y0, x0, w, h):     # 0.8.20: the wide lane too (h != WH)
             return
         wb, wc = (self.wave_bgs, self.wcol) if h == self.WH else (self.wave_bgs_wide, self.wcol_wide)
         reg = fr[y0:y0 + h, x0:x0 + w]
@@ -13265,14 +13699,22 @@ class App:
         reg[h - 1, cx - 4:cx + 4] = (255, 255, 255)
         reg[h - 2, cx - 3:cx + 3] = (255, 255, 255)
 
-    def _c_wave(self, fr, d, y0, x0=0, w=W):
-        """0.3.75: wave() in C (cmix_wave_x); False when these arrays are not what it takes"""
-        h = self.WH
+    def _c_wave(self, fr, d, y0, x0=0, w=W, h=None):
+        """0.3.75: wave() in C (cmix_wave_x); False when these arrays are not what it takes.
+        h is the lane's height: WH (Classic, Twin) or WWH (Twin Wide)."""
+        if h is None:
+            h = self.WH
+        if h == self.WH:
+            bgs, cols = self.wave_bgs, self.wcol
+        elif h == self.WWH:
+            bgs, cols = self.wave_bgs_wide, self.wcol_wide
+        else:
+            return False
         if not d.loaded:
-            fr[y0:y0 + h, x0:x0 + w] = self.wave_bgs[d.idx][:, x0:x0 + w]
+            fr[y0:y0 + h, x0:x0 + w] = bgs[d.idx][:, x0:x0 + w]
             return True
         arr = d.zw[self.zoom]
-        pf, pb, pa = _ptr(fr), _ptr(self.wave_bgs[d.idx]), _ptr(arr)
+        pf, pb, pa = _ptr(fr), _ptr(bgs[d.idx]), _ptr(arr)
         if pf is None or pb is None or pa is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4:
             return False
         pps = ZOOMS[self.zoom]
@@ -13290,7 +13732,7 @@ class App:
         cue_x = int(d.cue / SR * pps) - c0
         b = d.beat(d.heard())
         glow = 0.22 + (0.5 * (1 - (b - math.floor(b))) ** 3 if d.playing else 0.0)
-        lc, mc, hc = self.wcol
+        lc, mc, hc = cols
         CMIX.cmix_wave_x(pf, W, H, x0, w, y0, h, pb, pa, len(arr), c0, _ptr(lc), _ptr(mc), _ptr(hc),
                          la, lb, k0, k1, spb, d.grid0, pps, cue_x, glow)
         return True
@@ -13486,9 +13928,14 @@ class App:
         kw = max(20, int(round(F8B.getlength(lab))) + 8)
         kx = x0 + 28 - kw // 2
         k = fr[self.PY + 35:self.PY + 44, kx:kx + kw]
-        if on:
-            k[:] = col
-            k[0, 1:-1] = [min(255, c + 60) for c in col]
+        if on:                                      # 0.8.19: pbutton's lit window, as pixels
+            body, rim, _, _ = lit_window(col)
+            sh, hi = LIT_LIP
+            k[:] = body
+            k[1, 1:-1] = k[-2, 1:-1] = rim
+            k[1:-1, 1] = k[1:-1, -2] = rim
+            k[0, :] = k[:, 0] = sh
+            k[-1, 1:] = k[1:, -1] = hi
         else:
             k[:] = [int(c * 0.5) for c in col] if CYBER else (12, 12, 14)
             k[1:-1, 1:-1] = (12, 10, 24) if CYBER else (40, 40, 46)
@@ -13759,11 +14206,44 @@ class App:
         fr[hy:hy + w, hx:hx + w] = r.reshape(w, w, 3)
 
     def pbutton(self, dr, x, y, w, h, label, on, col, f=F8B):
-        """a DJM rubber button: lit = its colour, off = dark with a dim label"""
+        """a DJM rubber button: lit = pressed in with a glowing label (0.8.19 "lit window"), off = dark with a
+        dim label"""
+        if dr._np is not None and h >= 12:           # 0.8.19: panel canvas: blit a cached sprite of the button
+            px, py = x & 1, y & 1                          # text rounds half to even: keep x / y's parity
+            key = (label, on, col, w, h, id(f), CYBER, LIGHT, px, py)
+            sp = PBTN_CACHE.get(key)
+            if sp is None:
+                tw = dr.textlength(label, font=f)
+                if tw + 4 > w:
+                    sp = False                       # a label that overhangs its box: always drawn in place
+                else:
+                    cv = np.zeros((H, W, 3), np.uint8)       # the C helpers assume a W x H canvas
+                    sd = FastDraw(cv)
+                    self.pbutton_draw(sd, px, py, w, h, label, on, col, f)
+                    sp = np.array(sd._np if sd._np is not None else np.asarray(sd.img))[py:py + h, px:px + w]
+                if len(PBTN_CACHE) > 256:
+                    PBTN_CACHE.clear()
+                PBTN_CACHE[key] = sp
+            if sp is not False:
+                dr._np[y:y + h, x:x + w] = sp
+                return
+        self.pbutton_draw(dr, x, y, w, h, label, on, col, f)
+
+    def pbutton_draw(self, dr, x, y, w, h, label, on, col, f=F8B):
         if on:
-            dr.rectangle((x, y, x + w - 1, y + h - 1), fill=col)
-            dr.line((x + 1, y, x + w - 2, y), fill=tuple(min(255, c + 60) for c in col))
-            tc = (12, 12, 14) if 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2] >= 140 else (250, 250, 252)
+            body, rim, tc, halo = lit_window(col)
+            sh, hi = LIT_LIP
+            dr.rectangle((x, y, x + w - 1, y + h - 1), fill=body)
+            dr.rectangle((x + 1, y + 1, x + w - 2, y + h - 2), outline=rim)
+            dr.line((x, y, x + w - 1, y), fill=sh)
+            dr.line((x, y, x, y + h - 1), fill=sh)
+            dr.line((x, y + h - 1, x + w - 1, y + h - 1), fill=hi)
+            dr.line((x + w - 1, y + 1, x + w - 1, y + h - 1), fill=hi)
+            if h >= 12:
+                dr.line((x + 2, y + 2, x + w - 3, y + 2), fill=sh)
+            tw = dr.textlength(label, font=f)
+            lit_text(dr, (x + (w - tw) / 2, y + (h - 9) / 2), label, f, tc, halo)
+            return
         elif CYBER:
             dr.rectangle((x, y, x + w - 1, y + h - 1), fill=(12, 10, 24), outline=tuple(int(c * 0.5) for c in col))
             tc = tuple(int(c * 0.8) for c in col)
@@ -13773,6 +14253,19 @@ class App:
             tc = tuple(min(255, int(c * 0.8 + 45)) for c in col) if LIGHT else tuple(int(c * 0.75) for c in col)
         tw = dr.textlength(label, font=f)
         dr.text((x + (w - tw) / 2, y + (h - 9) / 2), label, font=f, fill=tc)
+
+    def loop_trace(self, dr, x, y, w, h, frac, col):
+        """0.8.21: a lit LOOP button's frame (its inner rim) drawn in full colour, clockwise from the top left,
+        frac of the way round: one trip round is one pass of the loop"""
+        x0, y0, x1, y1 = x + 1, y + 1, x + w - 2, y + h - 2
+        rw, rh = x1 - x0, y1 - y0
+        left = frac * 2 * (rw + rh)
+        for (ax, ay, dx, dy, n) in ((x0, y0, 1, 0, rw), (x1, y0, 0, 1, rh), (x1, y1, -1, 0, rw), (x0, y1, 0, -1, rh)):
+            if left <= 0:
+                break
+            k = min(n, left)
+            dr.line((ax, ay, round(ax + dx * k), round(ay + dy * k)), fill=col)
+            left -= n
 
     def sync_state(self, d):
         """(label, lit, colour) of a deck's SYNC button: gold MASTER on the deck being followed"""
@@ -13824,11 +14317,15 @@ class App:
             lab, col = "BEND " + ("\u25c0" if d.nudge < 0 else "\u25b6"), CUE_COL
         dr.text((x0 + 3, y), lab, font=F8, fill=col)
         lab, on, col = self.sync_state(d)                      # 0.3.75: SYNC's label; discs() draws its key
-        tc = ((12, 12, 14) if 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2] >= 140 else (250, 250, 252)) \
-            if on else tuple(min(255, int(c * 0.85 + 45)) for c in col) if LIGHT else \
+        tc = tuple(min(255, int(c * 0.85 + 45)) for c in col) if LIGHT else \
             tuple(int(c * (0.8 if CYBER else 0.75)) for c in col)
         kw = max(20, int(round(F8B.getlength(lab))) + 8)       # 0.8.0: same box width as discs()
-        dr.text((x0 + 28 - dr.textlength(lab, font=F8B) / 2, self.PY + 34), lab, font=F8B, fill=tc)
+        xy = (x0 + 28 - dr.textlength(lab, font=F8B) / 2, self.PY + 34)
+        if on:                                                  # 0.8.19: lit window: the label glows
+            _, _, fg, halo = lit_window(col)
+            lit_text(dr, xy, lab, F8B, fg, halo)
+        else:
+            dr.text(xy, lab, font=F8B, fill=tc)
 
     def draw_indicators_classic(self, dr, y, right):
         tag = self.ind_tag
@@ -13981,6 +14478,17 @@ class App:
     def rec_label(self):
         _, elapsed, _, _ = self.rec.status()
         return f"\u25cf REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
+
+    def rec_clock(self):
+        """0.8.21: "mm:ss" while a mix or a video records, else None; deck A's title row ends with it"""
+        if not (self.rec.active or self.vid.active):
+            return None
+        e = int(self.rec.status()[1])
+        return f"{e // 60:02d}:{e % 60:02d}"
+
+    def title_cells(self, di):
+        """0.8.21: the Wide title line's cells: deck A gives the last 8 to the REC clock while recording"""
+        return 42 if di == 0 and self.rec_clock() is not None else 50
 
     def draw_rec(self, dr, lab):
         bx = W - 4 - dr.textlength(lab, font=F8B)
@@ -14367,6 +14875,13 @@ class App:
                 dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
                 dm_text(dr, 4, hy + 1, "AB"[di], 1, ACC_TXT, clear=True)
                 tx0 = 17
+                rc = self.rec_clock() if di == 0 else None
+                if rc is not None:                   # 0.8.21: the red dot and the time end deck A's title row
+                    rx = tx0 + 42 * 6 + 3
+                    dm_text(dr, rx, hy + 1, "\u25cf", 1, (235, 40, 40))
+                    for i, ch in enumerate(rc):      # dm_text draws one cell per call
+                        dm_text(dr, rx + 9 + i * 6, hy + 1, ch, 1, HDR_RED)
+                cells = 42 if rc is not None else 50
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
                           (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
@@ -14382,8 +14897,8 @@ class App:
                     line = (art + "  -  " + tit) if art else tit
                     # 0.8.2: 50 cells fill the lane; only a longer line scrolls (then the 60 fps
                     # scroller owns it, with the artist strip in pink)
-                    if len(line) <= 50 or getattr(self.screen, "scroll", None) is None:
-                        win, off = marquee_win(line, 50, now - self.marq[di][1])
+                    if len(line) <= cells or getattr(self.screen, "scroll", None) is None:
+                        win, off = marquee_win(line, cells, now - self.marq[di][1])
                         loop = len(line) + len(MARQ_GAP)
                         for i, ch in enumerate(win):
                             c = (ARTIST_C if LIGHT else ART_PINK) if (off + i) % loop < len(art) else HDR_C
@@ -14429,7 +14944,13 @@ class App:
             if wide:                                  # 0.8.0: LOOP is a button opposite SYNC
                 lab = lt.replace(" ", "")             # "LOOP32" / "LOOP1/8": the button fits any size
                 bw = max(30, int(dr.textlength(lab, font=F7B)) + 6)
-                self.pbutton(dr, 101 + di * 216 - bw, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
+                bx = 101 + di * 216 - bw
+                self.pbutton(dr, bx, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
+                lp = d.loop if d.loaded else None
+                if lp and lp[1] > lp[0]:                # 0.8.22: the frame fills once per loop pass
+                    fr = (d.heard() - lp[0]) / (lp[1] - lp[0])
+                    # 0.8.24: just after LOOP the heard position is still before the loop start: empty, not a full frame
+                    self.loop_trace(dr, bx, 88, bw, 13, fr % 1.0 if fr > 0 else 0.0, LOOP_COL)
             else:
                 dr.text((x0 + 157 - lw, 54), lt, font=F8,
                     fill=(LOOP_TXT if LIGHT else LOOP_COL) if d.loop else DIM)
@@ -14543,15 +15064,7 @@ class App:
                 dr.sprite(p, xy)
         for xy, t, f, c in self.twin_labels:             # 0.3.67 HIRES: fader / EQ labels
             dr.text(xy, t, font=f, fill=c)
-        self.twin_text(dr, wide)
-        if self.vid.active:
-            self.draw_video_dot(dr)
-        elif self.rec.active:
-            _, elapsed, _, _ = self.rec.status()
-            lab = f"\u25cf REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
-            bx = W - 4 - dr.textlength(lab, font=F8B)
-            dr.rectangle((bx - 3, 19, W - 3, 30), fill=(150, 20, 20))
-            dr.text((bx, 20), lab, font=F8B, fill=(255, 255, 255))
+        self.twin_text(dr, wide)                 # 0.8.21: REC (mix or video) is shown at the end of A's title row
         if self.mode == "menu" and self.bt["ui"]:
             self.draw_bt_list(dr, self.bt["ui"] == "scan")
         elif self.mode == "menu":
@@ -14687,6 +15200,10 @@ class App:
             col = (255, 150, 90) if int(time.monotonic() * 2) % 2 else (150, 160, 175)
         dr.rectangle((0, 0, W - 1, 23), fill=(12, 14, 22), outline=col)
         dr.text((4, 0), head, font=F12B, fill=col)
+        tw = dr.textlength("--:--", font=F12B)      # 0.8.23: the REC clock's place, blinking dot, no time yet
+        dr.text((W - 5 - tw, 0), "--:--", font=F12B, fill=HDR_RED)
+        if int(time.monotonic() * 2) % 2:
+            dr.ellipse((W - 15 - tw, 4, W - 9 - tw, 10), fill=(235, 40, 40))
         dr.text((4, 12), "press Record again to cancel · starts at real start", font=F9, fill=DIM)
 
     def overlay_frame(self, fr):
@@ -15257,7 +15774,8 @@ class App:
             k = d.idx
             art, tit = (names[1], names[0]) if names else ("", "")
             line = (art + "  -  " + tit) if art else tit
-            if not ok or len(line) <= 50:
+            cells = self.title_cells(d.idx)            # 0.8.21: shorter on A while recording
+            if not ok or len(line) <= cells:
                 sc.text(k)
                 continue
             key = (art, tit)
@@ -15268,7 +15786,7 @@ class App:
                 a = title_strip(art, ARTIST_C if LIGHT else ART_PINK)     # artist
                 b = title_strip("  -  " + tit, HDR_C)              # then the track
                 strip = self.scroll_names[key] = np.ascontiguousarray(np.concatenate([a, b], axis=1))
-            sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (50 * 6 - 1) * SCALE, t0)
+            sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (cells * 6 - 1) * SCALE, t0)
 
     def clock_assets(self, di):
         """0.8.3: the clock lane's pixels for a deck, cached by (deck, look, scale, colour): the LCD rows
@@ -15386,6 +15904,8 @@ class App:
                     self.rec.pump()                  # drain the C ring once per UI frame
                 if self.rec_arm is not None:
                     self.rec_check(t0)               # UI thread only; no audio-thread work
+                if self.rec_end_seen:
+                    self.rec_auto_end()              # 0.8.20: a deck played out: auto record end
                 if SMOOTH:
                     for d in self.decks:
                         d.vis_step(t0)
@@ -15507,6 +16027,8 @@ class App:
                     self.vid_stop()
                 if self.vid.fin is not None:
                     self.vid.fin.join(30)
+                if self.vids is not None:
+                    self.vids.close()               # 0.8.19: the session encoder goes with the app
                 if self.rec.active:
                     self.rec.stop()                  # flush + close WAV on quit / SIGTERM / exception
             except OSError:

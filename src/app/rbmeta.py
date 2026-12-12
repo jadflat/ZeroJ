@@ -299,20 +299,22 @@ def _parse_tracks(data: bytes) -> list[Meta]:
                     tempo, aid, tid = f[16], f[19], f[20]
                     year, duration = f[23], f[25]
                     so = _STR_OFFS.unpack_from(pg, off + _TRACK_FIXED.size)
-                    s = [decode_devicesql(pg, off + o) for o in so]
-                    rel = norm_rel(s[20] or s[19])
+                    # only the slots the app reads (11 release, 14 ANLZ, 17 title,
+                    # 19/20 path); slot 10 (date_added) is diagnostics-only: not decoded
+                    rel = norm_rel(decode_devicesql(pg, off + so[20])
+                                   or decode_devicesql(pg, off + so[19]))
                     if not rel:
                         continue
                     bpm = tempo / 100.0 if 2000 <= tempo <= 40000 else 0.0
-                    title = (s[17] or "").strip()
+                    title = decode_devicesql(pg, off + so[17]).strip()
                     if not title:
                         title = os.path.splitext(base_of(rel))[0]
                     out.append(Meta(
                         key=f"rb:{tid}", path=rel, basename=base_of(rel),
                         title=title, artist=(names.get(aid) or "").strip(),
-                        bpm=bpm, date=parse_date(s[11], year),
+                        bpm=bpm, date=parse_date(decode_devicesql(pg, off + so[11]), year),
                         seconds=float(duration) if 0 < duration < 10000 else 0.0,
-                        anlz=s[14] or "", extra=s[10] or "",
+                        anlz=decode_devicesql(pg, off + so[14]),
                     ))
                 except Exception:
                     continue

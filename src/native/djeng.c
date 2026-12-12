@@ -68,6 +68,8 @@ typedef struct {
     float fx_k;                                 /*   at fx_k (0.3.185: the effect's volume, 0..1) */
     int32_t fx_p_on;                            /* 0.3.185, set by the UI: SHIFT + the knob set the effect's control */
     float fx_p;                                 /*   to fx_p (0..1); else each effect's default */
+    double spos;                                /* 0.8.24, written by the engine: where the track would be without
+                                                   the loop (a short loop's release goes back there, in time) */
 } DjDeck;
 
 typedef struct {
@@ -1692,6 +1694,7 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
             if (!fx_once(s->x.type) && s->x.type != FX_TRANS) fx = s->x.type;    /* JET / WAH run on: their tail ends without a step */
         }
         if (jp >= 0) d->pos = jp;
+        d->spos = d->pos;
         if (d->blip > 0) { s->bpos = d->pos; s->bleft = s->btot = d->blip; d->blip = 0; }
         int ready = 1;
 #ifndef _WIN32
@@ -1737,6 +1740,8 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
                 out[i * 2] *= a; out[i * 2 + 1] *= a;
             }
         d->pos = p1;
+        if (d->loop_on) d->spos += r * n;           /* 0.8.25: the loop's shadow runs on, through its jumps */
+        else d->spos = d->pos;
         if (d->pos >= d->n && !d->loop_on) {
             d->pos = (double)d->n;
             d->playing = d->preview = 0;
@@ -2196,7 +2201,7 @@ static volatile long atid;
 
 /* 0.3.85: major page faults the audio thread took; and since the last djeng_diag(): the longest wait for
    mu, the longest mix (s) and the CPU time and major faults of that block (us) */
-static int64_t dg_flt, dg_wait, dg_mix, dg_cpu, dg_mixflt;
+static int64_t dg_flt, dg_wait, dg_mix, dg_cpu, dg_mixflt, dg_mixmin;   /* 0.8.19: + minor faults */
 
 static int64_t thread_cpu_us(void) {
     struct timespec t;
@@ -2209,9 +2214,14 @@ static int64_t thread_majflt(void) {
     return getrusage(RUSAGE_THREAD, &u) ? 0 : u.ru_majflt;
 }
 
+static int64_t thread_minflt(void) {
+    struct rusage u;
+    return getrusage(RUSAGE_THREAD, &u) ? 0 : u.ru_minflt;
+}
+
 API void djeng_diag(int64_t *out) {
-    out[0] = dg_flt; out[1] = dg_wait; out[2] = dg_mix; out[3] = dg_cpu; out[4] = dg_mixflt;
-    dg_wait = dg_mix = dg_cpu = dg_mixflt = 0;
+    out[0] = dg_flt; out[1] = dg_wait; out[2] = dg_mix; out[3] = dg_cpu; out[4] = dg_mixflt; out[5] = dg_mixmin;
+    dg_wait = dg_mix = dg_cpu = dg_mixflt = dg_mixmin = 0;
 }
 
 static void *audio_loop(void *arg) {
@@ -2222,7 +2232,7 @@ static void *audio_loop(void *arg) {
     int warm = 20;                              /* the pipe fills at start: ignore the first gaps */
     while (running) {
         double t0 = now_s();
-        int64_t c0 = thread_cpu_us(), f0 = thread_majflt();
+        int64_t c0 = thread_cpu_us(), f0 = thread_majflt(), m0 = thread_minflt();
         pthread_mutex_lock(&mu);
         int64_t waited = (int64_t)((now_s() - t0) * 1e6);
         if (waited > dg_wait) dg_wait = waited;
@@ -2239,7 +2249,7 @@ static void *audio_loop(void *arg) {
         double dt = now_s() - t0;
         int64_t flt = thread_majflt() - f0;
         dg_flt += flt;
-        if ((int64_t)(dt * 1e6) > dg_mix) { dg_mix = (int64_t)(dt * 1e6); dg_cpu = thread_cpu_us() - c0; dg_mixflt = flt; }
+        if ((int64_t)(dt * 1e6) > dg_mix) { dg_mix = (int64_t)(dt * 1e6); dg_cpu = thread_cpu_us() - c0; dg_mixflt = flt; dg_mixmin = thread_minflt() - m0; }
         om->busy = 0.9f * om->busy + 0.1f * (float)(dt / (oblock / OSR));
         if (dt > om->worst) om->worst = (float)dt;
         const char *p = (const char *)buf;

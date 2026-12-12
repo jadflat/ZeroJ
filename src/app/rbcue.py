@@ -159,10 +159,10 @@ def _beat_tick(data, o):
             "seconds": _u32(data, o + 4) / 1000.0}
 
 
-def _pqtz(body):
+def _pqtz(body, cap=MAX_BEATS):
     if len(body) < 12:
         raise ValueError("short PQTZ")
-    count = min(_u32(body, 8), MAX_BEATS, max(0, (len(body) - 12) // 8))
+    count = min(_u32(body, 8), cap, max(0, (len(body) - 12) // 8))
     return [_beat_tick(body, 12 + 8 * i) for i in range(count)]
 
 
@@ -223,8 +223,9 @@ def _cue_candidates(cues):
     }
 
 
-def parse_anlz(data, filename=""):
+def parse_anlz(data, filename="", max_beats=MAX_BEATS):
     """Parse one ANLZ file's bytes. Never raises; `error` describes a bad file.
+    max_beats caps the PQTZ grid read (the scan keeps only the first 4).
 
     Result: {path, cues, beats, tags, filename, error}. `cues` contains both
     memory and hot entries; callers choose the ones they want.
@@ -250,7 +251,7 @@ def parse_anlz(data, filename=""):
                 if tag == b"PPTH":
                     out["path"] = _path_tag(body)
                 elif tag == b"PQTZ":
-                    out["beats"].extend(_pqtz(body))
+                    out["beats"].extend(_pqtz(body, max_beats))
                 elif tag == b"PQT2":
                     out["beats"].extend(_pqt2(body))
                 elif tag in (b"PCOB", b"PCO2"):
@@ -452,7 +453,7 @@ class CueMap(dict):
                 data = _read(fp)
                 if not data:
                     continue
-                info = parse_anlz(data, os.path.basename(fp))
+                info = parse_anlz(data, os.path.basename(fp), 4)
                 candidates = _cue_candidates(info["cues"])
                 upper = fp.upper()
                 priority = 2 if upper.endswith(".EXT") else (1 if upper.endswith(".2EX") else 0)

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.25
+
+- **Loops:** three shorter sizes, 1/8, 1/16 and 1/32 of a beat. Loops shorter than a beat roll:
+  they sit on the beat grid, stay in time while they repeat or change size, and on release the
+  track goes on where it would have been, still in time with the other deck.
+- The LOOP button's coloured frame fills once per pass, in time with the loop length.
+- **Recording:** Shift+R starts and ends a recording. The Recording menu has Start recording,
+  End recording, Record type and Record end. Record end "Auto @ last track end" stops when the
+  last playing deck reaches its track end.
+- A red dot and the recording time sit at the end of deck A's title row; while a recording
+  waits (REC PAUSE or the countdown) the banner shows a blinking dot and "--:--".
+- Video recording films the screen at half size straight into the hardware encoder (fbenc),
+  so under a playing set the picture starts within seconds instead of ~25 s late.
+- The Rekordbox scan reads only the beats it keeps.
+
 ## 0.8.19
 
 - A damaged analysis cache (for example after a power loss) no longer stops a track from
