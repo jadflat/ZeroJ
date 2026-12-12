@@ -38,7 +38,7 @@ def main():
     for i in range(n):
         t = i / (n - 1)
         p = ease(min(1.0, t / 0.8)) if t < 0.8 else 1.0      # fill in the first 80%, then hold
-        im = czdj.splash_frame(p, a.version)
+        im = czdj.splash_frame(p, czdj.splash_version(p) if a.version == czdj.VERSION else a.version)
         if a.scale > 1:
             im = im.resize((im.width * a.scale, im.height * a.scale), Image.NEAREST)
         frames.append(im.convert("RGB"))

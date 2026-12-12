@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.8.39
+
+- Pressing play while a deck is still loading starts it as soon as it's ready (press again to cancel).
+- A single track loads without the extra wait; the wait for the board to calm down only follows another deck's load.
+
+## 0.8.38
+
+- Dropout log says whether the player or the speaker's driver fell behind, and names the output in use.
+- The track analysis uses one maths thread, which saves memory at start-up.
+
+## 0.8.37
+
+- Loading two tracks no longer stacks their memory use: one deck prepares at a time, and the next waits (up to 3 s) until the board has stopped swapping. Fewer dropouts when a deck loads while the other plays.
+- Dropout log names which audio process waited on memory, to find the rest.
+
+## 0.8.36
+
+- Recording waits until a Bluetooth speaker has been connected for 8 s with no dropout, so the start of a mix isn't caught while the link settles (never more than 30 s). A countdown shows how long is left; End recording cancels it.
+- Timed record starts (In 10/15/30 s) count down on screen.
+
+## 0.8.35
+
+- Fewer audio dropouts: the output runs a wider PipeWire cycle (1024 samples, 21 ms), so a short stall of the board no longer reaches the speaker.
+- Just after a boot the splash waits (up to 20 s, any key skips) until the board stops swapping, before anything plays.
+- The dropout counter runs at the lowest priority, so it never competes with the audio.
+
+## 0.8.34
+
+- Faster buttons: key presses are read between the drawing steps of each frame, so play, cue and hot cues react in a few ms instead of waiting for the screen (up to 55-85 ms before).
+
+## 0.8.33
+
+- Less memory: the jog wheels' cached pictures from an old background are freed instead of kept.
+
+## 0.8.32
+
+- Faster mix screen: the title line and the REC clock are drawn as one strip per colour instead of one per letter (same picture, tested pixel for pixel).
+
+## 0.8.31
+
+- Less memory: cached buttons keep only their own pixels, and the text-strip cache is capped at 8 MB (less swapping, fewer start-up dropouts).
+
+## 0.8.30
+
+- The intro rests on the current version for 1.5 seconds.
+
+## 0.8.29
+
+- The library cursor skips the Artist / BPM / Date header rows.
+- The library opens on the row you left it on.
+- "Again to load" over a playing deck now expires after 3 seconds.
+- A hot cue or beat jump out of a loop shows "Loop A off".
+
+## 0.8.28
+
+- New icon: a dot-matrix controller with twin RGB waveforms and ZeroJ's hot cue colours.
+
+## 0.8.27
+
+- Bluetooth: music profile only. A speaker can no longer drop into its hands-free/headset mode
+  (mono, 8 kHz, often muted) when its music link fails. ZeroJ updates its own WirePlumber settings
+  file at start; a file written by someone else is left alone.
+
+## 0.8.26
+
+- The start-up screen counts up through every ZeroJ release to this version.
+- Video recording reads "REC" like audio: "REC ● video", "REC mm:ss VID" in the menu.
+- One message for a recording that is still saving: "Still saving the last recording".
+- Recordings list: space no longer offers video playback (it is off for now).
+- An empty folder says "No music in this folder." and how to go back up.
+
 ## 0.8.25
 
 - **Loops:** three shorter sizes, 1/8, 1/16 and 1/32 of a beat. Loops shorter than a beat roll:
