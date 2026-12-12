@@ -24,6 +24,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Rekordbox** | Cue points are read from Rekordbox USB drives |
 | **Recording** | The mix to WAV, or screen and mix to MP4 |
 | **Keys** | Mixer keys can be remapped; a USB or Bluetooth keyboard works too |
+| **Controllers** | Plug-and-play Pioneer DDJ-SB2: decks, mixer, pads, 50 FX and its sound card for master and headphone cue. Any class-compliant USB MIDI DJ controller can be taught in menu **Controller** ([details](#dj-controller-pioneer-ddj-sb2)) |
 
 It runs as the normal user: no root service, no admin rules, no install scripts. Settings (gains,
 levels, equaliser, pitch step) are saved.
