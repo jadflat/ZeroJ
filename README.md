@@ -30,13 +30,15 @@ levels, equaliser, pitch step) are saved.
 
 ## Screenshots
 
+<p align="center"><img src="docs/demo.gif" alt="Two decks playing: loops set, shortened and released" width="640"><br><sub>Loops on both decks</sub></p>
+
 <table>
-<tr><td align="center"><img src="docs/twin-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td><td align="center"><img src="docs/mix-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td></tr>
-<tr><td align="center"><img src="docs/mix.png" alt="Twin CDJ view during an auto mix" width="420"><br><sub>Twin CDJ view during an auto mix</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
-<tr><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td></tr>
-<tr><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td><td align="center"><img src="docs/compressor.png" alt="Compressor on the Punchy preset" width="420"><br><sub>Compressor on the Punchy preset</sub></td></tr>
-<tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td></tr>
+<tr><td align="center"><img src="docs/twin-cues.png" alt="Twin CDJ view with loops and hot cues" width="420"><br><sub>Twin CDJ view with loops and hot cues</sub></td><td align="center"><img src="docs/library.png" alt="Library" width="420"><br><sub>Library</sub></td></tr>
+<tr><td align="center"><img src="docs/menu.png" alt="Menu" width="420"><br><sub>Menu</sub></td><td align="center"><img src="docs/equaliser.png" alt="20-band equaliser" width="420"><br><sub>20-band equaliser</sub></td></tr>
+<tr><td align="center"><img src="docs/bluetooth.png" alt="Bluetooth audio" width="420"><br><sub>Bluetooth audio</sub></td><td align="center"><img src="docs/recordings.png" alt="Recordings" width="420"><br><sub>Recordings</sub></td></tr>
 </table>
+
+<p align="center"><img src="docs/waveform-colours.png" alt="Some of the 36 waveform colour sets" width="860"><br><sub>Some of the 36 waveform colour sets (menu <b>Display &gt; Waveform colours</b>)</sub></p>
 
 ## You need
 
@@ -160,18 +162,7 @@ The time left on a track is shown as minutes:seconds:frames (75 frames a second)
 
 ## Help screens
 
-The same pages are in the app: menu **Keys help**, left/right to change page. Long pages
-scroll; the second picture shows the end.
-
-<table>
-<tr><td align="center"><img src="docs/help-1.png" alt="Decks A / B" width="420"><br><sub>Decks A / B</sub></td><td align="center"><img src="docs/help-1-end.png" alt="Decks A / B (end)" width="420"><br><sub>Decks A / B (end)</sub></td></tr>
-<tr><td align="center"><img src="docs/help-2.png" alt="Nudge, search" width="420"><br><sub>Nudge, search</sub></td><td align="center"><img src="docs/help-3.png" alt="Mixer" width="420"><br><sub>Mixer</sub></td></tr>
-<tr><td align="center"><img src="docs/help-4.png" alt="Crossfader, phones" width="420"><br><sub>Crossfader, phones</sub></td><td align="center"><img src="docs/help-4-end.png" alt="Crossfader, phones (end)" width="420"><br><sub>Crossfader, phones (end)</sub></td></tr>
-<tr><td align="center"><img src="docs/help-5.png" alt="Library" width="420"><br><sub>Library</sub></td><td align="center"><img src="docs/help-5-end.png" alt="Library (end)" width="420"><br><sub>Library (end)</sub></td></tr>
-<tr><td align="center"><img src="docs/help-6.png" alt="Recording" width="420"><br><sub>Recording</sub></td></tr>
-<tr><td align="center"><img src="docs/help-7.png" alt="Menu" width="420"><br><sub>Menu</sub></td><td align="center"><img src="docs/help-7-end.png" alt="Menu (end)" width="420"><br><sub>Menu (end)</sub></td></tr>
-<tr><td align="center"><img src="docs/help-8.png" alt="USB drives" width="420"><br><sub>USB drives</sub></td></tr>
-</table>
+Every key is explained in the app: menu **Keys help**, left/right to change page.
 
 ## DJ controller (Pioneer DDJ-SB2)
 
@@ -235,10 +226,6 @@ and phones on 3/4; with 2, the master only.
 
 The built-in speaker and the jack cannot play at the same time (a plug in the jack cuts the speaker
 off).
-
-<table>
-<tr><td align="center"><img src="docs/headphones.png" alt="Headphones > Split cue" width="420"><br><sub>Headphones > Split cue</sub></td></tr>
-</table>
 
 ## Recording
 
