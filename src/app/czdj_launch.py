@@ -209,13 +209,17 @@ def wp_dir():
 
 def ensure_wireplumber():
     """first run: this user's WirePlumber settings (Bluetooth audio outside a login seat; streams stay
-    on their sink). An existing file is left alone. True when it was written (WirePlumber restarted)."""
+    on their sink). 0.8.26: an older ZeroJ copy is brought up to date; a file someone else wrote is left
+    alone. True when it was written (WirePlumber restarted)."""
     dst = os.path.join(wp_dir(), WP_CONF)
-    if os.path.exists(dst):
-        return False
     try:
         with open(os.path.join(HERE, WP_CONF), "rb") as f:
             data = f.read().replace(b"\r\n", b"\n")
+        if os.path.exists(dst):
+            with open(dst, "rb") as f:
+                old = f.read()
+            if old == data or not old.startswith(b"# ZeroJ"):
+                return False
         os.makedirs(wp_dir(), exist_ok=True)
         with open(dst + ".tmp", "wb") as f:
             f.write(data)

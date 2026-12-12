@@ -38,6 +38,8 @@ USB:     USB drives show at the library's top too (djusb.py): only read, never w
          (a Rekordbox USB export: its tracks are in Contents/)."""
 import array, itertools, json, math, os, re, select, signal, struct, subprocess, sys, threading, time, weakref
 from shutil import which as shutil_which
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):   # 0.8.38: one BLAS thread (the analysis runs on one core)
+    os.environ.setdefault(_v, "1")
 import numpy as np
 import zipfile  # noqa: F401  0.3.51: np.load imports it on the first .npz (17 ms on the PC): now at startup
 from PIL import Image, ImageDraw, ImageFont
@@ -58,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.25"
+VERSION = "0.8.39"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -75,7 +77,11 @@ SR, BLOCK, FFTN = 44100, 512, 1024
 # SR: the tracks
 OSR = 48000                              # the engine's output (PipeWire runs at 48 kHz: no second resampler)
 PIPE_BYTES = 8192
-LAT = BLOCK + PIPE_BYTES // 4 + 1024 + 479  # output frames between the engine and the speaker (479: the limiter's lookahead)
+# 0.8.35: the output's PipeWire quantum (was 512): a wider cycle gives pw-cat and the graph a whole
+# 21 ms of slack, so a short stall of the board (swap, a busy start) no longer reaches the speaker
+QUANTUM = int(os.environ.get("CZDJ_Q", "1024"))
+PWQ = max(1, int(os.environ.get("CZDJ_PWQ", "1")))   # 0.8.38: pw-cat latency in quanta (test switch)
+LAT = BLOCK + PIPE_BYTES // 4 + (1 + PWQ) * QUANTUM + 479  # output frames between the engine and the speaker (479: the limiter's lookahead)
 # 0.3.75: the frame rate. CZDJ_FPS (0 = no cap) while something on the mix screen moves, CZDJ_IDLE_FPS
 # otherwise (and in the library / menu). Everything that moves is timed by the clock, not by counting frames.
 # 0.8.2: 60 fps by default again: the waveform scroll is the frame-rate-critical part. CZDJ_FPS=50
@@ -84,6 +90,7 @@ FPS = max(0, int(os.environ.get("CZDJ_FPS") or 60))
 IDLE_FPS = max(1, int(os.environ.get("CZDJ_IDLE_FPS") or 25))
 IDLE_FPS = min(FPS or IDLE_FPS, IDLE_FPS)
 SMOOTH = (not FPS or FPS > 25) and os.environ.get("CZDJ_SMOOTH", "1") != "0"  # playhead on the clock (Deck.vis_step)
+KEY_STATS = bool(os.environ.get("CZDJ_STATS"))      # 0.8.34: key press ages (EvKeys.ages)
 SEARCH_STEP = 1.0 / 25                        # held search: jumps at most this often at any frame rate
 # 0.8.1: the panel's fbdev is deferred-IO (the stock driver sends 50 ms after a write): fsync() runs that
 # work now, so a frame reaches the glass on the next refresh instead of up to 50 ms late. CZDJ_FSYNC=0 for A/B.
@@ -181,12 +188,20 @@ VIDEO_TOOL_ENV = "CZDJ_VIDEO"                 # "python|fake.py" for the PC test
 VIDEO_FB_SIZE = {"fb0": (320, 170), "fb1": (1920, 1080)}   # fallback when the screen is unknown
 REC_STARTS = ("Immediately", "On play", "In 10 s", "In 15 s", "In 30 s")
 REC_START_DELAY = (0, 0, 10, 15, 30)
+# 0.8.36: a recording waits until a Bluetooth speaker has been connected this long with no dropout
+# (a new A2DP link settles for a few seconds); it never waits more than BT_SETTLE_MAX for that
+BT_SETTLE = float(os.environ.get("CZDJ_BT_SETTLE", "8"))
+BT_SETTLE_MAX = 30.0
 REC_KINDS = ("Video", "Mix only")                # 0.8.20: what Start recording / Shift+R records
 REC_ENDS = ("Shift + R", "Auto @ last track end")   # 0.8.20: Shift+R always ends it too
 WARM_PREFIX = "mix_warm"                         # pre-started capture, removed if Record is cancelled
 # 0.3.101 task E: each skip measure is separately switchable for an A/B test; all default Off.
 E_NO_ANALYSE = bool(int(os.environ.get("CZDJ_E_NO_ANALYSE", "0")))
 E_NO_PREFETCH = bool(int(os.environ.get("CZDJ_E_NO_PREFETCH", "0")))
+# 0.8.37 memory-pressure A/B switches (dropouts after a cold start line up with swapping):
+PREFETCH_S = float(os.environ.get("CZDJ_PREFETCH_S", "30"))   # seconds of track read ahead per deck
+LOAD_CALM = float(os.environ.get("CZDJ_LOAD_CALM", "3"))      # after a deck load: wait up to this for swapping to stop
+PWLOCK = os.environ.get("CZDJ_PWLOCK", "0") == "1"            # lock our pw-cat players' pages (libpwlock.so)
 E_SAVE_THREADS = bool(int(os.environ.get("CZDJ_E_SAVE_THREADS", "0")))
 E_SAVE_FADVISE = bool(int(os.environ.get("CZDJ_E_SAVE_FADVISE", "0")))
 E_VIDEO_WARM = bool(int(os.environ.get("CZDJ_E_VIDEO_WARM", "0")))
@@ -1109,6 +1124,8 @@ DM_FONT = {k: v.split() for k, v in dict(
 DM_FOLD = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "|": "/",
            "{": "(", "}": ")", "\\": "/", "^": "'", "`": "'", "·": "-", "▸": ">", "•": "*", "\u2212": "-"}
 DM_CACHE = {}
+DM_BYTES = [0]                                  # 0.8.31: bytes of the hi-res strips in DM_CACHE
+DM_CACHE_BYTES = 8 << 20                        # 0.8.31: and a cap on them (256 x 400 KB reached ~100 MB)
 DM_KEEP = 256                                   # strips kept, and no more than DM_KEEP_BYTES of
 DM_KEEP_BYTES = 20 << 20                        # full-res pixels (a 36 cell strip: 280 KB at SCALE 6)
 MARQ_HOLD, MARQ_RATE, MARQ_GAP = 2.0, 4.0, "    "   # 0.3.87: s still at the start, characters / s
@@ -1263,11 +1280,14 @@ def dm_dy(font):
     return v
 
 
-def dm_strip(text, cols, col=SEG_ON, clear=False):
-    """an LCD strip of cols cells (6 x 9 px each, the dots on rows 1..7): (PIL RGBA, hi-res RGBA array)"""
-    k = (text, cols, col, clear)
-    v = DM_CACHE.get(k)
+def dm_strip(text, cols, col=SEG_ON, clear=False, gap=None):
+    """an LCD strip of cols cells (6 x 9 px each, the dots on rows 1..7): (PIL RGBA, hi-res RGBA array).
+    0.8.31: gap, an RGB: the 1 px column between cells in that colour, so one strip of n cells is the
+    same picture as n one-cell strips drawn 6 px apart over that colour"""
+    k = (text, cols, col, clear, gap)
+    v = DM_CACHE.pop(k, None)
     if v is not None:
+        DM_CACHE[k] = v                             # 0.8.31: used again: now the newest, evicted last
         return v
     named = text.replace(*DM_NAME)
     txt = [dm_fold(c) for c in named[:cols]] + [" "] * max(0, cols - len(text))
@@ -1300,26 +1320,38 @@ def dm_strip(text, cols, col=SEG_ON, clear=False):
             for i in range(len(txt)):
                 a = (lit[i].repeat(S, 0).repeat(S, 1) * dot).astype(np.uint8)
                 hi[S:8 * S, i * 6 * S:(i * 6 + 5) * S, 3] = a
+    if gap is not None and not clear and cols > 1:
+        lo[:, 5::6, :3] = gap
+        if hi is not None:
+            S = SCALE
+            hi = np.array(hi)                       # own copy: _dm_hi may hand back shared tiles
+            for i in range(cols - 1):
+                hi[:, (i * 6 + 5) * S:(i * 6 + 6) * S, :3] = gap
     v = (Image.fromarray(lo, "RGBA"), hi, lo, lo.ctypes.data)   # 0.7.8: the array too, for the canvas
-    while len(DM_CACHE) >= DM_KEEP:
-        del DM_CACHE[next(iter(DM_CACHE))]
+    nb = (hi.nbytes if hi is not None else 0) + lo.nbytes
+    while DM_CACHE and (len(DM_CACHE) >= DM_KEEP or DM_BYTES[0] + nb > DM_CACHE_BYTES):
+        old = DM_CACHE.pop(next(iter(DM_CACHE)))
+        DM_BYTES[0] -= (old[1].nbytes if old[1] is not None else 0) + old[2].nbytes
     DM_CACHE[k] = v
+    DM_BYTES[0] += nb
     return v
 
 
-def dm_text(dr, x, y, text, cols, col=None, clear=False):
+def dm_text(dr, x, y, text, cols, col=None, clear=False, gap=None):
     """an LCD strip at (x, y) (top-left, low res): the panel pastes it, NATIVE 1080 overlays its twin"""
     col = SEG_ON if col is None else col
     if DM_CLEAR and max(col[:3]) < 230:              # 0.3.191: a light look: dark dots straight on the panel
         clear = True
     if cols <= 0:
         return
-    lo, hi, arr, ptr = dm_strip(text, cols, col, clear)
+    if clear:
+        gap = None                                   # see-through gaps already
+    lo, hi, arr, ptr = dm_strip(text, cols, col, clear, gap)
     pos = (int(x), int(y))
     if getattr(dr, "log", None) is not None:
-        dr.log.append(("dm", pos, text, cols, col, clear))
+        dr.log.append(("dm", pos, text, cols, col, clear, gap))
     if getattr(dr, "ov", None) is not None and hi is not None:
-        dr.dm_patch((text, cols, col, clear), lo, hi, pos)
+        dr.dm_patch((text, cols, col, clear, gap), lo, hi, pos)
     else:
         dr.dm_paste(lo, arr, ptr, pos, clear)   # 0.7.8: the numpy canvas pastes it itself
 
@@ -1919,6 +1951,12 @@ class JogHi:
         p = cls.pb.get(k)
         if p is None:
             n = Skin.JOG * SCALE
+            # 0.8.33: drop patches of an older background, and keep at most 4 panel spots (2 decks x 2
+            # views); C holds its own references (Scroller.jkeep, the args tuple), so this frees only spares
+            if not any(o[0] == uk for o in cls.pb):
+                uks = list(dict.fromkeys(o[0] for o in cls.pb if o[0][0] == cls.bgv))[-3:]
+                for o in [o for o in cls.pb if o[0] not in uks]:
+                    del cls.pb[o]
             p = cls.pb[k] = (np.zeros((n, n), np.uint16), np.zeros((n, n, 3), np.uint8))
             cls.L.hd_jog565_pre(p[0].ctypes.data, p[1].ctypes.data, under.ctypes.data,
                                 cls.plat(step).ctypes.data, n)
@@ -2995,9 +3033,9 @@ def xrun_counts(text):
         if "+" not in p[9:-1]:
             driver = p
         if p[-1] == "pw-cat" and p[8].isdigit():
-            out[p[1]] = int(p[8])
+            out["c" + p[1]] = int(p[8])                  # 0.8.38: c = our player, d = its driver
             if driver is not None and driver[8].isdigit():
-                out[driver[1]] = int(driver[8])
+                out["d" + driver[1]] = int(driver[8])
     return out
 
 
@@ -3013,10 +3051,12 @@ class DropLog:
         self.n = dict.fromkeys(self.KINDS, 0)
         self.gap_max, self.last, self.born = 0.0, "", None
         self.seen, self.err, self.xnew, self.busy, self.due = {}, {}, 0, False, 0.0
+        self.xsplit = [0, 0]
         self.vm = (0, 0)
         self.flt = 0
         self.diag = None
         self.storm = 0                     # 0.3.111: reports in a row with constant underruns
+        self.pids, self.pids_t, self.pf = {}, -1e9, {}   # 0.8.37: major faults per audio process
 
     @property
     def total(self):
@@ -3034,12 +3074,15 @@ class DropLog:
 
     def _xruns(self):
         try:
-            out = subprocess.run(["pw-top", "-b", "-n", "2"], capture_output=True, text=True, timeout=8).stdout
+            out = subprocess.run(["nice", "-n", "19", "pw-top", "-b", "-n", "2"],   # 0.8.35: the probe yields to audio
+                                  capture_output=True, text=True, timeout=8).stdout
             now = xrun_counts(out)
             got = 0
             for k, v in now.items():
                 if k in self.err:
-                    got += max(0, v - self.err[k])
+                    g = max(0, v - self.err[k])
+                    got += g
+                    self.xsplit[k[0] == "d"] += g
                 self.err[k] = max(v, self.err.get(k, 0))
             self.xnew += got
             self.storm = self.storm + 1 if got >= 100 else 0
@@ -3055,6 +3098,33 @@ class DropLog:
                 return f.read()
         except OSError:
             return ""
+
+    PF_NAMES = {"pipewire": "pw", "wireplumber": "wp", "pipewire-pulse": "pulse", "pw-cat": "cat",
+                "bluetoothd": "bt"}
+
+    def pfaults(self, now):
+        """0.8.37: major page faults per audio process since the last written line"""
+        if now - self.pids_t > 10.0:
+            self.pids_t, pids = now, {os.getpid(): "app"}
+            try:
+                for d in os.listdir("/proc"):
+                    if d.isdigit():
+                        n = self.PF_NAMES.get(self._read(f"/proc/{d}/comm").strip())
+                        if n:
+                            pids[int(d)] = n
+            except OSError:
+                pass
+            self.pids = pids
+        out = {}
+        for pid, n in self.pids.items():
+            st = self._read(f"/proc/{pid}/stat")
+            try:
+                mf = int(st[st.rindex(")") + 2:].split()[9])
+            except ValueError:
+                continue
+            out[n] = out.get(n, 0) + max(0, mf - self.pf.get(pid, mf))
+            self.pf[pid] = mf
+        return "pf " + " ".join(f"{n}+{v}" for n, v in sorted(out.items()))
 
     def context(self):
         mhz = self._read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").strip()
@@ -3082,7 +3152,8 @@ class DropLog:
         if self.born is None:
             self.born = now
             self.context()
-            self.write(f"start v{VERSION}")
+            self.pfaults(now)
+            self.write(f"start v{VERSION}" + "  pwlock" * PWLOCK + f"  pwq {PWQ}  sink {bt_sink() or default_sink() or '?'}")
         if (self.pw_top() if DROPSLIM else shutil_which("pw-top")) and not self.busy \
                 and now >= self.due and not self.eng.test_null:
             self.busy, self.due = True, now + 5.0
@@ -3094,6 +3165,7 @@ class DropLog:
         self.gap_max = max(self.gap_max, gap)
         new = {k: max(0, cur[k] - old.get(k, cur[k])) for k in cur}
         new["xrun"] = xnew
+        split, self.xsplit = self.xsplit, [0, 0]
         why = ""
         if self.diag is not None:                  # 0.3.85 engine: why the slowest block of this second was slow
             a = (C.c_int64 * 6)()                  # 0.8.19: [5] = minor faults of the slowest block
@@ -3108,8 +3180,10 @@ class DropLog:
         more = [k for k in ("miss", "fault") if new[k]]
         if hit or more:
             what = " ".join(f"{k}+{new[k]}" for k in hit + more)
+            if new["xrun"]:
+                what += f" (cat {split[0]} drv {split[1]})"
             self.last = f"{time.strftime('%H:%M:%S')} {what}"
-            self.write(f"{what}  gap {gap * 1000:.0f} ms{why}  playing {playing} {screen}  {ctx}")
+            self.write(f"{what}  gap {gap * 1000:.0f} ms{why}  playing {playing} {screen}  {ctx}  {self.pfaults(now)}")
 
     def summary(self):
         return " ".join(f"{k} {v}" for k, v in self.n.items()) + f"  gap max {self.gap_max * 1000:.0f} ms"
@@ -3123,6 +3197,16 @@ class _Held:
 
     def __contains__(self, mac):
         return mac in self.app.bt_held
+
+
+def pw_env():
+    """0.8.37: our pw-cat players' environment; CZDJ_PWLOCK=1 preloads libpwlock.so into them only"""
+    lib = os.path.join(HERE, "bin", "libpwlock.so")
+    if not PWLOCK or not os.path.exists(lib):
+        return None
+    env = dict(os.environ)
+    env["LD_PRELOAD"] = (lib + " " + env.get("LD_PRELOAD", "")).strip()
+    return env
 
 
 class Engine:
@@ -3151,11 +3235,11 @@ class Engine:
             cmd = [sys.executable, "-c", NULLSINK % (OSR * 4)] + ([wav] if wav else [])
         else:
             cmd = ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(OSR), "--channels", "2",
-                   "--latency", "20ms", "-P", "{ node.force-quantum = 512 " + MASTER_PROP + " }", "-"]
+                   "--latency", "%dms" % (PWQ * QUANTUM * 1000 // OSR), "-P", "{ node.force-quantum = %d " % QUANTUM + MASTER_PROP + " }", "-"]
             if os.environ.get("CZDJ_SINK"):        # never falls back to the speaker if the sink is missing
                 self.master_sink = os.environ["CZDJ_SINK"]
                 cmd[-1:-1] = ["--target", self.master_sink]
-                cmd[-4] = "{ node.force-quantum = 512 node.dont-fallback = true " + MASTER_PROP + " }"
+                cmd[-4] = "{ node.force-quantum = %d node.dont-fallback = true " % QUANTUM + MASTER_PROP + " }"
             elif usb_cards():
                 # a USB card is in: pin the master to the built-in output (or PipeWire may send it to the USB one)
                 self.builtin, _ = sinks()
@@ -3182,7 +3266,7 @@ class Engine:
         pipe would not shrink yet (it holds more than that): it takes effect at the next start"""
         global PIPE_BYTES, LAT
         PIPE_BYTES = size
-        LAT = BLOCK + size // 4 + 1024 + 479
+        LAT = BLOCK + size // 4 + (1 + PWQ) * QUANTUM + 479
         if hasattr(LIB, "djeng_ptarget"):
             LIB.djeng_ptarget((size - 8192) // 4)
         try:
@@ -3197,7 +3281,7 @@ class Engine:
     def play(self):
         """start the master player; self.fd feeds it"""
         self.out = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
+                                    stderr=subprocess.DEVNULL, env=pw_env() if self.cmd[0] == "pw-cat" else None)
         if self.cmd[0] == "pw-cat":
             rt_player(self.out)
         try:
@@ -3379,9 +3463,9 @@ class Engine:
             self.phones_try = 0
             nofb = self.test or node is not None  # a chosen output never falls back to the master's speaker
             p = subprocess.Popen(["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(OSR), "--channels",
-                                  "2", "--latency", "20ms", "-P", "{ node.force-quantum = %s%s %s }" % (os.environ.get("CZDJ_PQ", "512"), " node.dont-fallback = true" * nofb, PHONES_PROP),
+                                  "2", "--latency", "%dms" % (PWQ * QUANTUM * 1000 // OSR), "-P", "{ node.force-quantum = %s%s %s }" % (os.environ.get("CZDJ_PQ", str(QUANTUM)), " node.dont-fallback = true" * nofb, PHONES_PROP),
                                   "--target", usb, "-"], stdin=subprocess.PIPE,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=pw_env())
             fd = p.stdin.fileno()
             try:
                 import fcntl
@@ -5685,6 +5769,7 @@ class EvKeys:
     def __init__(self):
         import cz, evdev
         self.cz, self.ev = cz, evdev
+        self.ages = []                   # 0.8.34 (CZDJ_STATS): seconds from a key press to its handling
         self.vol = cz.VOL_CMDS           # key names only; commands are rebuilt per press from the sink
         self.k = cz.Keys(volume=True, sink=lambda: self.app.eng.vol_sink()
                          if getattr(self, "app", None) else None)
@@ -5854,6 +5939,8 @@ class EvKeys:
                     self.down.get(path, set()).discard(n)
                     if owners:            # another keyboard still holds it: no double release
                         continue
+                if e.value == 1 and KEY_STATS and len(self.ages) < 10000:
+                    self.ages.append(time.time() - e.timestamp())
                 yield n, e.value
         except BlockingIOError:
             return
@@ -6425,6 +6512,20 @@ SPLASH_FONT = {k: v.split() for k, v in {
     "9": "01110 10001 10001 01111 00001 00010 01100",
     ".": "00000 00000 00000 00000 00000 01100 01100",
 }.items()}
+
+
+RELEASES = ("0.6.26", "0.6.27", "0.6.42", "0.8.3", "0.8.16", "0.8.17", "0.8.18", "0.8.25")   # 0.8.26: the git tags
+
+
+def splash_versions():
+    """0.8.26: the splash counts up through the real releases to this one"""
+    key = lambda v: tuple(int(x) for x in v.split("."))
+    return [v for v in RELEASES if key(v) < key(VERSION)] + [VERSION]
+
+
+def splash_version(progress):
+    vs = splash_versions()
+    return vs[int(min(1.0, max(0.0, progress)) * (len(vs) - 1) + .5)]
 
 
 def splash_frame(progress, version=""):
@@ -7361,6 +7462,9 @@ class App:
                 self.screen.start_motion()
         script = os.environ.get("CZDJ_SCRIPT")
         self.keys = ScriptKeys(script, self.screen) if script else EvKeys()
+        # 0.8.33: keys are also read between the drawing steps of a frame, so a press waits for one
+        # step (a few ms), not a whole frame (55-85 ms), before the deck reacts (CZDJ_MIDKEYS=0: off)
+        self.midkeys = not script and os.environ.get("CZDJ_MIDKEYS", "1") != "0"
         self.keys.app = self
         self.ctl = Ctl(self)                 # 0.3.176: a DJ controller
         self.keys.wake = self.ctl            # its MIDI wakes the key wait
@@ -7439,7 +7543,8 @@ class App:
         except (TypeError, ValueError, AssertionError):
             fb = list(FXB_DEF)
         self.fx_buttons = fb
-        self.rec_arm = None                      # None or {"kind", "mode", "at", "src", "warm"}
+        self.rec_arm = None                      # None or {"kind", "mode", "at", "src", "warm", "t0", "shown"}
+        self._bt_seen, self._bt_up_t, self._drop_n, self._drop_t = "", 0.0, 0, -1e9   # 0.8.36 BT settle
         self.xf_jumped = {}              # v / b -> press time of a Shift jump
         self.auto = None                 # auto mix in progress (a dict, see auto_mix)
         self.run = True
@@ -7513,15 +7618,29 @@ class App:
         # Silent/scripted tests drive their own loads; a normal launch restores the
         # two decks from the previous session (local files/NAS cache only).
         if not (script or shot or os.environ.get("CZDJ_NULL")):
+            row = self.cfg.get("lib_row")         # 0.8.29: back on the row the library was left on
+            i = next((i for i, e in enumerate(self.entries) if e[0] == row and e[1] != "group"), None)
+            if i is not None:
+                self.sel = i
+                self.lib_show()
             self.restore_last_tracks()
         if not os.path.exists(CFG) and not self.has_music():     # first run: show where music comes from
             self.mode = "lib"
         self.bg = self.make_bg()
 
     def splash(self, progress):
-        """0.3.136: the start-up picture; a screen that cannot show it must not stop the start"""
+        """0.3.136: the start-up picture; a screen that cannot show it must not stop the start.
+        0.8.26: the version counts up through the releases, one frame each, rings filling along"""
         try:
-            self.screen.show(np.array(splash_frame(progress, VERSION)))
+            vs = splash_versions()
+            p0, i0 = getattr(self, "_splash_at", (0.0, -1))
+            i1 = vs.index(splash_version(progress))
+            for i in range(i0 + 1, i1 + 1):
+                p = p0 + (progress - p0) * (i - i0) / (i1 - i0)
+                self.screen.show(np.array(splash_frame(p, vs[i])))
+            if i1 <= i0:
+                self.screen.show(np.array(splash_frame(progress, vs[i1])))
+            self._splash_at = (progress, max(i0, i1))
         except Exception as exc:
             print(f"splash: {exc!r}", file=sys.stderr, flush=True)
 
@@ -7541,7 +7660,7 @@ class App:
             last.append(p if isinstance(p, str) and p else None)
         if os.environ.get("CZDJ_NULL"):                  # 0.3.174: a silent test never replaces the user's last tracks
             last = self.cfg.get("last_tracks", last)
-        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[0], dir=self.dir,
+        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[0], dir=self.dir, lib_row=self.entries[self.sel][0] if 0 <= self.sel < len(self.entries) else None,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
@@ -7791,10 +7910,29 @@ class App:
             self.vid.cancel_warm()
         self.toast("Record cancelled: no files", 2.0)
 
-    def rec_arm_start(self, kind, src=None):
-        mode = self.rec_start_i
-        arm = {"kind": kind, "mode": mode, "at": time.monotonic() + REC_START_DELAY[mode],
-               "src": src, "warm": False}
+    def bt_settle_left(self, now):
+        """0.8.36: seconds until the Bluetooth speaker counts as settled (0 without one)"""
+        sink = (self.bt["status"].get("sink") or "") if self.bt_on else ""
+        if sink != self._bt_seen:
+            self._bt_seen, self._bt_up_t = sink, now
+        n = self.drops.total
+        if n != self._drop_n:
+            self._drop_n, self._drop_t = n, now
+        if not sink or BT_SETTLE <= 0:
+            return 0.0
+        return max(0.0, self._bt_up_t + BT_SETTLE - now, self._drop_t + min(3.0, BT_SETTLE) - now)
+
+    def rec_arm_left(self, a, now):
+        """0.8.36: (seconds left, waiting for the speaker) of an armed timed start"""
+        t = max(0.0, a["at"] - now) if a["mode"] != 1 else 0.0
+        bt = self.bt_settle_left(now) if now - a["t0"] < BT_SETTLE_MAX else 0.0
+        return max(t, bt), bt > t
+
+    def rec_arm_start(self, kind, src=None, mode=None):
+        mode = self.rec_start_i if mode is None else mode
+        now = time.monotonic()
+        arm = {"kind": kind, "mode": mode, "at": now + REC_START_DELAY[mode],
+               "src": src, "warm": False, "t0": now, "shown": -1}
         if (kind == "video" and E_VIDEO_WARM and mode and src is not None
                 and not (self.vids is not None and self.vids.ok)):   # 0.8.19: a primed encoder needs no pre-start
             try:
@@ -7804,8 +7942,10 @@ class App:
                 self.toast("Video warm-up: " + str(exc)[:32], 3.0)
                 return
         self.rec_arm = arm
-        self.toast("REC PAUSE: waiting for play" if mode == 1 else
-                   "REC IN %d s" % REC_START_DELAY[mode], 2.5)
+        if mode == 1:
+            self.toast("REC PAUSE: waiting for play", 2.5)
+        else:
+            self.rec_arm_tick(arm, now)
 
     def rec_start_now(self, kind, src=None):
         """start from the UI thread; the recorder itself sets its real start time when the file opens"""
@@ -7837,7 +7977,7 @@ class App:
                     self.vid.cancel_warm()
                 self.toast(f"Video error: {exc}"[:50], 3.0)
                 return False
-            self.toast("VIDEO \u25cf recording", 2.0)
+            self.toast("REC \u25cf video", 2.0)
         else:
             self.toast("REC \u25cf " + str(self.rec.path or msg or "~/djmix"), 2.0)
         return True
@@ -7884,14 +8024,24 @@ class App:
             self.toast("REC stopped: " + str(msg)[:40], 5.0)
         a = self.rec_arm
         if a is None:
+            self.bt_settle_left(now)                # keeps the speaker's connect time and last dropout
             return
-        if a["mode"] == 1:
-            if not self.master_audible():
-                return
-        elif now < a["at"]:
+        if a["mode"] == 1 and not self.master_audible():
+            return
+        if self.rec_arm_tick(a, now) > 0:
             return
         self.rec_arm = None
         self.rec_start_now(a["kind"], a.get("src"))
+
+    def rec_arm_tick(self, a, now):
+        """0.8.36: the countdown toast, once a second; returns the seconds left"""
+        left, bt = self.rec_arm_left(a, now)
+        if left > 0:
+            sec = math.ceil(left)
+            if sec != a["shown"]:
+                a["shown"] = sec
+                self.toast(("REC IN %d s: speaker settling" if bt else "REC IN %d s") % sec, 1.5)
+        return left
 
     def vid_source(self):
         """(framebuffer, size) to film: HDMI when in use, else the built-in panel"""
@@ -7916,13 +8066,16 @@ class App:
             self.toast("No screen to record", 2.5)
             return
         if self.vid.saving:
-            self.toast("Still saving the last video", 2.5)
+            self.toast("Still saving the last recording", 2.5)
             return
         if disk_free(self.rec.out_dir) < VID_MIN_FREE:
             self.toast("Card nearly full: no video", 2.5)
             return
         if not self.rec.active and self.rec_start_i and not self.master_audible():
             self.rec_arm_start("video", src)
+            return
+        if not self.rec.active and self.bt_settle_left(time.monotonic()) > 0:   # 0.8.36
+            self.rec_arm_start("video", src, mode=0)
             return
         if not self.rec.active:
             if not self.rec_start_now("mix"):
@@ -7939,7 +8092,7 @@ class App:
                 self.vid.cancel_warm()
             self.toast(f"Video error: {exc}"[:50], 3.0)
             return
-        self.toast("VIDEO \u25cf recording", 2.0)
+        self.toast("REC \u25cf video", 2.0)
 
     def vid_stop(self, say=None):
         self.rec.pump()                              # from here the thread owns the recorder
@@ -8000,7 +8153,7 @@ class App:
             self.toast("Stop the decks before video", 2.5)
             return
         if self.vid.saving:
-            self.toast("Still saving: try later", 2.5)
+            self.toast("Still saving the last recording", 2.5)
             return
         self.play_video(mp4)
 
@@ -8264,7 +8417,7 @@ class App:
             self.vid_stop()
             return
         if self.vid.saving:
-            self.toast("Still saving the last video", 2.5)
+            self.toast("Still saving the last recording", 2.5)
             return
         if self.rec.active:
             r = self.rec.toggle()                    # core returns (ok, msg) or a bool
@@ -8274,6 +8427,9 @@ class App:
             return
         if self.rec_start_i and not self.master_audible():
             self.rec_arm_start("mix")
+            return
+        if self.bt_settle_left(time.monotonic()) > 0:   # 0.8.36: a new speaker link settles first
+            self.rec_arm_start("mix", mode=0)
             return
         self.rec_start_now("mix")
 
@@ -8603,8 +8759,8 @@ class App:
         if getattr(d, "pending", None) == path and self.jobs.pending(path):
             self.toast(f"Deck {d.name}: still analysing")   # 0.3.35: a second press queued a second load,
             return                                          # which reset the deck when the analysis ended
-        if d.playing and not force and self.confirm != (di, path):
-            self.confirm = (di, path)
+        if d.playing and not force and not self.confirm_ok(di, path):
+            self.confirm = (di, path, time.monotonic())
             self.toast(f"Deck {d.name} is playing: again to load")
             return
         self.confirm = None
@@ -8629,12 +8785,17 @@ class App:
                           grow=lambda p, n, di=di: self.grow_load(di, p, n), front=True)
             self.toast(f"Loading deck {d.name}")
 
+    def confirm_ok(self, di, path):
+        """0.8.29: the second press confirms only within 3 s of the first"""
+        c = self.confirm
+        return bool(c) and c[:2] == (di, path) and time.monotonic() - c[2] < 3.0
+
     def net_load(self, di, name):
         """a NAS track: load its copy on the card, or copy it first (poll_fetch loads it when it is there)"""
         d = self.decks[di]
         local = self.path_of(name)
-        if d.playing and self.confirm != (di, local):
-            self.confirm = (di, local)
+        if d.playing and not self.confirm_ok(di, local):
+            self.confirm = (di, local, time.monotonic())
             self.toast(f"Deck {d.name} is playing: again to load")
             return
         self.confirm = None
@@ -8973,7 +9134,14 @@ class App:
             self.toast("NAS: " + e if e else "Could not read that track", 2.5 if e else 1.6)
             return
         upgrade = d.partial and d.path == path and d.pcm is not None
-        info, pcm, pcm_path, zw, ov, key, grid0, cue = self._prepare(npz, path)
+        t0 = time.monotonic()
+        with _PREP_LOCK:                             # 0.8.37: one deck's heavy preparation at a time
+            if time.monotonic() - _PREP_DONE[0] < LOAD_CALM:
+                load_calm(LOAD_CALM)                 # 0.8.39: only right after another deck's: let its swapping stop
+            info, pcm, pcm_path, zw, ov, key, grid0, cue = self._prepare(npz, path)
+            _PREP_DONE[0] = time.monotonic()
+        if KEY_STATS:
+            print(f"[load] deck {d.name} prepared in {_PREP_DONE[0] - t0:.2f} s", file=sys.stderr, flush=True)
         if upgrade:
             # The deck is already playing (and possibly looping/synced). Swap in the finished analysis
             # without moving the playhead, resetting the loop or clearing DSP state: no click, no gap.
@@ -9049,7 +9217,7 @@ class App:
         _meta.pop(key, None)
         self.prefetch(d, float(cue))
 
-    def prefetch(self, d, pos=None, secs=30):
+    def prefetch(self, d, pos=None, secs=None):
         """ask the kernel to read the track ahead (from the SD card) so the audio thread never waits on it"""
         if E_NO_PREFETCH:                           # A/B switch: the fadvise itself may cause readahead pressure
             return
@@ -9057,6 +9225,9 @@ class App:
         if fd is None or not hasattr(os, "posix_fadvise"):
             return
         p = d.pos if pos is None else pos
+        secs = PREFETCH_S if secs is None else secs
+        if secs <= 0:
+            return
         try:
             os.posix_fadvise(fd, max(0, int(p) - SR) * 4, int(secs * SR) * 4, os.POSIX_FADV_WILLNEED)
         except OSError:
@@ -9158,6 +9329,9 @@ class App:
 
     def play(self, d):
         if not d.loaded:
+            if getattr(d, "pending", None) and d.status:   # 0.8.39: pressed while loading: play when ready
+                d.autoplay = not getattr(d, "autoplay", False)
+                self.toast(f"Deck {d.name}: " + ("plays when loaded" if d.autoplay else "won't play when loaded"))
             return
         if d.preview:
             d.preview, d.playing = False, True
@@ -9260,6 +9434,7 @@ class App:
         t = min(max(t, 0.0), d.n - 1.0)
         if d.loop and not (d.loop[0] <= t < d.loop[1]):
             d.loop = None
+            self.pop(f"Loop {d.name} off", 0.8)       # 0.8.29: a jump out of the loop says so
         d.end = False
         d.jump = t
         if not live:
@@ -9589,6 +9764,7 @@ class App:
         t = min(max(t, 0.0), d.n - 1.0)
         if d.loop and not (d.loop[0] <= t < d.loop[1]):
             d.loop = None
+            self.pop(f"Loop {d.name} off", 0.8)       # 0.8.29: a jump out of the loop says so
         d.end = False
         d.jump = t
         if not (d.playing or d.preview):
@@ -9961,6 +10137,12 @@ class App:
         step, e[2] = e[2], 0.0
         return step
 
+    def mid_keys(self):
+        """0.8.33: handle any key already waiting, without sleeping (see self.midkeys)"""
+        if self.midkeys:
+            for k, v in self.keys.poll(0.0):
+                self.key(k, v)
+
     def held(self, dt):
         """smooth changes for keys held past HOLD"""
         now = time.monotonic()
@@ -9986,7 +10168,7 @@ class App:
                 if whole:
                     self.lib_scroll_acc -= whole
                     self.sel = max(0, min(len(self.entries) - 1, self.sel + whole))
-                    self.lib_show()
+                    self.lib_skip(1 if whole > 0 else -1)
             else:
                 self.lib_scroll_acc = 0.0
         for k, t0 in list(self.down.items()):
@@ -10049,28 +10231,48 @@ class App:
             self.top = self.sel - 7
         self.top = max(0, min(self.top, max(0, n - 8)))
 
+    def lib_skip(self, step):
+        """0.8.29: the cursor steps over the ARTIST / BPM / DATE header rows (they open nothing)"""
+        n = len(self.entries)
+        for _ in range(n):
+            if not (0 <= self.sel < n) or self.entries[self.sel][1] != "group":
+                break
+            nxt = self.sel + step
+            if not 0 <= nxt < n:                 # the end of the list: turn back instead
+                step = -step
+                nxt = self.sel + step
+                if not 0 <= nxt < n:
+                    break
+            self.sel = nxt
+        self.lib_show()
+
     def lib_key(self, k):
         n = len(self.entries)
         page = 8                             # the browser shows 8 rows: a page is one window
         if k in ("up", "down", "f", "x"):
             self.lib_scroll_acc = 0.0        # a fresh press/tap starts a fresh hold
         if k in ("up", "f"):
+            old = self.sel
             self.sel = (self.sel - 1) % n if n else 0
-            self.lib_show()
+            self.lib_skip(-1)
+            if n and 0 < old <= self.sel:        # only a header above the first track: wrap to the end
+                self.sel = n - 1
+                self.lib_skip(-1)
         elif k in ("down", "x"):
             self.sel = (self.sel + 1) % n if n else 0
-            self.lib_show()
+            self.lib_skip(1)
         elif k in ("left", "pageup", "r"):         # 0.3.44: a page turn: the window and the cursor move together
             self.top = max(0, self.top - page)
             self.sel = 0 if self.sel < page else self.sel - page
-            self.lib_show()
+            self.lib_skip(-1)
         elif k in ("right", "pagedown", "v"):
             if n:
                 self.top = min(self.top + page, max(0, n - page))
                 self.sel = min(n - 1, self.sel + page)
-            self.lib_show()
+            self.lib_skip(1)
         elif k in ("tab",):
             self.mode = "mix"
+            self.cfg_dirty = self.cfg_dirty or time.monotonic()   # 0.8.29: the row is saved
         elif k == "space" and not self.rec_view:
             if "leftshift" in self.down:
                 self.tags.clear()
@@ -10084,6 +10286,7 @@ class App:
                 self.go_up()
             else:
                 self.mode = "mix"
+                self.cfg_dirty = self.cfg_dirty or time.monotonic()
         elif k == "b":
             if "leftshift" in self.down:                # keep the old sort, now on shift+b
                 self.sort_bpm = not self.sort_bpm
@@ -10111,14 +10314,11 @@ class App:
                     self.jobs.add(p)
                     c += 1
             self.toast(f"Analysing {c} tracks" if c else "All analysed")
-        elif self.rec_view and n and k in ("n", "space"):
+        elif self.rec_view and n and k == "n":
             name, isdir = self.entries[self.sel]
             if not isdir:
-                if k == "n":
-                    self.rename_from = name
-                    self.edit = ["MixName", name]
-                else:
-                    self.video_play_selected(name)
+                self.rename_from = name
+                self.edit = ["MixName", name]
         elif n and k in ("enter", "z", "c"):
             name, isdir = self.entries[self.sel]
             if self.rec_view and not isdir and not (self.rec_map.get(name) or {}).get("wav"):
@@ -13084,8 +13284,8 @@ class App:
                 if self.bt_on and self.bt["status"].get("mac") else "")
         if self.rec_arm is not None and m == "Start recording":
             a = self.rec_arm
-            return ("IN %ds" % max(0, math.ceil(a["at"] - time.monotonic())) if a["mode"] > 1
-                    else "REC PAUSE")
+            left = self.rec_arm_left(a, time.monotonic())[0]
+            return "IN %ds" % math.ceil(left) if left > 0 or a["mode"] != 1 else "REC PAUSE"
         if m == "Record type":
             return REC_KINDS[self.rec_kind_i]
         if m == "Record end":
@@ -13095,7 +13295,7 @@ class App:
         if m == "Start recording":
             if self.vid.active:
                 elapsed = self.rec.status()[1]
-                return f"VIDEO {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
+                return f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} VID"
             if self.vid.saving:
                 return f"SAVING {self.vid.save_percent()}%"
             rec, elapsed, mib, _dropped = self.rec.status()
@@ -13112,7 +13312,7 @@ class App:
         if m == "Record video":
             if self.vid.active:
                 elapsed = self.rec.status()[1]
-                return f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}"
+                return f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} VID"
             return f"SAVING {self.vid.save_percent()}%" if self.vid.saving else "OFF"
         if m == "Fix BT audio":
             return "running\u2026" if self.fix_busy else ""
@@ -14220,7 +14420,8 @@ class App:
                     cv = np.zeros((H, W, 3), np.uint8)       # the C helpers assume a W x H canvas
                     sd = FastDraw(cv)
                     self.pbutton_draw(sd, px, py, w, h, label, on, col, f)
-                    sp = np.array(sd._np if sd._np is not None else np.asarray(sd.img))[py:py + h, px:px + w]
+                    sp = np.array(sd._np if sd._np is not None else np.asarray(sd.img))[py:py + h, px:px + w].copy()
+                    # 0.8.31: .copy(): a slice kept the whole 163 KB canvas alive per cached button
                 if len(PBTN_CACHE) > 256:
                     PBTN_CACHE.clear()
                 PBTN_CACHE[key] = sp
@@ -14879,8 +15080,8 @@ class App:
                 if rc is not None:                   # 0.8.21: the red dot and the time end deck A's title row
                     rx = tx0 + 42 * 6 + 3
                     dm_text(dr, rx, hy + 1, "\u25cf", 1, (235, 40, 40))
-                    for i, ch in enumerate(rc):      # dm_text draws one cell per call
-                        dm_text(dr, rx + 9 + i * 6, hy + 1, ch, 1, HDR_RED)
+                    # 0.8.31: one strip, its gaps in the header's colour (was one call per cell)
+                    dm_text(dr, rx + 9, hy + 1, rc, len(rc), HDR_RED, gap=PANEL)
                 cells = 42 if rc is not None else 50
                 if d.status:
                     pg = (d.progress if d.status == "COPYING" else
@@ -14900,9 +15101,15 @@ class App:
                     if len(line) <= cells or getattr(self.screen, "scroll", None) is None:
                         win, off = marquee_win(line, cells, now - self.marq[di][1])
                         loop = len(line) + len(MARQ_GAP)
-                        for i, ch in enumerate(win):
-                            c = (ARTIST_C if LIGHT else ART_PINK) if (off + i) % loop < len(art) else HDR_C
-                            dm_text(dr, tx0 + i * 6, hy + 1, ch, 1, c)
+                        ac = ARTIST_C if LIGHT else ART_PINK
+                        i0 = 0                       # 0.8.31: one strip per run of one colour (was one per cell)
+                        while i0 < len(win):
+                            c = ac if (off + i0) % loop < len(art) else HDR_C
+                            i1 = i0 + 1
+                            while i1 < len(win) and (ac if (off + i1) % loop < len(art) else HDR_C) == c:
+                                i1 += 1
+                            dm_text(dr, tx0 + i0 * 6, hy + 1, win[i0:i1], i1 - i0, c, gap=PANEL)
+                            i0 = i1
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
                 dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=ACC_TXT)
@@ -15624,9 +15831,13 @@ class App:
                     dr.text((10, y + 19 + j * 13), fit(t, F11, W - 20), font=F11,
                             fill=TXT if t == where else DIM)
         elif not n:
-            dr.text((10, 40), "No music yet.", font=F14B, fill=TXT)
-            dr.text((10, 60), "Copy mp3 / flac / wav / m4a files to", font=F11, fill=DIM)
-            dr.text((10, 76), self.mq_fit("music", 0, dr, MUSIC, F12B, W - 20), font=F12B, fill=TXT)
+            dr.text((10, 40), "No music in this folder.", font=F14B, fill=TXT)
+            if self.at_top():
+                dr.text((10, 60), "Copy mp3 / flac / wav / m4a files to", font=F11, fill=DIM)
+                dr.text((10, 76), self.mq_fit("music", 0, dr, MUSIC, F12B, W - 20), font=F12B, fill=TXT)
+            else:
+                dr.text((10, 60), "esc: back to the folder above", font=F11, fill=DIM)
+                dr.text((10, 76), self.mq_fit("music", 0, dr, self.dir, F12B, W - 20), font=F12B, fill=DIM)
         mounts = self.usb_mounts()
         for r in range(rows):
             i = self.top + r
@@ -15922,6 +16133,7 @@ class App:
                         fr = self.overlay_frame(fr)
                     if fd is not None:
                         fd.mark("draw")
+                    self.mid_keys()
                     t1 = time.monotonic()
                     self.scroll_lanes()
                     self.scroll_jogs()
@@ -15934,6 +16146,7 @@ class App:
                     self.screen.show(fr)
                     if fd is not None:
                         fd.mark("show")
+                    self.mid_keys()
                 else:
                     t1 = time.monotonic()
                 self.frame_ms = 0.9 * self.frame_ms + 0.1 * (time.monotonic() - t0) * 1000
@@ -16057,6 +16270,9 @@ class App:
                 print(f"jog {sc.jstats[0]} frames, {sc.jstats[1] / max(1, sc.jstats[0]) / 1000:.2f} ms each", flush=True)
                 print(f"panel jog/title {sc.jstats[2]} frames, {sc.jstats[3] / max(1, sc.jstats[2]) / 1000:.3f} ms each", flush=True)
             if os.environ.get("CZDJ_STATS"):
+                ages = sorted(getattr(self.keys, "ages", None) or [0.0])
+                print(f"keys {len(ages)} age mean {sum(ages) / len(ages) * 1000:.1f} ms  p90 "
+                      f"{ages[int(len(ages) * 0.9)] * 1000:.1f}  max {ages[-1] * 1000:.1f}", flush=True)
                 print(f"frame {self.frame_ms:.1f} ms (show {self.show_ms:.1f})  audio busy {self.eng.busy * 100:.0f}% worst block {self.eng.worst * 1000:.1f} ms drops [{self.drops.summary()}] late {self.eng.m.late} rt {self.eng.rt} ring {self.eng.ringstats()}  fps busy {self.fps_n[1] / max(1e-9, self.fps_s[1]):.1f} ({self.fps_n[1]}) idle {self.fps_n[0] / max(1e-9, self.fps_s[0]):.1f} ({self.fps_n[0]}) late {self.fps_late} cpu {(time.process_time() - cpu0) / max(1e-9, time.monotonic() - start) * 100:.0f}%", flush=True)
 
 
@@ -16074,6 +16290,94 @@ def crash_log():
     threading.excepthook = lambda a: log("thread " + str(a.thread.name if a.thread else "?"),
                                          a.exc_type, a.exc_value, a.exc_traceback)
     return f
+
+
+def mem_report():
+    """0.8.32 (CZDJ_MEMDUMP=1, a test aid): entries and bytes of pixels held by each graphics cache"""
+    def size(v, seen):
+        if id(v) in seen:
+            return 0
+        seen.add(id(v))
+        if isinstance(v, np.ndarray):
+            return v.nbytes if v.base is None else size(v.base, seen) if isinstance(v.base, np.ndarray) else v.nbytes
+        if isinstance(v, Image.Image):
+            return v.size[0] * v.size[1] * len(v.getbands())
+        if isinstance(v, (tuple, list)):
+            return sum(size(x, seen) for x in v)
+        if isinstance(v, dict):
+            return sum(size(x, seen) for x in v.values())
+        return 0
+    seen, out = set(), []
+    for name, c in (("DM_CACHE", DM_CACHE), ("DM_TILES", DM_TILES), ("PBTN_CACHE", PBTN_CACHE),
+                    ("SEG_CACHE", SEG_CACHE), ("ovc", FastDraw.ovc), ("himasks", getattr(FastDraw, "himasks", {})),
+                    ("_LOW", _LOW), ("Skin.hic", Skin.hic), ("Skin.cache", getattr(Skin, "cache", {})),
+                    ("JogHi.pl", JogHi.pl), ("JogHi.pb", JogHi.pb), ("JogHi.st", JogHi.st)):
+        try:
+            out.append("%s %d/%.1fMB" % (name, len(c), size(c, seen) / 1e6))
+        except Exception as exc:
+            out.append("%s ?%r" % (name, exc))
+    return "mem " + "  ".join(out) + "\n"
+
+
+_PREP_LOCK = threading.Lock()
+_PREP_DONE = [-1e9]                  # 0.8.39: when the last preparation finished (monotonic)
+
+
+def _swapping():
+    """0.8.37: pswpin + pswpout + pgmajfault so far (0 off Linux)"""
+    try:
+        with open("/proc/vmstat") as f:
+            return sum(int(ln.split()[1]) for ln in f if ln.startswith(("pswpin ", "pswpout ", "pgmajfault ")))
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def load_calm(most):
+    """0.8.37: in a load thread, never the UI or audio thread: wait (at most `most` s) until a whole
+    second passes with little swapping, so two decks loading never stack their memory peaks"""
+    if most <= 0 or not sys.platform.startswith("linux"):
+        return 0.0
+    t0 = time.monotonic()
+    last, calm = _swapping(), 0.0
+    while time.monotonic() - t0 < most:
+        time.sleep(0.25)
+        now = _swapping()
+        calm = calm + 0.25 if now - last < 25 else 0.0
+        last = now
+        if calm >= 1.0:
+            break
+    return time.monotonic() - t0
+
+
+def settle(app, waited=0.0, most=20.0):
+    """0.8.35: stay on the splash until the board stops paging (just after a boot it swaps for a minute,
+    and audio started then drops out): wait until swap-ins, swap-outs and major faults stay under about
+    100 a second for 2 s, at most `most` seconds in all; a key skips. Returns the seconds waited here."""
+    def count():
+        try:
+            n = 0
+            with open("/proc/vmstat") as f:
+                for line in f:
+                    k, v = line.split()
+                    if k in ("pswpin", "pswpout", "pgmajfault"):
+                        n += int(v)
+            return n
+        except (OSError, ValueError):
+            return None
+    t0, last, calm = time.monotonic(), count(), 0.0
+    if last is None:
+        return 0.0
+    while calm < 2.0 and time.monotonic() - t0 + waited < most:
+        time.sleep(0.25)
+        try:
+            if not os.environ.get("CZDJ_SCRIPT") and list(app.keys.poll(0.0)):
+                break
+        except Exception:
+            pass
+        now = count()
+        calm = calm + 0.25 if now is not None and now - last < 25 else 0.0
+        last = now
+    return time.monotonic() - t0
 
 
 def main():
@@ -16100,7 +16404,14 @@ def main():
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *a: setattr(app, "run", False))
     app.splash(1.0)
+    t0 = time.monotonic()
+    if not (os.environ.get("CZDJ_SCRIPT") or os.environ.get("CZDJ_SHOT")):
+        time.sleep(1.5)                            # 0.8.30: rest on this version before the mix screen
+    if not os.environ.get("CZDJ_SHOT"):
+        log.write("settle %.1f s\n" % (settle(app, time.monotonic() - t0)))
     app.main()
+    if os.environ.get("CZDJ_MEMDUMP"):
+        log.write(mem_report())
     log.write(time.strftime("%H:%M:%S quit\n"))
 
 
