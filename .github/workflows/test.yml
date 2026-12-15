@@ -21,9 +21,10 @@ jobs:
           pip install numpy Pillow
 
       - name: Install Zig 0.17.0
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
+        run: |
+          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o zig.tar.xz
+          tar -xJf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
 
       - name: Stage app and test files
         run: |
