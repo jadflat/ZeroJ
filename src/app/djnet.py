@@ -34,7 +34,7 @@ def read_auth():
             if k.strip() == "username":
                 u = v.strip()
             elif k.strip() == "password":
-                p = v.lstrip()
+                p = v[1:] if v.startswith(" ") else v   # 0.8.92: only the one space write_auth puts there
     except OSError:
         pass
     return u, p
@@ -43,6 +43,7 @@ def read_auth():
 def write_auth(user, password):
     os.makedirs(os.path.dirname(AUTH), exist_ok=True)
     fd = os.open(AUTH + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    user, password = (str(x).replace("\r", "").replace("\n", "") for x in (user, password))   # 0.8.92: one line each
     with os.fdopen(fd, "w") as f:
         f.write(f"username = {user}\npassword = {password}\n")
     os.replace(AUTH + ".tmp", AUTH)

@@ -678,6 +678,13 @@ static void rates(DjMix *m, int n) {
                 } else if (d->nudge != 0) {
                     d->trim = 0; d->ofs = e;            /* the user is moving the phase: keep it */
                 } else {
+                    if (d->loop_on && !d->jump_req) {
+                        /* 0.8.59: in a loop the position jumps back every pass (part of a beat in a short loop),
+                           so its phase is not the track's: lock the shadow, where the track would be, instead.
+                           Before, a 1/2 .. 1/8 loop read as a phase error and trim pulled the deck off the beat */
+                        double es = beat(d, d->spos) - beat(ms, ms->pos) * d->sync_mult + 0.5;
+                        e = es - floor(es) - 0.5;
+                    }
                     double err = e - d->ofs + 0.5;
                     err = err - floor(err) - 0.5;
                     double te = err * 60 / (d->bpm * base), t = -te / 0.6;
@@ -1674,7 +1681,17 @@ static int render(DjDeck *d, Dsp *s, int k, int n, float *out) {
     float target = (d->playing || d->preview) && !waiting(d) ? 1.0f : 0.0f;
     double r = d->rate_now * (1 + d->nudge + d->trim) * (SR / OSR);
     double jp = -1;
-    if (d->jump_req) { jp = d->jump < 0 ? 0 : d->jump; d->jump_req = 0; }
+    if (d->jump_req == 2 && d->bpm > 0) {
+        /* 0.8.58: a short loop's roll: land where the shadow is now, less the whole beats Python chose. It read
+           the shadow a block or more earlier, so jumping to its number put the loop that much late each time */
+        double bl = SR * 60.0 / d->bpm;
+        jp = d->spos - floor((d->spos - d->jump) / bl + 0.5) * bl;
+        double L = d->loop_e - d->loop_s;
+        if (d->loop_on && L > 1 && (jp < d->loop_s || jp >= d->loop_e))
+            jp = d->loop_s + fmod(fmod(jp - d->loop_s, L) + L, L);  /* the shadow moved past the loop's end */
+        if (jp < 0) jp = 0;
+        d->jump_req = 0;
+    } else if (d->jump_req) { jp = d->jump < 0 ? 0 : d->jump; d->jump_req = 0; }
     float a0 = d->amp;
     if (target > 0 || a0 > 0) { s->bleft = 0; d->blip = 0; }
     int fx = 0;

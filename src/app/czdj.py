@@ -36,7 +36,7 @@ Network: the library's top has the NAS (an SMB share, djnet.py); a track is copi
          (the audio cache every track has). The NAS is only read (see djnet.py's fail-safes).
 USB:     USB drives show at the library's top too (djusb.py): only read, never written, browsed like a folder
          (a Rekordbox USB export: its tracks are in Contents/)."""
-import array, itertools, json, math, os, re, select, signal, struct, subprocess, sys, threading, time, weakref
+import array, atexit, errno, gc, itertools, json, math, os, queue, re, select, signal, struct, subprocess, sys, threading, time, weakref
 from shutil import which as shutil_which
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):   # 0.8.38: one BLAS thread (the analysis runs on one core)
     os.environ.setdefault(_v, "1")
@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.39"
+VERSION = "0.8.92"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -91,10 +91,15 @@ IDLE_FPS = max(1, int(os.environ.get("CZDJ_IDLE_FPS") or 25))
 IDLE_FPS = min(FPS or IDLE_FPS, IDLE_FPS)
 SMOOTH = (not FPS or FPS > 25) and os.environ.get("CZDJ_SMOOTH", "1") != "0"  # playhead on the clock (Deck.vis_step)
 KEY_STATS = bool(os.environ.get("CZDJ_STATS"))      # 0.8.34: key press ages (EvKeys.ages)
+PROBE = os.environ.get("CZDJ_PROBE", "0") not in ("", "0")   # 0.8.73: the [probe] slow-frame line
+LOOPPROBE = os.environ.get("CZDJ_LOOPPROBE", "0") not in ("", "0")  # 0.8.76: the [loop] phase line
+# 0.8.82: the library, menus and help run at FPS (not IDLE_FPS) while a key is held and 0.6 s after one
+KEYFAST = os.environ.get("CZDJ_KEYFAST", "1") != "0"
 SEARCH_STEP = 1.0 / 25                        # held search: jumps at most this often at any frame rate
 # 0.8.1: the panel's fbdev is deferred-IO (the stock driver sends 50 ms after a write): fsync() runs that
 # work now, so a frame reaches the glass on the next refresh instead of up to 50 ms late. CZDJ_FSYNC=0 for A/B.
 FSYNC = os.environ.get("CZDJ_FSYNC", "1") != "0"
+FSYNC_BG = os.environ.get("CZDJ_FSYNC_BG", "1") != "0"   # 0.8.44: the panel flush waits on its own thread
 # 0.8.1: on the panel, send only the rows that changed (the SPI link is 50 MHz: a full 320x170 frame
 # is 17.6 ms, so full frames cannot reach 60). CZDJ_PDIFF=0 keeps the old full-frame behaviour.
 PDIFF = os.environ.get("CZDJ_PDIFF", "0") != "0"
@@ -108,6 +113,179 @@ DROPSLIM = os.environ.get("CZDJ_DROPSLIM", "1") != "0"
 # draws nothing (25 fps idle) or, if the mix never stops, runs at a 10 s backstop. The quit-time save
 # is untouched, so nothing is lost if the app dies. CZDJ_SAVEIDLE=0 saves 0.5 s after any change.
 SAVEIDLE = os.environ.get("CZDJ_SAVEIDLE", "1") != "0"
+HD_LATE = None                                # 0.8.82: czhdmi's late-tick counter (the [perf] line)
+
+
+
+# 0.8.47: the retained mix screen (RETAIN) and its A/B check (CZDJ_TWAB=1, PC tool, no behaviour change):
+# each frame is drawn the old way and the new way from the same frozen state, and they must match
+RETAIN = os.environ.get("CZDJ_RETAIN", "1") != "0"
+TWAB = os.environ.get("CZDJ_TWAB") == "1"
+# 0.8.64: the mix screen's widgets are drawn again only when their own inputs change; a widget whose key is
+# the same puts back the pixels, overlays and sprites it drew last time (App.dm_pix). 0 = the old path.
+DRAWMEMO = os.environ.get("CZDJ_DRAW_MEMO", "1") != "0"
+# w73a: one box per chunk of twin_text's per-frame text, drawn again only when its key changes
+# (the sect_hit pattern of LOOP/SYNC/pads). Default off: the old path runs unchanged.
+C_INDTAG = os.environ.get("CZDJ_C_INDTAG", "1") == "1"          # BT / LAN / WIFI tag above the faders
+C_CLKHEAD = os.environ.get("CZDJ_C_CLKHEAD", "1") == "1"        # non-clock-lane elapsed: head/ff split like remaining
+C_LANEPTR = os.environ.get("CZDJ_C_LANEPTR", "1") == "1"        # w73a: Scroller.lane reuses the 4 array pointers of an unchanged refs tuple
+C_LANEARR = os.environ.get("CZDJ_C_LANEARR", "1") == "1"        # w73a: scroll_lanes reuses lane_arr's validated array while lane_args stays current
+C_DMLO = os.environ.get("CZDJ_C_DMLO", "1") == "1"              # w73a: _dm_strip's low-res dots in one C call (hd_dm_lo, czhdmi v20)
+# w76: fewer Python -> C hand-overs a frame. PTCLR: panel_titles clears a line once and skips it until
+# something is shown again (Wide never shows one). SCRSKIP: a scroll_* leaves out the hand-over when it is
+# the same pointers and numbers as the frame before (czhdmi's setters only store what they are given and
+# every draw tick derives the picture from the stored numbers and `now`). "0" = the old path.
+PTCLR = os.environ.get("CZDJ_PTCLR", "1") != "0"
+SCRSKIP = os.environ.get("CZDJ_SCRSKIP", "1") != "0"
+# w78 (CZDJ_C_MOTION, czhdmi hd_version 23): the deck motion numbers (heard position, speed, t0, loop, grid,
+# tempo, spin) go to the C threads once a frame in one shared block (hd_motion_bind / hd_motion_pub), and the
+# four hand-overs then carry only their fixed arguments, made when those change. "0": the old path, byte for byte.
+C_MOTION = os.environ.get("CZDJ_C_MOTION", "1") == "1"
+# w77: the twin controls' per-frame work trimmed: the jog state is made only when this frame really draws
+# the jog, the hub, the LED strip, the tempo cap's row and the knob key of an unchanged control are memoised,
+# and the held / active controls are read once a frame. Every memo holds the pixels the old path made.
+# Default off: the old path runs unchanged.
+CTLFAST = os.environ.get("CZDJ_CTLFAST", "1") == "1"
+# w77 (CZDJ_PREPFAST): the prep asks the same few questions many times on one frame's state. Whether a dialog
+# box is up, whether the C threads can keep out of it, whether anything covers the jogs and which Scroller has
+# the panel are answers about this frame (dialog_up / c_mask / jog_covered / panel_motion): jog_free, pjog_free,
+# clock_free, lane_arr and every C hand-over ask for them again and again. Read once at the top of draw_mix and
+# held until the next frame. scroll_titles keeps the line it last worked out per deck, and scroll_lanes leaves
+# out an o.mask(box) that would change nothing. Default off: the old path runs unchanged.
+PREPFAST = os.environ.get("CZDJ_PREPFAST", "1") == "1"
+# w79 (CZDJ_PREPLITE): the per-frame prep cuts its repeated work: the jog SCRSKIP check runs before
+# JogHi.cargs / pjog_args build their argument tuples, the shared motion block is filled in place, and
+# an unchanged panel title hand-over is left out. Default off: the old path runs unchanged.
+PREPLITE = os.environ.get("CZDJ_PREPLITE", "1") == "1"
+# w79 (CZDJ_MOTIONGIL): tiny lock-free per-frame calls (hd_motion_pub, hd_mask_set) go through a PyDLL
+# handle of the same czhdmi library, so the GIL stays held instead of released and re-acquired every call.
+# Default off: the CDLL calls as before.
+MOTIONGIL = os.environ.get("CZDJ_MOTIONGIL", "1") == "1"
+# 0.8.85 load (CZDJ_LOADBG): loading a cached track did its file work on the UI thread, in the key press
+# that asked for it: two reads of the npz (current() for "ver", then the info) and, for a first-minute
+# cache, early_load's whole _prepare (npz read, numpy prep, the overview). A worker thread now makes the
+# cache look-up and takes the same branch the UI thread took: the npz read, the partial check and the
+# dispatch to early_load / finish_load / the analyser. Only the deck's attributes are swapped when the
+# ready data lands, as before, and the engine call stays in _swap under its lock. "0": the old path,
+# byte for byte, on the UI thread.
+LOADBG = os.environ.get("CZDJ_LOADBG", "1") != "0"
+# 0.8.85 load (CZDJ_LISTBG): every tab / down / folder change ran list_dir on the UI thread: os.listdir,
+# an isdir per name, nas_view/nas_list, the BPM tags of a sort. The scan now runs on a worker against a
+# snapshot of what it reads (a _ListShadow) and puts its result in one attribute; the UI thread swaps it
+# in on the next frame (App.poll_listdir) and keeps showing the old list until then -- no new visuals.
+# "0": list_dir scans and swaps in one go, on the UI thread, exactly as before.
+LISTBG = os.environ.get("CZDJ_LISTBG", "1") != "0"
+# 0.8.87 prep (CZDJ_PREPZW): _prepare's zoom waveforms (ZOOMS) each did one whole-array
+# reshape().max(axis=1) while holding the GIL. The reduction now runs in 512-output-row chunks with
+# time.sleep(0) between them, the same maxima byte for byte. "0": the old single call.
+PREPZW = os.environ.get("CZDJ_PREPZW", "1") != "0"
+# 0.8.87 prep (CZDJ_PREPOV): make_overview walked its 320 columns in a Python loop (slice + max +
+# mean + three assignments per column, all under the GIL for the whole loop). Vectorised with
+# maximum.reduceat and a float64 cumsum over the same edges and the same float32 result columns.
+# "0": the old per-column loop, byte for byte.
+PREPOV = os.environ.get("CZDJ_PREPOV", "1") != "0"
+_SLEEP0 = time.sleep                         # 0.8.87 prep: real sleep even when tests replace time
+
+
+class _FrozenTime:
+    def __init__(self, t, now, wall):
+        self._t, self._now, self._wall = t, now, wall
+
+    def monotonic(self):
+        return self._now
+
+    def time(self):
+        return self._wall
+
+    def __getattr__(self, k):
+        return getattr(self._t, k)
+
+
+def _ab_copy(v):
+    return type(v)(v) if type(v) in (list, dict, set) else v
+
+
+def _ab_snap(objs):
+    return [(o, {k: _ab_copy(v) for k, v in vars(o).items()}) for o in objs]
+
+
+def _ab_restore(snap):
+    for o, d in snap:
+        for k in [k for k in vars(o) if k not in d]:
+            delattr(o, k)
+        for k, v in d.items():
+            setattr(o, k, _ab_copy(v))
+
+
+def _ab_sig(fr):
+    dr = FastDraw.cur
+    out = [np.asarray(fr).tobytes()]
+    if dr is not None and dr.fr is fr:
+        out.append(None if dr.basearr is None else np.asarray(dr.basearr).tobytes())
+        out.append([(o[0], o[1], o[8]) for o in dr.ov])
+        out.append([(tuple(p[0]), np.asarray(p[2]).tobytes()) for p in dr.panel_only])
+    else:
+        out += [None, None, None]
+    return out
+
+
+class TwAB:
+    n = bad = 0
+    what = {}
+
+    @classmethod
+    def run(cls, app, fn):
+        global time, MIX, RETAIN
+        rt, rm, keep = time, MIX, RETAIN
+        mix = type(MIX).from_buffer_copy(MIX)
+        cs = [d.c for d in app.decks]
+        pend = list(JogHi.pending)
+        try:
+            time = _FrozenTime(rt, rt.monotonic(), rt.time())
+            MIX = mix
+            for d in app.decks:
+                d.c = mix.d[d.idx]
+            snap = _ab_snap([app] + list(app.decks))   # (after the swap: the restore keeps the copies)
+            RETAIN = False
+            a = _ab_sig(fn())
+            sa = _ab_snap([app] + list(app.decks))
+            _ab_restore(snap)
+            JogHi.pending[:] = pend
+            RETAIN = True
+            fb = fn()
+            b = _ab_sig(fb)
+            sb = _ab_snap([app] + list(app.decks))
+        finally:
+            time, MIX, RETAIN = rt, rm, keep
+            for d, c in zip(app.decks, cs):
+                d.c = c
+        cls.n += 1
+        names = ("frame", "basearr", "overlays", "panel_only")
+        diff = [nm for nm, x, y in zip(names, a, b) if x != y]
+        if diff:
+            cls.bad += 1
+            for nm in diff:
+                cls.what[nm] = cls.what.get(nm, 0) + 1
+            if cls.bad <= 40:
+                print("[twab] frame", cls.n, "differs:", diff, flush=True)
+                for (o, x), (_o, y) in zip(sa, sb) if cls.bad <= 3 else ():
+                    for k in x:
+                        try:
+                            if k in y and k != "c" and not bool(x[k] == y[k]):
+                                print("[twab]  state", type(o).__name__, k, repr(x[k])[:80], repr(y[k])[:80], flush=True)
+                        except Exception:
+                            pass
+                if "overlays" in diff:
+                    ka, kb = [o[1] for o in a[2]], [o[1] for o in b[2]]
+                    print("[twab]  only old:", [k for k in ka if k not in kb][:6], flush=True)
+                    print("[twab]  only new:", [k for k in kb if k not in ka][:6], flush=True)
+                if "frame" in diff:
+                    x = np.frombuffer(a[0], np.uint8).reshape(H, W, 3) != np.frombuffer(b[0], np.uint8).reshape(H, W, 3)
+                    ys, xs = np.nonzero(x.any(2))
+                    print("[twab]  pixels", len(ys), "box", xs.min(), ys.min(), xs.max(), ys.max(), flush=True)
+        if cls.n % 300 == 0:
+            print(f"[twab] {cls.n} frames, {cls.bad} differ {cls.what}", flush=True)
+        return fb
 
 
 class FrameDbg:
@@ -158,6 +336,14 @@ class FrameDbg:
         self.v[name] = self.v.get(name, 0.0) + (now - self.now) * 1000.0
         self.now = now
 
+    def sub0(self):                           # draw's own split: the cursor for sub()
+        self.sv, self.snow = getattr(self, "sv", None) or {}, time.perf_counter()
+
+    def sub(self, name):                      # everything since the last sub()/sub0() belongs to `name`
+        now = time.perf_counter()
+        self.sv[name] = self.sv.get(name, 0.0) + (now - self.snow) * 1000.0
+        self.snow = now
+
     def add(self, name, ms):                  # add ms to a bucket without moving the cursor
         self.v[name] = self.v.get(name, 0.0) + ms
 
@@ -173,27 +359,677 @@ class FrameDbg:
         row += ["%.2f" % v.get(k, 0.0) for k in ("pre", "draw", "prep", "show", "keys", "keyh",
                                                  "tail", "drops", "aud", "eng", "prefetch")]
         print("FD," + ",".join(row + ["%.2f" % gcp, "%.2f" % work]), flush=True)
+        sv = getattr(self, "sv", None)
+        if sv:
+            print("FDd,%d," % self.seq + ",".join("%s=%.2f" % kv for kv in sv.items()), flush=True)
+            self.sv = {}
         if self.seq % 600 == 0:               # ~every 10 s of busy frames
             print("FD+ gc-summary %.1f ms: gen0 %d  gen1 %d  gen2 %d" %
                   (sum(self.gcm), self.gcc[0], self.gcc[1], self.gcc[2]), flush=True)
 
 
+class Perf2:
+    """0.8.65 (CZDJ_STATS=1): why a frame was slow, one "[perf2]" line every 10 s beside [perf].
+
+    The frames of the window go into two groups, slow (the period over SLOW_MS) and normal; each
+    gives the mean of the period (wall), the main thread's own CPU (time.thread_time, per frame),
+    the draw part (pre + draw + overlay, t0 to t1) and the show part (prep + show, t1 to now), and
+    the collections it saw (gc.callbacks). Once per window, never per frame, /proc gives the main
+    thread's run-queue wait and involuntary switches, its minor/major faults and the audio engine
+    thread's CPU. Linux only: elsewhere those columns are left out. About 1 us a frame."""
+
+    SLOW_MS = 17.0
+
+    def __init__(self):
+        import gc
+        self.tid = threading.get_native_id()      # the main thread's task, for /proc/self/task/<tid>
+        self.cpu = time.thread_time()
+        self.gcn = 0                              # collections since the last frame
+        self.a = self.b = 0.0                     # the frame's two halves, set by phase()
+        self.g = {}                               # group -> [frames, wall, cpu, a, b, gc]
+        self.prev = {}                            # the last window's /proc counters
+        gc.callbacks.append(self._gcb)
+
+    def _gcb(self, phase, info):
+        if phase == "start":
+            self.gcn += 1
+
+    @staticmethod
+    def _eng_tid():
+        """the audio engine's task (as the rest of the app finds it), 0 when there is none"""
+        try:
+            return int(LIB.djeng_tid()) if hasattr(LIB, "djeng_tid") else 0
+        except (AttributeError, OSError, TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _sched(tid):
+        """(CPU ns, run-queue wait ns) of a task from schedstat, or None (not Linux / gone)"""
+        try:
+            with open("/proc/self/task/%d/schedstat" % tid) as f:
+                v = f.read().split()
+            return int(v[0]), int(v[1])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def _stat(tid):
+        """(involuntary switches, minor faults, major faults) of a task, or None"""
+        try:
+            with open("/proc/self/task/%d/status" % tid) as f:
+                nv = next(int(ln.split()[1]) for ln in f if ln.startswith("nonvoluntary_ctxt_switches:"))
+            with open("/proc/self/task/%d/stat" % tid) as f:
+                v = f.read()
+            v = v[v.rindex(")") + 2:].split()      # state is field 3: minflt 10, majflt 12
+            return nv, int(v[7]), int(v[9])
+        except (OSError, ValueError, IndexError, StopIteration):
+            return None
+
+    def phase(self, t0, t1):
+        """the two halves the loop already times: draw = t0 to t1, prep + show = t1 to now"""
+        now = time.monotonic()
+        self.a = (t1 - t0) * 1000.0
+        self.b = (now - t1) * 1000.0
+
+    def frame(self, wall):
+        """one frame ended: add it (and its CPU, halves and collections) to its group"""
+        c = time.thread_time()
+        slow = wall > self.SLOW_MS / 1000.0
+        g = self.g.get(slow)
+        if g is None:
+            g = self.g[slow] = [0, 0.0, 0.0, 0.0, 0.0, 0]
+        g[0] += 1
+        g[1] += wall * 1000.0
+        g[2] += (c - self.cpu) * 1000.0           # this thread's CPU across the whole frame
+        g[3] += self.a
+        g[4] += self.b
+        g[5] += self.gcn
+        self.cpu = c
+        self.gcn = 0
+
+    def line(self, now, start):
+        """print the window's [perf2] line, then move the /proc baselines on"""
+        p, self.g = self.g, {}
+        w = max(1e-9, now - start)
+        tot = sum(g[0] for g in p.values())
+        slow = p.get(True, [0])[0]
+        parts = [f"[perf2] {now - start:6.1f} s  slow {slow} ({slow * 100.0 / max(1, tot):.1f}%) "
+                 f"> {self.SLOW_MS:.0f} ms  normal {tot - slow}"]
+        for k in (True, False):
+            g = p.get(k)
+            if g:
+                n = g[0]
+                parts.append(f"{'slow' if k else 'normal'} wall {g[1] / n:.1f} cpu {g[2] / n:.1f} "
+                             f"draw {g[3] / n:.1f} show {g[4] / n:.1f} gc {g[5]:.0f}")
+            else:
+                parts.append(f"{'slow' if k else 'normal'} 0")
+        cur = {"s": self._sched(self.tid), "t": self._stat(self.tid),
+               "e": self._sched(self._eng_tid() or 0)}
+        if cur["s"] is not None or cur["t"] is not None:
+            parts.append("main " + " ".join((
+                "rq %s ms/s" % self._d(cur["s"], "s", 1, w, 1e-6),
+                "invol %s/s" % self._d(cur["t"], "t", 0, w),
+                "minflt %s/s" % self._d(cur["t"], "t", 1, w),
+                "majflt %s/s" % self._d(cur["t"], "t", 2, w))))
+        e = cur["e"]
+        if e is not None:
+            parts.append("eng %s ms/s" % self._d(e, "e", 0, w, 1e-6))
+        self.prev = {k: v for k, v in cur.items() if v is not None}
+        print("  |  ".join(parts), file=sys.stderr, flush=True)
+
+    def _d(self, cur, key, i, w, k=1.0):
+        """(cur - prev) / w, or "-" for the first window of a counter"""
+        old = self.prev.get(key)
+        if old is None or len(old) <= i:
+            return "-"
+        d = cur[i] - old[i]
+        if d < 0:                                 # the engine thread restarted: a new task
+            return "-"
+        return "%.0f" % (d * k / w)
+
+
+class Probe:
+    """0.8.73 (CZDJ_PROBE=1): the memory-pressure probe, one "[probe]" line every 10 s.
+
+    Per frame, on the main (UI) thread, it records the frame's own deltas of getrusage(RUSAGE_THREAD=1,
+    via ctypes: some builds' resource module has no RUSAGE_THREAD) minor and major faults and involuntary
+    context switches, its own on-CPU time and run-queue wait (fields 1 and 2 of
+    /proc/self/task/<tid>/schedstat, in ns, read with one os.pread on one kept fd) and the ms the
+    collector spent inside the frame (gc.callbacks, start/stop pairs, main thread only). A frame is slow
+    when its period is over SLOW_MS. Every 10 s one line:
+    "[probe] n=<frames> slow=<k> | slow: ... | norm: ... | vm: ...", where slow/norm give that group's
+    per-frame means and vm the window's /proc/vmstat restore/reclaim deltas (allocstall = the sum of the
+    allocstall_* keys, pgscan_direct = the sum of the pgscan_direct_* keys; nr_dirty is the current
+    value). The same line then adds, for the window: "psi:" the PSI totals of /proc/pressure/cpu,
+    memory and io in ms (some, and full where the kernel has it), "vm2:" the vmstat deltas of
+    pgscan_kswapd* (summed), workingset_refault_file, pgmajfault, pswpin and the current nr_dirty and
+    nr_writeback, and "kids:" this app's child processes and their children plus kswapd0, each as
+    comm/policy/nice/ms of CPU used in the window (one /proc walk, one stat read per pid per window).
+    Linux only: elsewhere it reports not ok and the app keeps no probe. About 4 us a frame."""
+
+    SLOW_MS = 17.0
+    WINDOW = 10.0
+    MINFLT, MAJFLT, NIVCSW = 8, 9, 17          # struct rusage: 18 longs (2 timeval, then 14 counters)
+
+    def __init__(self):
+        import ctypes
+        self.ok = False
+        if ctypes.sizeof(ctypes.c_long) != 8:  # the offsets above are 64-bit Linux's
+            return
+        try:
+            self.libc = ctypes.CDLL(None)
+            self.libc.getrusage.argtypes = (ctypes.c_int, ctypes.c_void_p)
+            self.libc.getrusage.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            return
+        self.ident = threading.get_ident()
+        self.tid = threading.get_native_id()
+        self.buf = ctypes.create_string_buffer(18 * 8)
+        self.ru = (ctypes.c_long * 18).from_buffer(self.buf)
+        self.fd = None
+        try:
+            self.fd = os.open("/proc/self/task/%d/schedstat" % self.tid, os.O_RDONLY)
+        except OSError:
+            pass
+        self.pmin, self.pmaj, self.pnv = self._ru((0, 0, 0))
+        self.pcpu, self.prq = self._sched((0, 0))
+        self.gc_t0 = None
+        self.gc_ms = 0.0
+        self.g = {}
+        self.vm = self._vm()
+        self.psi = self._psi()
+        try:
+            self.clk = float(os.sysconf("SC_CLK_TCK"))  # clock ticks a second, for the kids' CPU ms
+        except (OSError, ValueError):
+            self.clk = 100.0
+        self.kid = {}
+        self.w0 = time.monotonic()
+        self.ok = True
+        gc.callbacks.append(self._gcb)
+
+    def _ru(self, d):
+        """(minor faults, major faults, involuntary switches) of this thread, or d"""
+        try:
+            if self.libc.getrusage(1, self.buf) == 0:     # RUSAGE_THREAD
+                return self.ru[self.MINFLT], self.ru[self.MAJFLT], self.ru[self.NIVCSW]
+        except (OSError, ValueError, TypeError):
+            pass
+        return d
+
+    def _sched(self, d):
+        """(this thread's on-CPU ns, run-queue wait ns) from one pread, or d"""
+        if self.fd is None:
+            return d
+        try:
+            f = os.pread(self.fd, 64, 0).split()
+            return int(f[0]), int(f[1])
+        except (OSError, ValueError, IndexError):
+            return d
+
+    @staticmethod
+    def _vm():
+        """/proc/vmstat as a dict of ints, or None (not Linux)"""
+        v = {}
+        try:
+            with open("/proc/vmstat", encoding="ascii", errors="replace") as f:
+                for ln in f:
+                    k, _, s = ln.partition(" ")
+                    try:
+                        v[k] = int(s)
+                    except ValueError:
+                        pass
+        except OSError:
+            return None
+        return v
+
+    @staticmethod
+    def _psi():
+        """/proc/pressure totals in us as {"cpu": (some, None), "mem": (some, full), "io": ...};
+        a file that is missing (or unreadable) is left out"""
+        v = {}
+        for k, nm in (("cpu", "cpu"), ("memory", "mem"), ("io", "io")):
+            some, full = None, None
+            try:
+                with open("/proc/pressure/" + k, encoding="ascii", errors="replace") as f:
+                    for ln in f:
+                        t = ln.split()
+                        for a in t[1:]:
+                            if not a.startswith("total="):
+                                continue
+                            try:
+                                x = int(a[6:])
+                            except ValueError:
+                                continue
+                            if t[0] == "some":
+                                some = x
+                            elif t[0] == "full":
+                                full = x
+            except OSError:
+                continue
+            if some is not None:
+                v[nm] = (some, full)
+        return v
+
+    @staticmethod
+    def _stat(pid):
+        """(comm, ppid, policy, nice, utime+stime ticks) of a pid's /proc/<pid>/stat, or None"""
+        try:
+            with open("/proc/%s/stat" % pid, encoding="latin-1", errors="replace") as f:
+                s = f.read()
+            i, j = s.index("("), s.rindex(")")      # comm may hold spaces and brackets
+            f = s[j + 2:].split()                  # state is field 3, so field n is f[n - 3]
+            return s[i + 1:j], int(f[1]), int(f[38]), int(f[16]), int(f[11]) + int(f[12])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _kids(self):
+        """the "kids" part: comm/policy/nice/ms of CPU this app's children (and theirs) and kswapd0
+        used in the window, from one /proc walk; every unreadable or vanished pid is skipped"""
+        me = os.getpid()
+        st = {}
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            names = []
+        for n in names:
+            if n.isdigit():
+                v = self._stat(n)
+                if v is not None:
+                    st[int(n)] = v
+        pids = [p for p, v in st.items() if v[1] == me]
+        pids += [p for p, v in st.items() if v[1] in pids]
+        pids += [p for p, v in st.items() if v[0] == "kswapd0"][:1]
+        old, self.kid = self.kid, {}
+        out = []
+        for p in pids:
+            v = st.get(p)
+            if v is None:
+                continue
+            o = old.get(p, v[4])                   # a new pid: no lifetime CPU in this window
+            self.kid[p] = v[4]
+            out.append("%s/%d/%d/%.1f" % (v[0], v[2], v[3], (v[4] - o) * 1000.0 / self.clk))
+        return "kids: " + " ".join(out) if out else "kids: -"
+
+    def _gcb(self, phase, info):
+        """gc.callbacks: the main thread's own collections, as start/stop pairs"""
+        if threading.get_ident() != self.ident:
+            return
+        if phase == "start":
+            self.gc_t0 = time.perf_counter()
+        elif self.gc_t0 is not None:
+            self.gc_ms += (time.perf_counter() - self.gc_t0) * 1000.0
+            self.gc_t0 = None
+
+    def frame(self, now, wall):
+        """one frame ended: its deltas go to its group, and the window's line every 10 s"""
+        ru = self._ru((self.pmin, self.pmaj, self.pnv))
+        cpu, rq = self._sched((self.pcpu, self.prq))
+        slow = wall > self.SLOW_MS / 1000.0
+        g = self.g.get(slow)
+        if g is None:
+            # frames, minflt, majflt, nivcsw, rq ms, gc ms, cpu ms
+            g = self.g[slow] = [0, 0, 0, 0, 0.0, 0.0, 0.0]
+        g[0] += 1
+        g[1] += ru[0] - self.pmin
+        g[2] += ru[1] - self.pmaj
+        g[3] += ru[2] - self.pnv
+        g[4] += (rq - self.prq) * 1e-6
+        g[5] += self.gc_ms
+        g[6] += (cpu - self.pcpu) * 1e-6
+        self.gc_ms = 0.0
+        self.pmin, self.pmaj, self.pnv, self.prq = ru[0], ru[1], ru[2], rq
+        self.pcpu = cpu
+        if now - self.w0 >= self.WINDOW:
+            self.line(now)
+
+    def line(self, now):
+        """print the window's [probe] line, then move the /proc baselines on"""
+        p, self.g = self.g, {}
+        tot = sum(g[0] for g in p.values())
+        slow = p.get(True, [0])[0]
+        parts = ["[probe] n=%d slow=%d" % (tot, slow)]
+        for k, nm in ((True, "slow"), (False, "norm")):
+            g = p.get(k)
+            if not g:
+                parts.append("%s: 0" % nm)
+                continue
+            n = g[0]
+            parts.append("%s: minflt %.2f majflt %.2f nivcsw %.2f rq_ms %.3f gc_ms %.3f cpu_ms %.3f"
+                         % (nm, g[1] / n, g[2] / n, g[3] / n, g[4] / n, g[5] / n, g[6] / n))
+        vm = self._vm()
+        old = self.vm
+        if vm is None or old is None:
+            parts.append("vm: -")
+        else:
+            def tot(v, prefix):
+                return sum(x for k, x in v.items() if k.startswith(prefix))
+            parts.append("vm: allocstall %d pgscan_direct %d pgmajfault %d pswpin %d nr_dirty %d"
+                         % (max(0, tot(vm, "allocstall_") - tot(old, "allocstall_")),
+                            max(0, vm.get("pgscan_direct", 0) - old.get("pgscan_direct", 0)),
+                            max(0, vm.get("pgmajfault", 0) - old.get("pgmajfault", 0)),
+                            max(0, vm.get("pswpin", 0) - old.get("pswpin", 0)),
+                            vm.get("nr_dirty", 0)))
+        self.vm = vm
+        psi, op = self._psi(), self.psi
+        ps = []
+        for nm in ("cpu", "mem", "io"):
+            cur = psi.get(nm)
+            if cur is None:                        # that pressure file is missing
+                continue
+            o = op.get(nm)
+            some = max(0, cur[0] - o[0]) * 1e-3 if o else 0.0
+            if nm == "cpu":                        # the cpu file has no full line
+                ps.append("cpu=%.1f" % some)
+            else:
+                full = max(0, (cur[1] or 0) - (o[1] or 0)) * 1e-3 if o else 0.0
+                ps.append("%s=%.1f/%.1f" % (nm, some, full))
+        parts.append("psi: " + " ".join(ps) if ps else "psi: -")
+        self.psi = psi
+        if vm is None or old is None:
+            parts.append("vm2: -")
+        else:
+            def tot2(v, prefix):
+                return sum(x for k, x in v.items() if k.startswith(prefix))
+            parts.append("vm2: pgscan_kswapd %d refault_file %d pgmajfault %d pswpin %d"
+                         " nr_dirty %d nr_writeback %d"
+                         % (max(0, tot2(vm, "pgscan_kswapd") - tot2(old, "pgscan_kswapd")),
+                            max(0, vm.get("workingset_refault_file", 0)
+                                - old.get("workingset_refault_file", 0)),
+                            max(0, vm.get("pgmajfault", 0) - old.get("pgmajfault", 0)),
+                            max(0, vm.get("pswpin", 0) - old.get("pswpin", 0)),
+                            vm.get("nr_dirty", 0), vm.get("nr_writeback", 0)))
+        parts.append(self._kids())
+        self.w0 = now
+        print(" | ".join(parts), file=sys.stderr, flush=True)
+
+
+LP_INPUT, LP_STATE, LP_ENGINE, LP_RECORD, LP_DRAW, LP_PREP, LP_HDMI, LP_PANEL, LP_PACE, LP_PERF, LP_OTHER = range(11)
+LP_INST = None
+
+
+class LoopProbe:
+    """0.8.76 (CZDJ_LOOPPROBE=1): the main frame loop's phase split, one "[loop]" line every 10 s.
+    Each frame time.perf_counter() splits the loop into input (key handlers, ctl.tick), state update,
+    engine poll (the 1 s block), record checks (rec.pump/rec_check/rec_auto_end), draw (FDd's draw
+    span), prep (mid_keys/scroll_lanes/scroll_jogs/panel_titles), hdmi and panel present/flush,
+    pacing/sleep (due computation, GCCTL.idle, the keys wait), perf bookkeeping (fps stats,
+    perf_window), and other = the frame total minus those. cpu_ms is the thread's own CPU per frame
+    from time.thread_time(). About 2 us a frame, only with the switch on."""
+
+    WINDOW = 10.0
+    NAMES = ("input", "state", "engine", "record", "draw", "prep", "hdmi", "panel", "pace", "perf", "other")
+
+    def __init__(self):
+        self.s = [[] for _ in self.NAMES]
+        self.cur = [0.0] * len(self.NAMES)
+        self.named = 0.0
+        self.t0 = None
+        self.ncpu = 0.0
+        self.nfr = 0
+        self.pcpu = time.thread_time()
+
+    def add(self, i, ms):
+        self.cur[i] += ms
+        self.named += ms
+
+    def frame(self, a, b, wall):
+        if self.t0 is None:
+            self.t0 = wall
+        self.cur[LP_OTHER] += max(0.0, (b - a) * 1000.0 - self.named)
+        for i in range(len(self.NAMES)):
+            self.s[i].append(self.cur[i])
+            self.cur[i] = 0.0
+        self.named = 0.0
+        c = time.thread_time()
+        self.ncpu += (c - self.pcpu) * 1000.0
+        self.pcpu = c
+        self.nfr += 1
+        if wall - self.t0 < self.WINDOW:
+            return
+        parts = []
+        for name, v in zip(self.NAMES, self.s):
+            v.sort()
+            n = len(v)
+            mean = sum(v) / max(1, n)
+            p95 = v[min(n - 1, int(n * 0.95))] if n else 0.0
+            parts.append("%s=%.2f/%.2f" % (name, mean, p95))
+        parts.append("cpu_ms=%.2f" % (self.ncpu / max(1, self.nfr)))
+        log_async(print, "[loop] " + "  ".join(parts), file=sys.stderr, flush=True)
+        self.s = [[] for _ in self.NAMES]
+        self.ncpu = 0.0
+        self.nfr = 0
+        self.t0 = wall
+
+
+GC_MODE = os.environ.get("CZDJ_GC", "").strip().lower()
+# 0.8.73 (w10): "sched" is the default: the collector is switched off (gc.disable()) after the
+# startup settle and only the frame loop runs it, in the time a frame leaves over. CZDJ_GC=on keeps
+# the older threshold-driven GcCtl, CZDJ_GC=off leaves CPython's collector untouched (stock).
+GC_SCHED = GC_MODE in ("", "sched", "schedule", "scheduled", "auto")
+GCSKIP = os.environ.get("CZDJ_GCSKIP", "1") == "1"   # w79: skip gen-0 collect while decks move (1 in 4)
+
+
+class GcCtl:
+    """0.8.73 (w4): keep the collector out of the frame loop, by default (CZDJ_GC=off restores the
+    stock behaviour). A full collect + freeze runs at startup and after each finished load, where
+    nothing is mid-frame, so the long-lived heap leaves every later scan; thresholds are raised so
+    the allocator itself never runs a full collection mid-frame (gen-2 in 1000 gen-1 passes, which
+    a session never reaches). The loop takes a gen-0 (or gen-1) pass only when the frame ended with
+    more than SPARE seconds left, a full one on a screen change (library/menu) and, bounded by
+    FULL_QUIET, at quiet moments when nothing plays (the IDLE_FPS slot, where a hitch is invisible).
+    No full collection ever runs during mix work while a deck is playing. Cyclic garbage made by a
+    playing mix is young: the idle gen-0/1 passes free it, and measured on the bench it is ~150 B a
+    frame in the worst (plain-play) phase, so even hours without a load or a menu visit cannot pile
+    up more than a few MB of it before the next settle (tools/perf/allocframe.py --cycles).
+
+    w10: in "sched" mode the collector is disabled outright after that settle (gc.disable()) and
+    every pass is scheduled by the loop instead: a gen-0 pass in any frame that ends with
+    SCHED_SPARE (4 ms) of its 16.67 ms left, a gen-1 pass every SCHED_GEN1 seconds of such frames,
+    and a gen-2 pass only in an idle state (nothing playing, not recording/saving) at most every
+    SCHED_FULL seconds. An allocator run can no longer land in the middle of a frame at all; the
+    emergency counter bounds the heap if the loop ever stops giving spare time."""
+
+    GEN0 = 50000        # gen-0 threshold: fewer, deliberate collections
+    GEN2 = 1000         # no full collection from the allocator: ours only
+    PENDING = 4000      # collect at idle once this many tracked allocations wait
+    SPARE = 0.005       # only with more than this much of the frame left
+    FULL_QUIET = 120.0  # at most one full collect every this many seconds while nothing plays
+    QUIET_SPARE = 0.010
+    SCHED_SPARE = 0.004     # sched: a frame with this much of its 16.67 ms still left
+    SCHED_GEN1 = 2.0        # sched: seconds of such spare frames between gen-1 passes
+    SCHED_FULL = 30.0       # sched: seconds between gen-2 passes, idle states only
+    EMERGENCY = 20000       # sched: gen-0 objects waiting: collect now, spare or not
+
+    def __init__(self):
+        self.mode = None
+        self.pending = False
+        self.full_t = time.monotonic()
+        self.sched = GC_SCHED
+        self.spare_t = 0.0
+        self.skip_n = 0
+        gc.set_threshold(self.GEN0, 10, self.GEN2)
+
+    def settle(self):
+        """full collect, then make everything still alive permanent: startup, a finished load.
+        A finished load lands on the Jobs thread while the main thread draws: freezing then would
+        also freeze that frame's temporaries, so off the main thread this only asks idle() (the
+        main loop, between frames) to do it at the next frame boundary."""
+        if threading.current_thread() is not threading.main_thread():
+            self.pending = True
+            return
+        gc.collect()
+        gc.freeze()
+        self.full_t = time.monotonic()
+        self.spare_t = 0.0
+        if self.sched:
+            gc.disable()                     # w10: from here the frame loop schedules every pass
+
+    def idle(self, spare, mode, quiet=False, idle_ok=False, moving=False):
+        if self.pending:
+            self.pending = False
+            self.settle()
+            return
+        if mode != self.mode:
+            self.mode = mode
+            if mode != "mix" and spare > self.SPARE:
+                gc.collect()                 # screen change: the hitch is invisible here
+                self.full_t = time.monotonic()
+                self.spare_t = 0.0
+                return
+        if self.sched:
+            self.sched_pass(spare, quiet and idle_ok, moving)
+            return
+        if quiet and spare > self.QUIET_SPARE:
+            now = time.monotonic()
+            if now - self.full_t > self.FULL_QUIET:
+                gc.collect(2)                    # nothing plays: gen-2 garbage cannot pile up
+                self.full_t = now
+                return
+        if spare > self.SPARE and gc.get_count()[0] >= self.PENDING:
+            gc.collect(1 if gc.get_count()[1] >= gc.get_threshold()[1] else 0)
+
+    def sched_pass(self, spare, idle_ok, moving=False):
+        """w10: one pass per frame at most; only the emergency path ignores the spare check"""
+        if spare >= self.SCHED_SPARE:
+            now = time.monotonic()
+            if idle_ok and spare > self.SPARE and now - self.full_t > self.SCHED_FULL:
+                gc.collect(2)                # nothing plays and nothing is being written
+                self.full_t = now
+                self.spare_t = 0.0
+                return
+            self.spare_t += spare
+            if self.spare_t >= self.SCHED_GEN1:
+                gc.collect(1)                # the survivors of ~2 s of gen-0 passes
+                self.spare_t = 0.0
+                return
+            if GCSKIP and moving:
+                self.skip_n += 1
+                if self.skip_n % 4:           # w79: at most 1 in 4 gen-0 passes while moving
+                    return
+            else:
+                self.skip_n = 0
+            gc.collect(0)
+            return
+        if gc.get_count()[0] > self.EMERGENCY:
+            gc.collect(0)                    # frames stopped leaving time: keep the heap bounded
+
+
+GCCTL = None if GC_MODE in ("off", "0", "default", "none") else GcCtl()
+
 MUSIC =os.path.expanduser(os.environ.get("CZDJ_MUSIC", "~/djmusic"))
 CACHE = os.path.expanduser(os.environ.get("CZDJ_CACHE", A.CACHE))
 CFG = os.path.expanduser(os.environ.get("CZDJ_CFG", "~/.config/cardputerzero/czdj.json"))
 CFG_LK = threading.Lock()                    # 0.8.18: the NAS and scan threads save too
+
+
+# 0.8.89 store: small helpers that type-check and clamp every setting read from czdj.json
+def _cfg_int(cfg, key, default, lo, hi):
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return default
+    try:
+        if isinstance(v, float) and not math.isfinite(v):
+            return default
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _cfg_float(cfg, key, default, lo, hi):
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return default
+    f = float(v)
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, f))
+
+
+def _cfg_bool(cfg, key, default=False):
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return bool(v)
+    return default
+
+
+def _cfg_str(cfg, key, default=""):
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    return v if isinstance(v, str) else default
+
+
+# 0.8.90 store: the AppStore's public app list (about 1.6 MB); ZeroJ is found by its share code
+UPD_URL = "https://cardputerzero.github.io/generated/registry.json"
+UPD_EVERY = 24 * 3600
+UPD_CODE = b'"share_code": "ZERJ"'
+
+
+def _vtuple(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return ()
+
+
+def store_version(url, timeout=15, pace=0.0, stop=None):
+    """the store's ZeroJ version, or None (offline, not listed, anything odd). Read in 64 KB pieces and
+    searched as bytes: the whole list is never held or parsed on a 352 MB device"""
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ZeroJ/" + VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            buf, n = b"", 0
+            while n < 8 << 20:
+                if stop is not None and stop():
+                    return None                      # 0.8.92: a deck started: leave the radio to the music
+                if pace:
+                    time.sleep(pace)                 # 0.8.92: about 1 MB/s, gentle on Wi-Fi next to BT audio
+                c = r.read(65536)
+                if not c:
+                    break
+                n += len(c)
+                buf = buf[-70000:] + c
+                i = buf.find(UPD_CODE)
+                if i >= 0:
+                    while len(buf) - i < 70000:      # the entry's "version" follows its long description
+                        c = r.read(65536)
+                        if not c:
+                            break
+                        buf += c
+                    seg = buf[i:i + 70000]
+                    j = seg.find(b'"share_code"', len(UPD_CODE))   # 0.8.91: never the next app's version
+                    m = re.search(rb'"version":\s*"([0-9][0-9.]{0,15})"', seg if j < 0 else seg[:j])
+                    return m.group(1).decode() if m and _vtuple(m.group(1).decode()) else None
+    except Exception:
+        return None
+    return None
+
+
+def _cfg_list(cfg, key):
+    # 0.8.89 store: a saved list, or [] for anything else
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    return v if isinstance(v, list) else []
+
+
+def _cfg_dict(cfg, key):
+    # 0.8.89 store: a saved object, or {} for anything else
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    return v if isinstance(v, dict) else {}
 # 0.3.101: the recordings browser, the rename editor and the external video player.
 REC_LABEL = "Recordings"
 VIDEO_TOOL_ENV = "CZDJ_VIDEO"                 # "python|fake.py" for the PC test; ffmpeg on the device
 VIDEO_FB_SIZE = {"fb0": (320, 170), "fb1": (1920, 1080)}   # fallback when the screen is unknown
 REC_STARTS = ("Immediately", "On play", "In 10 s", "In 15 s", "In 30 s")
+REC_FORMATS = ("WAV", "MP3 320k")                  # 0.8.69: the saved mix; MP3 is encoded while it records
 REC_START_DELAY = (0, 0, 10, 15, 30)
 # 0.8.36: a recording waits until a Bluetooth speaker has been connected this long with no dropout
 # (a new A2DP link settles for a few seconds); it never waits more than BT_SETTLE_MAX for that
 BT_SETTLE = float(os.environ.get("CZDJ_BT_SETTLE", "8"))
 BT_SETTLE_MAX = 30.0
 REC_KINDS = ("Video", "Mix only")                # 0.8.20: what Start recording / Shift+R records
-REC_ENDS = ("Shift + R", "Auto @ last track end")   # 0.8.20: Shift+R always ends it too
+REC_ENDS = ("Shift+R", "Auto at last track end")   # 0.8.20: Shift+R always ends it too
 WARM_PREFIX = "mix_warm"                         # pre-started capture, removed if Record is cancelled
 # 0.3.101 task E: each skip measure is separately switchable for an A/B test; all default Off.
 E_NO_ANALYSE = bool(int(os.environ.get("CZDJ_E_NO_ANALYSE", "0")))
@@ -527,15 +1363,22 @@ class FastDraw(ImageDraw.ImageDraw):
     lcd = False               # 0.3.114: text() draws LCD strips (dark, ghost dots) instead of bare dots
     ovc = {}                  # (what, where) -> its overlay, () when off the frame: most repeat every frame
     bakes = 0
+    _tl, _tn = None, 0           # 0.8.42: _bake's index: of which overlay list, how many
+    _tb = None                   # 0.8.47: and their boxes, a flat list
+    _tbp = 0                     # 0.8.63: the same as an int array: its data address
 
-    def __init__(self, img):
+    def __init__(self, img, hi=False):
         if isinstance(img, np.ndarray):
             # 0.7.8: the panel's canvas: the frame is a numpy array, drawn in place
+            # 0.8.47 hi: the same canvas with HIRES overlays (no PIL image in, no copy out)
             self._np = img
             self._npp = img.ctypes.data
             self._pil = None
             self.img = img
             self.ov = self.fr = self.basearr = None
+            if hi:
+                self.ov = []
+                FastDraw.cur = self
             self.panel_only = []        # 0.8.3: strips only the built-in panel sees (the HDMI clock lane draws those)
             self.palette = None
             self._image = None
@@ -572,22 +1415,24 @@ class FastDraw(ImageDraw.ImageDraw):
 
     def _np_shape(self, name, xy, a, kw):
         """0.7.8: the shapes the numpy canvas does exactly like PIL; the rest goes to PIL"""
-        d = dict(zip(_NP_SHAPE_ARGS[name], a))
-        d.update(kw)
-        if name == "rectangle" and d.get("width", 1) == 1:
-            fill, outline = d.get("fill"), d.get("outline")
+        # 0.8.63: rectangle and line are most calls: read their two arguments in place, no dict (and its zip)
+        # unless the shape has to go to PIL anyway
+        if name == "rectangle" and (kw.get("width", a[2] if len(a) > 2 else 1) == 1):
+            fill = kw["fill"] if "fill" in kw else (a[0] if a else None)
+            outline = kw["outline"] if "outline" in kw else (a[1] if len(a) > 1 else None)
             if (fill is None or isinstance(fill, tuple)) and (outline is None or isinstance(outline, tuple)) \
                     and not (xy[0] > xy[2] or xy[1] > xy[3]):
                 return self._np_rect(xy, fill, outline)
-        if name == "line" and d.get("width", 1) == 1:
+        elif name == "line" and (kw.get("width", a[1] if len(a) > 1 else 1) == 1):
             p = xy
             if len(p) == 4 and all(isinstance(v, int) for v in p):   # PIL's (x0, y0, x1, y1)
                 p = ((p[0], p[1]), (p[2], p[3]))
             if len(p) == 2 and all(isinstance(v, int) for pt in p for v in pt):
+                fill = kw["fill"] if "fill" in kw else (a[0] if a else None)
                 if p[0][1] == p[1][1]:
-                    return self._np_hline(p, d.get("fill"))
+                    return self._np_hline(p, fill)
                 if p[0][0] == p[1][0]:
-                    return self._np_vline(p, d.get("fill"))
+                    return self._np_vline(p, fill)
         self._to_pil()
         return getattr(ImageDraw.ImageDraw, name)(self, xy, *a, **kw)
 
@@ -668,14 +1513,14 @@ class FastDraw(ImageDraw.ImageDraw):
             return
         if self.log is not None:
             self.log.append((xy, s, id(font), fill, kw))
-        k = (s, id(font))
         if self.ov is not None:                    # HIRES: the same text in the same place is one dict hit
-            ck = (k, xy[0], xy[1], fill)
+            ck = (s, id(font), xy[0], xy[1], fill)     # 0.8.63: one key, and none at all on a mask hit
             e = self.ovc.get(ck)
             if e is not None:
                 if e:
                     self.ov.append(e)
                 return
+        k = (s, id(font))
         m = self.masks.get(k)
         if m is None:
             if len(self.masks) > 1500:
@@ -797,50 +1642,169 @@ class FastDraw(ImageDraw.ImageDraw):
         x1 = min(W, max(lx + lsize[0], -(-(X + a.shape[1]) // S)))
         y1 = min(H, max(ly + lsize[1], -(-(Y + a.shape[0]) // S)))
         if x1 > x0 and y1 > y0:
+            # 0.8.48: [10] its cmix_box row, packed once (b"": nothing to paste, None: PIL must paste it),
+            # [11] the array the row points into
+            pos, src, mk = low
+            lr, la = None, None
+            if mk is FastDraw._NOP:
+                lr = b""
+            elif ch == 1 and type(src) is tuple and getattr(mk, "mode", None) == "L":
+                la = np.ascontiguousarray(np.asarray(mk))
+                lr = _OVROW.pack(1, pos[0], pos[1], la.shape[1], la.shape[0], *rgb, la.ctypes.data)
+            elif src is mk and getattr(mk, "mode", None) == "RGBA":
+                la = np.ascontiguousarray(np.asarray(mk))
+                lr = _OVROW.pack(4, pos[0], pos[1], la.shape[1], la.shape[0], 0, 0, 0, la.ctypes.data)
             return ((x0, y0, x1, y1), key + (X, Y, rgb), X, Y, a, ch, rgb, low,
-                    _ROW.pack(ch, a.shape[1], a.shape[0], X, Y, *rgb), ptr)
+                    _ROW.pack(ch, a.shape[1], a.shape[0], X, Y, *rgb), ptr, lr, la)
         return ()
 
     def _bake(self, xy, w):
+        # 0.8.47: a plain 4-int box (most shapes) skips _bb's min/max (the same box)
         try:
-            bx0, by0, bx1, by1 = _bb(xy, w)
+            if (len(xy) == 4 and type(xy[0]) is int and type(xy[1]) is int and type(xy[2]) is int
+                    and type(xy[3]) is int and xy[0] <= xy[2] and xy[1] <= xy[3]):
+                e = (w or 1) // 2
+                bx0, by0, bx1, by1 = xy[0] - e, xy[1] - e, xy[2] + 1 + e, xy[3] + 1 + e
+            else:
+                bx0, by0, bx1, by1 = _bb(xy, w)
         except (TypeError, IndexError, ValueError):
             bx0, by0, bx1, by1 = 0, 0, W, H
         ov = self.ov
-        hit, hs = [], set()                        # newest first: an earlier overlay under a baked one goes too
-        for i in range(len(ov) - 1, -1, -1):
-            x0, y0, x1, y1 = b = ov[i][0]
-            if x0 < bx1 and bx0 < x1 and y0 < by1 and by0 < y1:
-                hit.append(b)
-                hs.add(i)
-            elif hit and any(x0 < q[2] and q[0] < x1 and y0 < q[3] and q[1] < y1 for q in hit):
-                hit.append(b)
-                hs.add(i)
+        # 0.8.47: the waiting overlays' boxes as a flat list, kept up as the list grows (it only grows, or is
+        # replaced after a bake): one plain scan beats the 0.8.42 tile mask + row index on the board
+        if ov is not self._tl or len(ov) < self._tn:
+            self._tl, self._tn = ov, 0
+            if _HIT is not None:
+                self._tb = array.array("i")
+            else:
+                self._tb = []
+        if self._tn < len(ov):
+            fl = self._tb
+            if _HIT is not None:                   # 0.8.48: a flat int array for cmix_hit
+                for o in ov[self._tn:]:
+                    try:
+                        fl.extend(o[0])
+                    except TypeError:              # (a float box: its int floor is close enough to test)
+                        del fl[len(fl) - len(fl) % 4:]    # 0.8.61: extend stops part way: drop that part
+                        fl.extend([int(v) for v in o[0]])
+            else:
+                for o in ov[self._tn:]:
+                    fl.append(o[0])
+            self._tn = len(ov)
+            if _HIT is not None:                   # 0.8.63: its address once, after the fill (an empty one's is 0)
+                self._tbp = fl.buffer_info()[0]
+        if _HIT is not None:
+            if _HIT(self._tbp, self._tn, bx0, by0, bx1, by1) < 0:
+                return
+        else:
+            for x0, y0, x1, y1 in self._tb:
+                if y0 < by1 and by0 < y1 and x0 < bx1 and bx0 < x1:
+                    break
+            else:
+                return
+        # 0.8.63: the same selection on the flat int index (newest first, then the overlays under a baked one):
+        # ints instead of box tuples, and a loop instead of any()'s generator frame a box
+        hit, hs = [], []
+        if _HIT is not None and _BAKESEL is not None:   # w73c: CZDJ_C_BAKESEL, the same selection in C
+            if len(_SELB) < self._tn:
+                _SELB.extend(array.array("i", bytes(4 * (self._tn - len(_SELB)))))
+            hs = sorted(_SELB[:_BAKESEL(self._tbp, self._tn, bx0, by0, bx1, by1, _SELB.buffer_info()[0])])
+        elif _HIT is not None:
+            tb, i = self._tb, self._tn - 1
+            while i >= 0:
+                j = i * 4
+                x0, y0, x1, y1 = tb[j], tb[j + 1], tb[j + 2], tb[j + 3]
+                if x0 < bx1 and bx0 < x1 and y0 < by1 and by0 < y1:
+                    hit += (x0, y0, x1, y1)
+                    hs.append(i)
+                elif hit:
+                    k = 0
+                    while k < len(hit):
+                        if x0 < hit[k + 2] and hit[k] < x1 and y0 < hit[k + 3] and hit[k + 1] < y1:
+                            hit += (x0, y0, x1, y1)
+                            hs.append(i)
+                            break
+                        k += 4
+                i -= 1
+        else:                                      # the older library's flat list of box tuples
+            for i in range(len(ov) - 1, -1, -1):
+                x0, y0, x1, y1 = b = ov[i][0]
+                if x0 < bx1 and bx0 < x1 and y0 < by1 and by0 < y1:
+                    hit.append(b)
+                    hs.append(i)
+                elif hit and any(x0 < q[2] and q[0] < x1 and y0 < q[3] and q[1] < y1 for q in hit):
+                    hit.append(b)
+                    hs.append(i)
         if hs:
             FastDraw.bakes += len(hs)
-            keep = []
-            for i, o in enumerate(ov):             # the baked ones go into the image in drawing order
-                if i in hs:
-                    pos, src, mk = o[7]
-                    self.img.paste(src, pos, mk)
+            # 0.8.63: the kept overlays come from the baked ones' places (a slice between them), not a walk over
+            # the whole list with a set test a box; the pastes stay in drawing order
+            hs.sort()
+            keep, prev = [], 0
+            for i in hs:
+                keep += ov[prev:i]
+                prev = i + 1
+                pos, src, mk = ov[i][7]
+                if self._np is not None:
+                    self._np_paste(src, pos, mk)
                 else:
-                    keep.append(o)
+                    self.img.paste(src, pos, mk)
+            keep += ov[prev:]
+            # 0.8.61: the index follows the kept list: drop the baked boxes in place (a rebuild cost ~110
+            # extend calls a frame)
+            if self._tl is ov and self._tn == len(ov):
+                tb = self._tb
+                if _HIT is not None:
+                    for i in reversed(hs):
+                        del tb[i * 4:i * 4 + 4]
+                    self._tbp = tb.buffer_info()[0]
+                else:
+                    for i in reversed(hs):
+                        del tb[i]
+                self._tl, self._tn = keep, len(keep)
             self.ov = keep
+
+    def _np_paste(self, src, pos, mk):
+        """0.8.47: PIL's paste(src, pos, mk) of an overlay's low-res twin, on the numpy canvas"""
+        if mk is FastDraw._NOP:                    # live(): its twin is already in the frame
+            return
+        m = getattr(mk, "mode", None)
+        if type(src) is tuple and len(src) == 3 and m == "L":
+            a = _low_arr(mk)
+            CMIX.cmix_mask(self._npp, W, H, pos[0], pos[1], _ptr(a), a.shape[1], a.shape[0],
+                           int(src[0]), int(src[1]), int(src[2]))
+        elif src is mk and m == "RGBA":
+            a = _low_arr(mk)
+            CMIX.cmix_rgba(self._npp, W, H, pos[0], pos[1], _ptr(a), a.shape[1], a.shape[0], 1)
+        else:                                      # anything else: PIL from here on
+            self._to_pil()
+            self.img.paste(src, pos, mk)
 
     def frame(self):
         """the finished frame (an array); in HIRES also keeps basearr, the frame without the waiting overlays"""
-        if self._np is not None:                   # 0.7.8: the numpy canvas is the frame
+        if self._np is not None and self.ov is None:   # 0.7.8: the numpy canvas is the frame
             return self._np
         if self.ov is None:
             return np.asarray(self.img)
-        self.basearr = np.asarray(self.img)
+        # 0.8.47: the HIRES numpy canvas is the base itself (nothing draws on it after this)
+        self.basearr = self._np if self._np is not None else np.asarray(self.img)
         po = self.panel_only
-        if po:                                     # 0.8.3: the HDMI clock lane owns these boxes: basearr stays clean
-            for pos, src in po:                    # the panel frame gets its LCD digits, the HDMI overlays never see them
-                self.img.paste(src, pos)
         if not self.ov and not po:
             self.fr = self.basearr
             return self.fr
+        rows = _box_rows(self.ov) if CDRAW and CMIX is not None else None
+        if rows is not None:                       # 0.8.42: one C pass instead of ~60 PIL pastes
+            pr = b"".join([e[3] for e in po]) if po else b""   # 0.8.47: their rows, packed when queued
+            fr = _POOL.get("fr", self.basearr)     # 0.8.73 (w4): filled by the call below, so nothing is
+            CMIX.cmix_box(fr.ctypes.data, self.basearr.ctypes.data, W, 0, 0, W, H,   # carried over
+                          pr + rows[0], len(po) + rows[1])
+            self.fr = fr
+            return fr
+        if self._np is not None:                   # (PIL pastes below: a copy, basearr stays as it is)
+            self._to_pil()
+        if po:                                     # 0.8.3: the HDMI clock lane owns these boxes: basearr stays clean
+            for pos, src, _a, _r in po:                # the panel frame gets its LCD digits, the HDMI overlays never see them
+                self.img.paste(src, pos)
         for o in self.ov:
             pos, src, mk = o[7]
             self.img.paste(src, pos, mk)
@@ -879,8 +1843,143 @@ def _ptr(a):
     return p
 
 
+_C_FILL = os.environ.get("CZDJ_C_FILL", "1") == "1"   # w73c: try a[:] = v first (the lane calls are equal-length)
+
+
+def _fill(a, v):
+    """0.8.63: a[:] = v: the lane hand-overs keep one ctypes array each and refill it, which costs less
+    than making a new one every frame (ctypes zero-fills a short sequence, as a new array would)"""
+    if _C_FILL:                     # w73c: equal-length is the common case: no len()s (ptrfill_test: -21%)
+        try:
+            a[:] = v
+            return a
+        except (ValueError, TypeError):
+            pass
+    n = len(v)
+    if n == len(a):
+        a[:] = v
+    else:
+        a[:] = (0,) * len(a)
+        a[:n] = v
+    return a
+
+
+def _pstrip(x, y, im, a, ptr):
+    """0.8.47: a panel_only entry: (pos, PIL strip, its array, its cmix_box row) (ptr: a's data address, kept
+    with the strip: a.ctypes.data costs more than the copy)"""
+    return ((x, y), im, a, _OVROW.pack(4, x, y, a.shape[1], a.shape[0], 0, 0, 0, ptr))
+
+
+class _FramePool:
+    """0.8.73 (w4): the full-frame canvases the mix loop used to allocate 60 times a second: draw_twin's
+    copy of the background (155 KB) and FastDraw.frame's frame with the overlays pasted in (160 KB).
+    Fresh arrays of that size come from the C library's allocator every frame and go back to it a frame
+    later, which is exactly the churn a board under memory pressure feels as page faults.
+
+    A buffer is handed out again only when nothing still reads it. Two things read a frame past the
+    moment it is drawn: the HDMI worker (it composes from the frame before this one while this one is
+    drawn) and the panel's flush thread (it packs the frame it was given). Both hold their buffer
+    while they have it, and get() skips the held ones. Three buffers a kind cover the free one and the
+    two threads; a fourth case just allocates, as everything did before. The pixels are the same: the
+    copy into the buffer is the copy the allocation was for."""
+
+    WANT = 3
+
+    def __init__(self):
+        self.bufs = {}                        # kind -> [array]
+        self.busy = {}                        # id(array) -> holders
+        self.lock = threading.Lock()          # hold/release come from the main, hdmi and panel threads
+
+    def get(self, kind, like):
+        """an array shaped and typed like `like`, free to draw into (what it held is not wanted)"""
+        with self.lock:
+            return self._get(kind, like)
+
+    def _get(self, kind, like):
+        v = self.bufs.get(kind)
+        if v is None:
+            v = self.bufs[kind] = []
+        for a in v:
+            if a.shape == like.shape and a.dtype == like.dtype and not self.busy.get(id(a)):
+                return a
+        a = np.empty_like(like)
+        if len(v) < self.WANT:
+            v.append(a)
+        return a
+
+    def hold(self, arrays):
+        """a thread is reading these past this frame: do not draw into them until release()"""
+        with self.lock:
+            for a in arrays:
+                if isinstance(a, np.ndarray):
+                    self.busy[id(a)] = self.busy.get(id(a), 0) + 1
+
+    def release(self, arrays):
+        with self.lock:
+            for a in arrays:
+                if isinstance(a, np.ndarray):
+                    n = self.busy.get(id(a))
+                    if n is not None:
+                        if n > 1:
+                            self.busy[id(a)] = n - 1
+                        else:
+                            del self.busy[id(a)]
+
+
+_POOL = _FramePool()
+
+
+_POCLIP = {}                      # 0.8.49: (id(entry), box) -> (entry, its pieces outside box)
+
+
+def po_clip(po, box):
+    """0.8.49: panel_only entries less a dialog's box: FastDraw.frame() pastes them after the dialog
+    (drawn on the base), so the part under it goes (a piece of a strip: a cropped copy, cached)"""
+    bx0, by0, bx1, by1 = box
+    out = []
+    for e in po:
+        (x, y), _im, a, _r = e
+        h, w = a.shape[:2]
+        if x >= bx1 or x + w <= bx0 or y >= by1 or y + h <= by0:
+            out.append(e)
+            continue
+        k = (id(e), box)
+        c = _POCLIP.get(k)
+        if c is None or c[0] is not e:
+            if len(_POCLIP) > 300:
+                _POCLIP.clear()
+            parts = []
+            for px0, py0, px1, py1 in rect_cut([(x, y, x + w, y + h)], [box]):
+                sub = np.ascontiguousarray(a[py0 - y:py1 - y, px0 - x:px1 - x])
+                parts.append(_pstrip(px0, py0, Image.fromarray(sub, "RGBA" if sub.shape[2] == 4 else "RGB"),
+                                     sub, sub.ctypes.data))
+            c = _POCLIP[k] = (e, parts, [pt[2] for pt in parts])
+        out.extend(c[1])
+    return out
+
+
+_LARR = {}                        # 0.8.47: id(PIL mask) -> (it, its pixels as an array)
+
+
+def _low_arr(mk):
+    """a low-res paste mask (PIL) as a contiguous array, cached"""
+    e = _LARR.get(id(mk))
+    if e is None or e[0] is not mk:
+        if len(_LARR) > 600:
+            _LARR.clear()
+        e = _LARR[id(mk)] = (mk, np.ascontiguousarray(np.asarray(mk)))
+    return e[1]
+
+
 def _box_rows(ov):
     """(rows, n) for cmix_box: the low-res pastes of the overlays ov; None when one of them needs PIL"""
+    rows = [o[10] for o in ov]              # 0.8.48: packed by _entry
+    if None in rows:
+        return None
+    return b"".join(rows), len(rows) - rows.count(b"")
+
+
+def _box_rows_old(ov):
     if len(_LOW) > 600:                    # (it holds the overlays, with their full-res pixels)
         _LOW.clear()
     rows = []
@@ -911,12 +2010,6 @@ def _jog_col(c, red):
             col[0] = (255, 60, 60)
         v = _JCOL[k] = (col, np.clip(col, 0, 255).astype(np.uint8).tobytes())
     return v
-
-
-_NP_SHAPE_ARGS = {"rectangle": ("fill", "outline", "width"), "line": ("fill", "width"),
-                  "rounded_rectangle": ("radius", "fill", "outline", "width"),
-                  "ellipse": ("fill", "outline", "width"), "polygon": ("fill", "outline"),
-                  "arc": ("start", "end", "fill", "width"), "point": ("fill",)}
 
 
 def _fd_shape(name):
@@ -952,6 +2045,15 @@ def mmss(s):
     return f"{s // 60}:{s % 60:02d}"
 
 
+def rem_time(s):
+    """remaining time in m:ss.f, or 1h36 from an hour up (not m:ss:ff, which reads as h:mm:ss)"""
+    s = max(0.0, float(s))
+    m, rem = divmod(int(s * 10), 600)
+    if m >= 60:
+        return f"{m // 60}h{m % 60:02d}"
+    return f"{m}:{rem // 10:02d}.{rem % 10}"
+
+
 def fit_text(dr, t, font, maxw):
     t = str(t or "")
     if dr.textlength(t, font=font) <= maxw:
@@ -959,6 +2061,60 @@ def fit_text(dr, t, font, maxw):
     while t and dr.textlength(t + "\u2026", font=font) > maxw:
         t = t[:-1]
     return t + "\u2026"
+
+
+class _DMFit:  # 0.8.83 ux: pixel width for fit_text without a draw object
+    def textlength(self, s, font=None):
+        return max(0, len(s) * 6 - 1) if dm_able(s) else font.getlength(s)
+
+
+_DM_FIT = _DMFit()
+
+
+def err_text(exc):
+    """short plain words for a common failure; the raw text goes to the log"""
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "Timed out"
+    eno = getattr(exc, "errno", None)
+    if isinstance(exc, OSError):
+        if eno is None and exc.args and isinstance(exc.args[0], str):
+            return err_text(exc.args[0])
+        if eno == errno.ENOSPC:
+            return "Card full"
+        if eno == errno.EROFS:
+            return "Card is read-only"
+        if eno in (errno.EACCES, errno.EPERM):
+            return "No permission"
+        if eno == errno.ENOENT:
+            return "File missing"
+        if eno in (errno.EIO, errno.ENODEV, errno.ENXIO):
+            return "Unplug and replug"
+        return "Something went wrong"
+    if isinstance(exc, str):
+        s = exc.lower()
+        if any(w in s for w in ("no space", "disk full", "card full", "card too full", "low disk")):
+            return "Card full"
+        if "read-only" in s or "read only" in s:
+            return "Card is read-only"
+        if any(w in s for w in ("permission", "access denied", "authoriz", "not permitted", "authentication")):
+            return "No permission"
+        if any(w in s for w in ("no such file", "not found", "missing", "gone")):
+            return "File missing"
+        if any(w in s for w in ("input/output", "i/o error", "unplug", "device", "disconnected", "removed")):
+            return "Unplug and replug"
+        if any(w in s for w in ("timed out", "timeout", "no answer")):
+            return "Timed out"
+        return "Something went wrong"
+    return "Something went wrong"
+
+
+def saved_text(path, dur):
+    """one save message for video and mix: Saved: <file name> <length>"""
+    name, tail = os.path.basename(str(path)), " " + mmss(dur)
+    room = 29 - len("Saved: ") - len(tail)
+    if room > 0 and len(name) > room:
+        name = name[:room - 1] + "\u2026"
+    return "Saved: " + name + tail
 
 
 # 0.3.43: CDJ-100 style 7-segment numbers: blue lit segments over dim ghost 8s, slightly slanted, a soft glow
@@ -1124,6 +2280,42 @@ DM_FONT = {k: v.split() for k, v in dict(
 DM_FOLD = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "|": "/",
            "{": "(", "}": ")", "\\": "/", "^": "'", "`": "'", "·": "-", "▸": ">", "•": "*", "\u2212": "-"}
 DM_CACHE = {}
+DM_LO = {}                                      # 0.8.42: low-res-only strips (dm_strip lo_only)
+PCLK = {}                                       # 0.8.47: panel_clock entries by (x, y, text, col)
+PCLKS = {}                                      # w73b: panel_clock split triples by (x, y, text, col)
+C_PCLKSPLIT = os.environ.get("CZDJ_C_PCLKSPLIT", "1") == "1"   # w73b: replay a split clock's 3 entries
+C_CLKFAST = os.environ.get("CZDJ_C_CLKFAST", "1") == "1"       # w73b: scroll_clocks hands the clocks to C directly
+C_PCLOCK = os.environ.get("CZDJ_C_PCLOCK", "1") == "1"        # w77: the panel's clock fields stamped in C
+
+
+def _pc_entry(x, y, text, col):
+    """w73b: panel_clock's one-strip entry (the 0.8.47 memo), shared by the plain and split paths"""
+    k = (int(x), int(y), text, col)
+    e = PCLK.get(k)
+    if e is None:
+        if len(PCLK) > 900:
+            for o in list(PCLK)[:150]:
+                del PCLK[o]
+        v = dm_strip(text, len(text), col, lo_only=True)
+        e = PCLK[k] = _pstrip(k[0], k[1], v[0], v[2], v[3])   # 0.8.42: the array too, for cmix_box
+    return e
+
+
+def _pc_gap(k):
+    """w73b: panel_clock split's 1 px DM_BG column entry, by its ("gap", x, y) key"""
+    e = PCLK.get(k)
+    if e is None:
+        g = DM_LO.get("gapcol")
+        if g is None:
+            a = np.empty((9, 1, 4), np.uint8)
+            a[:] = DM_BG + (255,)
+            g = DM_LO["gapcol"] = (Image.fromarray(a, "RGBA"), a, a.ctypes.data)
+        e = PCLK[k] = _pstrip(k[1], k[2], g[0], g[1], g[2])
+    return e
+LOOP_BW = {}                                    # 0.8.47: LOOP button width by label (F7B)
+LOOP_BW_MAX = 59                                # 0.8.66: the widest one, "LOOP 1/32" (9 cells + 6): the
+#                                                 LOOP button's memo box starts there, so a wider label is
+#                                                 drawn the old way instead of past a stored box's edge
 DM_BYTES = [0]                                  # 0.8.31: bytes of the hi-res strips in DM_CACHE
 DM_CACHE_BYTES = 8 << 20                        # 0.8.31: and a cap on them (256 x 400 KB reached ~100 MB)
 DM_KEEP = 256                                   # strips kept, and no more than DM_KEEP_BYTES of
@@ -1220,6 +2412,26 @@ def _dm_hi(txt, col):
     return np.ascontiguousarray(a[:, :(len(txt) * 6 - 1) * SCALE])
 
 
+DM_LITC = os.environ.get("CZDJ_DMLIT", "1") != "0"   # 0.8.73: cached bare-dot alphas (0 = the old loop)
+
+
+def _dm_lit(g, want_hi):
+    """0.8.73: glyph g's bare-dot alphas: (low-res 7 x 5, hi-res 7S x 5S or None), the same sums as the
+    old per-strip loop (lit * 255 and (lit repeated * the round dot).astype(uint8)), kept per glyph"""
+    k = ("lit", g, SCALE if want_hi else 0)
+    t = DM_TILES.get(k)
+    if t is None:
+        lit = np.array([[b == "1" for b in r] for r in DM_FONT[g]]).reshape(7, 5)
+        a = None
+        if want_hi:
+            S = SCALE
+            a = (lit.repeat(S, 0).repeat(S, 1) * np.tile(_dm_dot(), (7, 5))).astype(np.uint8)
+        if len(DM_TILES) > 1200:
+            DM_TILES.clear()
+        t = DM_TILES[k] = (lit * 255, a)
+    return t
+
+
 def _dm_cell(g, col):
     """the 5 x 7 low-res dots of g"""
     k = (g, col)
@@ -1280,46 +2492,116 @@ def dm_dy(font):
     return v
 
 
-def dm_strip(text, cols, col=SEG_ON, clear=False, gap=None):
+def dm_strip(text, cols, col=SEG_ON, clear=False, gap=None, lo_only=False):
     """an LCD strip of cols cells (6 x 9 px each, the dots on rows 1..7): (PIL RGBA, hi-res RGBA array).
     0.8.31: gap, an RGB: the 1 px column between cells in that colour, so one strip of n cells is the
-    same picture as n one-cell strips drawn 6 px apart over that colour"""
+    same picture as n one-cell strips drawn 6 px apart over that colour.
+    0.8.42: lo_only: no hi-res twin (the panel's clock fields), kept apart so they don't evict the others"""
     k = (text, cols, col, clear, gap)
+    if lo_only:
+        v = DM_LO.pop(k, None)
+        if v is None:
+            if len(DM_LO) > 600:                    # 0.8.45: drop the 100 least used, not all (a rebuild burst)
+                for o in list(DM_LO)[:100]:
+                    del DM_LO[o]
+            v = _dm_strip(text, cols, col, clear, gap, False)
+        DM_LO[k] = v                                # newest last
+        return v
     v = DM_CACHE.pop(k, None)
     if v is not None:
         DM_CACHE[k] = v                             # 0.8.31: used again: now the newest, evicted last
         return v
+    v = _dm_strip(text, cols, col, clear, gap, HIRES)
+    nb = (v[1].nbytes if v[1] is not None else 0) + v[2].nbytes
+    while DM_CACHE and (len(DM_CACHE) >= DM_KEEP or DM_BYTES[0] + nb > DM_CACHE_BYTES):
+        old = DM_CACHE.pop(next(iter(DM_CACHE)))
+        DM_BYTES[0] -= (old[1].nbytes if old[1] is not None else 0) + old[2].nbytes
+    DM_CACHE[k] = v
+    DM_BYTES[0] += nb
+    return v
+
+
+_DMLO = []              # w73a C_DMLO: [bound hd_dm_lo, or None when the library has none], once resolved
+_DM_TAB = None          # (DM_FONT as 0/1 bytes per glyph, glyph -> index) for hd_dm_lo
+
+
+def _dm_lo_fn():
+    if _DMLO:
+        return _DMLO[0]
+    if not C_DMLO:
+        return None                          # unresolved while off: a later switch-on still resolves it
+    fn = None
+    try:
+        L = hd_lib()
+        if L is not None and L.hd_version() >= 21 and hasattr(L, "hd_dm_lo"):   # PYFUNCTYPE: a UI-thread call that keeps the GIL
+            fn = C.PYFUNCTYPE(None, C.c_void_p, C.c_int, C.c_int, C.c_char_p, C.c_char_p,
+                              C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
+                              C.c_int, C.c_int, C.c_int)(("hd_dm_lo", L))
+    except Exception:
+        fn = None
+    _DMLO.append(fn)
+    return fn
+
+
+def _dm_font_tab():
+    global _DM_TAB
+    if _DM_TAB is None:
+        gs = sorted(DM_FONT)
+        _DM_TAB = (b"".join(bytes(1 if b == "1" else 0 for row in DM_FONT[g] for b in row) for g in gs),
+                   {g: i for i, g in enumerate(gs)})
+    return _DM_TAB
+
+
+def _dm_strip(text, cols, col, clear, gap, want_hi):
     named = text.replace(*DM_NAME)
     txt = [dm_fold(c) for c in named[:cols]] + [" "] * max(0, cols - len(text))
     w, h = cols * 6 - 1, 9
     lo = np.empty((h, w, 4), np.uint8)
-    lo[:] = DM_BG + (255,)
-    for i, g in enumerate(txt):
-        if CDRAW:
-            lo[1:8, i * 6:i * 6 + 5, :3] = _dm_cell(g, col)
-            continue
-        rows = DM_FONT[g]
-        for y in range(7):
-            r = rows[y]
-            for x in range(5):
-                lo[1 + y, i * 6 + x, :3] = col if r[x] == "1" else DM_GHOST
+    fn = _dm_lo_fn() if C_DMLO else None
+    if fn is not None:                       # w73a: the bg fill and every cell's dots in one C call
+        tab, ftab = _dm_font_tab()
+        fn(lo.ctypes.data, w, len(txt), bytes(ftab[g] for g in txt), tab,
+           col[0], col[1], col[2], DM_GHOST[0], DM_GHOST[1], DM_GHOST[2], DM_BG[0], DM_BG[1], DM_BG[2])
+    else:
+        lo[:] = DM_BG + (255,)
+        for i, g in enumerate(txt):
+            if CDRAW:
+                lo[1:8, i * 6:i * 6 + 5, :3] = _dm_cell(g, col)
+                continue
+            rows = DM_FONT[g]
+            for y in range(7):
+                r = rows[y]
+                for x in range(5):
+                    lo[1 + y, i * 6 + x, :3] = col if r[x] == "1" else DM_GHOST
     hi = None
-    if HIRES:
+    if want_hi and not (clear and DM_LITC):         # 0.8.73: bare dots overwrite every pixel of it below
         hi = _dm_hi(txt, col)
     if clear:                                       # bare dots: nothing but the lit ones is painted
-        lit = np.array([[b == "1" for b in r] for g in txt for r in DM_FONT[g]]).reshape(len(txt), 7, 5)
         lo[..., 3] = 0
-        for i in range(len(txt)):
-            lo[1:8, i * 6:i * 6 + 5, 3] = lit[i] * 255
-        if hi is not None:
+        if DM_LITC:                                 # 0.8.73: each glyph's alphas once, not per strip
+            las = [_dm_lit(g, want_hi) for g in txt]
+            for i, la in enumerate(las):
+                lo[1:8, i * 6:i * 6 + 5, 3] = la[0]
+        else:
+            lit = np.array([[b == "1" for b in r] for g in txt for r in DM_FONT[g]]).reshape(len(txt), 7, 5)
+            for i in range(len(txt)):
+                lo[1:8, i * 6:i * 6 + 5, 3] = lit[i] * 255
+        if want_hi:
             S = SCALE
-            dot = np.tile(_dm_dot(), (7, 5))
-            hi = hi.copy()
+            if DM_LITC:                             # the strip _dm_hi would give, every byte set here
+                hi = np.empty((9 * S, (len(txt) * 6 - 1) * S, 4), np.uint8)
+            else:
+                hi = hi.copy()
             hi[..., :3] = col
             hi[..., 3] = 0
-            for i in range(len(txt)):
-                a = (lit[i].repeat(S, 0).repeat(S, 1) * dot).astype(np.uint8)
-                hi[S:8 * S, i * 6 * S:(i * 6 + 5) * S, 3] = a
+            if DM_LITC:
+                for i, la in enumerate(las):
+                    hi[S:8 * S, i * 6 * S:(i * 6 + 5) * S, 3] = la[1]
+            else:
+                dot = np.tile(_dm_dot(), (7, 5))
+                for i in range(len(txt)):
+                    a = (lit[i].repeat(S, 0).repeat(S, 1) * dot).astype(np.uint8)
+                    hi[S:8 * S, i * 6 * S:(i * 6 + 5) * S, 3] = a
     if gap is not None and not clear and cols > 1:
         lo[:, 5::6, :3] = gap
         if hi is not None:
@@ -1327,14 +2609,7 @@ def dm_strip(text, cols, col=SEG_ON, clear=False, gap=None):
             hi = np.array(hi)                       # own copy: _dm_hi may hand back shared tiles
             for i in range(cols - 1):
                 hi[:, (i * 6 + 5) * S:(i * 6 + 6) * S, :3] = gap
-    v = (Image.fromarray(lo, "RGBA"), hi, lo, lo.ctypes.data)   # 0.7.8: the array too, for the canvas
-    nb = (hi.nbytes if hi is not None else 0) + lo.nbytes
-    while DM_CACHE and (len(DM_CACHE) >= DM_KEEP or DM_BYTES[0] + nb > DM_CACHE_BYTES):
-        old = DM_CACHE.pop(next(iter(DM_CACHE)))
-        DM_BYTES[0] -= (old[1].nbytes if old[1] is not None else 0) + old[2].nbytes
-    DM_CACHE[k] = v
-    DM_BYTES[0] += nb
-    return v
+    return (Image.fromarray(lo, "RGBA"), hi, lo, lo.ctypes.data)   # 0.7.8: the array too, for the canvas
 
 
 def dm_text(dr, x, y, text, cols, col=None, clear=False, gap=None):
@@ -1415,6 +2690,7 @@ def dot_label(dr, cx, cy, text, pitch, col, big=False):
 class Skin:
     SS = 4
     cache = {}
+    gen = 0                       # 0.8.47: bumped when the look clears the cache (memos of patches check it)
 
     @classmethod
     def _make(cls, w, h, bg, paint):
@@ -1874,12 +3150,47 @@ def twin_pad(di, j):
     return tdx(di, x), w
 
 
+def deck_names(d):
+    """the upper-case (title, artist) and the header line Wide draws: the same every frame while the
+    track stays loaded, so it is made once a track, not three times a frame (twin_text, wide_header,
+    scroll_titles and panel_titles all ask for it)"""
+    t = getattr(d, "_dn", None)
+    if t is None or t[0] is not d.title or t[1] is not d.artist:
+        tit = d.title.upper()
+        art = (d.artist or "").upper()
+        t = d._dn = (d.title, d.artist, (tit, art), (art + "  -  " + tit) if art else tit)
+    return t[2], t[3]
+
+
+PAD_BOX = {}                             # deck -> the pad row's box: the pads never move
+LSY_BOX = {}                             # 0.8.66: deck -> (LOOP's widest box, SYNC's box) in the Wide row
+
+
+def lsy_box(di, sy=False):
+    """0.8.66: the LOOP / SYNC row's boxes: LOOP runs from its widest label to the row's right end, SYNC is fixed"""
+    b = LSY_BOX.get(di)
+    if b is None:
+        x, r = tdx(di, 15), 101 + di * 216        # SYNC's x, and LOOP's right edge (the row's end)
+        b = LSY_BOX[di] = ((r - LOOP_BW_MAX, 88, r, 101), (x, 88, x + 30, 101))
+    return b[1] if sy else b[0]
+
+
+def pad_box(di):
+    """the four pads' row as one box (min x, 155, max x, 167)"""
+    b = PAD_BOX.get(di)
+    if b is None:
+        pxs = [twin_pad(di, j) for j in range(4)]
+        b = PAD_BOX[di] = (min(a for a, _ in pxs), 155, max(a + b for a, b in pxs), 167)
+    return b
+
+
 class JogHi:
     """0.3.64 NATIVE 1080: the jog wheel composed each frame at full resolution by czhdmi's hd_jog:
     the panel behind, the platter (9 paintings: the ridges repeat every 36 degrees), the position mark,
     the playhead arc + trail, the LED ring glow, the cue dot and the hub. Two buffers a deck (the HDMI
     worker reads the last frame's while this one is made); nothing is made again while nothing changed."""
     L, tried, m, pl, st, pb, bgv = None, False, None, {}, {}, {}, 0
+    cst = {}                    # 0.8.45: deck -> (key, pointers, colours, arrays, rings, gaps) for cargs
     ver = itertools.count(1)          # 0.3.71: patch keys never repeat, also after st.clear() (a look change)
     # 0.3.71: the full-res composes of this frame, run by the HDMI thread just before it blends them
     # (CZDJ_JOGASYNC=0: at once, on the drawing thread)
@@ -1978,28 +3289,64 @@ class JogHi:
         S, n = SCALE, Skin.JOG * SCALE
         base = app.bg if bg is None else bg
         uk = (cls.bgv, id(bg) if bg is not None else 0, jx, jy)
-        pre = [cls.pb.get((uk, v)) for v in range(9)]
-        if None in pre:
-            under = np.ascontiguousarray(np.repeat(np.repeat(base[jy:jy + Skin.JOG, jx:jx + Skin.JOG], S, 0), S, 1))
-            pre = [cls.prebase(uk, under, v) for v in range(9)]
-        m = cls.maps()
-        if cls.sm is None or cls.sm[0] is not m:
-            o = np.argsort(m[5], kind="stable")
-            cls.sm = (m,) + tuple(np.ascontiguousarray(a[o]) for a in m[3:6])
-        gi, ga, garc = m[:3]
-        bi, brr, bth = cls.sm[1:]
-        hh = Skin.hires(hub)
-        loaded, run, lp = bool(d.loaded), d.playing or d.preview, d.loop
-        t0 = d.vis_t if d.vis is not None else time.monotonic()
         k = d.idx
-        ints = (jx * S, jy * S, n, len(bi), len(gi), hh.shape[1], (Skin.JOG // 2 - Skin.hub_w() // 2) * S,
+        m = cls.maps()
+        hh = Skin.hires(hub)
+        # 0.8.45: the arrays, their pointers and the colours only change with the place, look or hub
+        ck = (uk, id(m), id(hh), S, n, tuple(DECK_COL[k]), tuple(CUE_LIGHT))
+        cc = cls.cst.get(k)
+        if cc is not None and cc[0] == ck and cls.sm is not None and cls.sm[0] is m:
+            ptrs, cols, arrs, nb, ng = cc[1:]
+        else:
+            pre = [cls.pb.get((uk, v)) for v in range(9)]
+            if None in pre:
+                under = np.ascontiguousarray(np.repeat(np.repeat(base[jy:jy + Skin.JOG, jx:jx + Skin.JOG], S, 0), S, 1))
+                pre = [cls.prebase(uk, under, v) for v in range(9)]
+            if cls.sm is None or cls.sm[0] is not m:
+                o = np.argsort(m[5], kind="stable")
+                cls.sm = (m,) + tuple(np.ascontiguousarray(a[o]) for a in m[3:6])
+            gi, ga, garc = m[:3]
+            bi, brr, bth = cls.sm[1:]
+            arrs = [p[0] for p in pre] + [p[1] for p in pre] + [bi, brr, bth, gi, ga, garc, hh]
+            cols = _jog_col(DECK_COL[k], False)[1][:12] + _jog_col(DECK_COL[k], True)[1][:12] + bytes(CUE_LIGHT)
+            ptrs, nb, ng = [_ptr(a) for a in arrs], len(bi), len(gi)
+            cls.cst[k] = (ck, ptrs, cols, arrs, nb, ng)
+        loaded, run, lp = bool(d.loaded), d.playing or d.preview, d.loop
+        ints = (jx * S, jy * S, n, nb, ng, hh.shape[1], (Skin.JOG // 2 - Skin.hub_w() // 2) * S,
                 int(loaded), int(bool(d.playing)))
+        if _MO is not None:                     # w78 (CZDJ_C_MOTION): the numbers are in the shared block
+            return ints, None, ptrs, cols, (jx, jy, jx + Skin.JOG, jy + Skin.JOG), arrs
+        t0 = d.vis_t if d.vis is not None else time.monotonic()
         dbl = (d.heard() / SR if loaded else 0.0, d.rate_now if loaded and run else 0.0, t0,
                lp[0] / SR if lp else 0.0, lp[1] / SR if lp else 0.0, d.grid0, d.bpm / 60.0,
                d.cue / SR if loaded else 0.0, app.jog_a[k], app.jog_v[k], app.jog_t, float(S) * Skin.JOG / 46)
-        arrs = [p[0] for p in pre] + [p[1] for p in pre] + [bi, brr, bth, gi, ga, garc, hh]
-        cols = _jog_col(DECK_COL[k], False)[1][:12] + _jog_col(DECK_COL[k], True)[1][:12] + bytes(CUE_LIGHT)
-        return ints, dbl, [_ptr(a) for a in arrs], cols, (jx, jy, jx + Skin.JOG, jy + Skin.JOG), arrs
+        return ints, dbl, ptrs, cols, (jx, jy, jx + Skin.JOG, jy + Skin.JOG), arrs
+
+    @classmethod
+    def cprobe(cls, app, d, jx, jy, hub, bg=None):
+        """PREPLITE: (arrs, ints) when cargs' cache would hit, else None: tests SCRSKIP without building
+        cargs' result tuples"""
+        k = d.idx
+        cc = cls.cst.get(k)
+        if cc is None:
+            return None
+        S, n = SCALE, Skin.JOG * SCALE
+        m = cls.maps()
+        if cls.sm is None or cls.sm[0] is not m:
+            return None
+        ck = cc[0]
+        uk = ck[0]
+        if uk[0] != cls.bgv or uk[1] != (id(bg) if bg is not None else 0) or \
+                uk[2] != jx or uk[3] != jy or ck[1] != id(m) or \
+                ck[3] != S or ck[4] != n or ck[5] != DECK_COL[k] or ck[6] != CUE_LIGHT:
+            return None
+        hh = Skin.hires(hub)
+        if ck[2] != id(hh):
+            return None
+        loaded = bool(d.loaded)
+        ints = (jx * S, jy * S, n, cc[4], cc[5], hh.shape[1],
+                (Skin.JOG // 2 - Skin.hub_w() // 2) * S, int(loaded), int(bool(d.playing)))
+        return cc[3], ints
 
     @classmethod
     def frame(cls, app, d, jx, jy, step, lv, col, ca, hub, bg=None):
@@ -2140,6 +3487,7 @@ def set_look(i, sc=("Default", None, None, None), extra=None):
         if extra.get("cdj"):
             SEG_ON = extra["cdj"]
     Skin.cache.clear()
+    Skin.gen += 1                                  # 0.8.47: memos of Skin patches go stale too
     Skin.paints.clear()
     Skin.hic.clear()
     FastDraw.ovc.clear()
@@ -2231,6 +3579,26 @@ def _keep_gil(lib, names):
         setattr(lib, _name, C.PYFUNCTYPE(_fn.restype, *_fn.argtypes)((_name, lib)))
 
 
+_PYHANDLES = {}
+
+
+def _keep_gil_fn(lib, name):
+    """CZDJ_MOTIONGIL: the same C function through a ctypes.PyDLL handle of lib (the GIL is not released).
+    Only for short calls that never lock, wait or do I/O; argtypes / restype are copied from the CDLL one."""
+    fn = getattr(lib, name)
+    path = getattr(lib, "_name", None)
+    if not path:
+        return fn
+    py = _PYHANDLES.get(path)
+    if py is None:
+        py = _PYHANDLES[path] = C.PyDLL(path)
+    out = getattr(py, name)
+    if fn.argtypes is not None:
+        out.argtypes = fn.argtypes
+    out.restype = fn.restype
+    return out
+
+
 # 0.3.70 C pixel renderer for draw_mix, on when the library loads; CZDJ_CMIX=0 selects the Python path.
 CMIX = None
 if os.environ.get("CZDJ_CMIX", "1") == "1":
@@ -2260,6 +3628,7 @@ if os.environ.get("CZDJ_CMIX", "1") == "1":
 # 0.7.8: czmix v4 blends the panel's text and LCD strips into the numpy frame itself, so the frame
 # never goes through a PIL image (no copy in, no copy out). The panel only: the HDMI keeps its overlays.
 NPANEL = False
+NHI = False                       # 0.8.47: HIRES draws the mix on the numpy canvas too
 if CMIX is not None:
     try:
         if CMIX.cmix_version() >= 4:
@@ -2269,9 +3638,28 @@ if CMIX is not None:
             CMIX.cmix_rgba = _P(None, _vp, _i, _i, _i, _i, _vp, _i, _i, _i)(("cmix_rgba", CMIX))
             CMIX.cmix_mask = _P(None, _vp, _i, _i, _i, _i, _vp, _i, _i, _i, _i, _i, _i)(("cmix_mask", CMIX))
             CMIX.cmix_rect = _P(None, _vp, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i, _i)(("cmix_rect", CMIX))
+            try:                                    # 0.8.48: _bake's box scan (an older library: the Python loop)
+                CMIX.cmix_hit = _P(_i, _vp, _i, _i, _i, _i, _i)(("cmix_hit", CMIX))
+            except Exception:
+                CMIX.cmix_hit = None
             NPANEL = not HIRES
+            NHI = HIRES and CMIX.cmix_version() >= 4
     except Exception as _e:
         print("czmix v4:", _e, file=sys.stderr, flush=True)
+
+_HIT = getattr(CMIX, "cmix_hit", None) if NHI else None   # 0.8.48
+
+C_TRACE = os.environ.get("CZDJ_C_TRACE", "1") == "1"   # w73a: loop_trace's rim segments in C (hd_trace, czhdmi v19)
+# w73c: CZDJ_C_BAKESEL=1: cmix_bake_sel (czmix v5) does _bake's overlay selection scan; _SELB is its
+# index buffer (capacity kept >= the overlay count, grown in _bake; only the UI thread draws)
+_BAKESEL = None
+_SELB = array.array("i")
+if NHI and os.environ.get("CZDJ_C_BAKESEL", "1") == "1":
+    try:
+        if CMIX.cmix_version() >= 5:
+            _BAKESEL = C.PYFUNCTYPE(_i, _vp, _i, _i, _i, _i, _i, _vp)(("cmix_bake_sel", CMIX))
+    except Exception:
+        _BAKESEL = None
 
 # 0.3.75: czmix v3 draws both waveforms and overviews (Classic and Twin) and the dirty boxes' composite, the
 # jog calls skip numpy, and a full-screen menu / help page no longer draws the mix under it.
@@ -2285,6 +3673,10 @@ if CMIX is not None and os.environ.get("CZDJ_CDRAW", "1") != "0":
             CMIX.cmix_ovx.argtypes = [_vp, _i, _i, _i, _i, _i, _vp, _vp, _i, _i, _i, _i, _i]
             CMIX.cmix_box.argtypes = [_vp, _vp, _i, _i, _i, _i, _i, _vp, _i]
             CMIX.cmix_wave_x.restype = CMIX.cmix_ovx.restype = CMIX.cmix_box.restype = None
+            if hasattr(CMIX, "cmix_wave_x2"):         # 0.8.84 ph: the same with the playhead column
+                CMIX.cmix_wave_x2.argtypes = CMIX.cmix_wave_x.argtypes + [_i]
+                CMIX.cmix_wave_x2.restype = None
+                _keep_gil(CMIX, ("cmix_wave_x2",))
             _keep_gil(CMIX, ("cmix_wave_x", "cmix_ovx", "cmix_box"))
             CDRAW = True
         else:
@@ -2299,6 +3691,18 @@ def _field(name):
 
 def _flag(name):
     return property(lambda s: bool(getattr(s.c, name)), lambda s, v: setattr(s.c, name, int(bool(v))))
+
+
+_NOLOOP = object()                           # 0.8.63: Deck._lp's "not read this frame"
+
+
+def bar_at(grid0, bpm, cue):
+    """0.8.51: the analysis finds the beats, not the bars: bar 1 is the beat at the cue. Whole beats only,
+    so the beat phase (sync, loops) does not move; the bar lines, jog ring and beat lights follow"""
+    if bpm <= 0:
+        return grid0
+    spb = 60.0 / bpm
+    return grid0 + (round((cue / SR - grid0) / spb) % 4) * spb
 
 
 class Deck:
@@ -2332,10 +3736,14 @@ class Deck:
 
     @property
     def loop(self):
-        return (self.c.loop_s, self.c.loop_e) if self.c.loop_on else None
+        v = self._lp
+        if v is _NOLOOP:                             # 0.8.63: the engine's loop, read once a frame
+            v = self._lp = (self.c.loop_s, self.c.loop_e) if self.c.loop_on else None
+        return v
 
     @loop.setter
     def loop(self, v):
+        self._lp = _NOLOOP                           # the frame's reading is stale: the fields decide
         if v is None:
             self.c.loop_on = 0
         else:
@@ -2345,6 +3753,12 @@ class Deck:
     @property
     def jump(self):
         return self.c.jump if self.c.jump_req else None
+
+    def jump_shadow(self, t):
+        """0.8.58: jump to t, a whole number of beats from the loop's shadow: the engine puts it in time with
+        the shadow as it is when it takes the jump (Python's reading of spos is a block or more old)"""
+        self.c.jump = float(t)
+        self.c.jump_req = 2
 
     @jump.setter
     def jump(self, v):
@@ -2368,10 +3782,16 @@ class Deck:
         return SR * 60.0 / self.bpm
 
     def beat(self, pos):
-        return (pos / SR - self.grid0) * self.bpm / 60.0
+        g = self._gb
+        if g is None:                                # 0.8.63: (grid0, bpm) once a frame
+            g = self._gb = (self.grid0, self.bpm)
+        return (pos / SR - g[0]) * g[1] / 60.0
 
     def beat_pos(self, b):
-        return (self.grid0 + b * 60.0 / self.bpm) * SR
+        g = self._gb
+        if g is None:
+            g = self._gb = (self.grid0, self.bpm)
+        return (g[0] + b * 60.0 / g[1]) * SR
 
     def nearest_beat(self, pos):
         return self.beat_pos(round(self.beat(pos)))
@@ -2380,6 +3800,7 @@ class Deck:
         return self.beat_pos(math.floor(self.beat(pos) + 1e-6))
 
     vis, vis_t = None, 0.0                       # 0.3.75: the smoothed pos for the picture, and its time
+    _h, _gb, _lp = None, None, _NOLOOP          # 0.8.63: this frame's heard(), (grid0, bpm) and loop
 
     def vis_step(self, now):
         """0.3.75: the audio thread moves pos a block at a time (10.7 ms, in bursts), so above 25 fps the
@@ -2399,10 +3820,199 @@ class Deck:
         self.vis = max(0.0, min(float(self.n), x))
 
     def heard(self):
+        h = self._h
+        if h is not None:                            # 0.8.63: the frame's reading (draw, then prep)
+            return h
+        h = self._h = self.heard_now()
+        return h
+
+    def heard_now(self):
+        """heard() from the engine's fields now: the beat lights (a thread of their own) use this, and it
+        does not touch the frame's reading"""
         if self.playing or self.preview:
             p = self.pos if self.vis is None else self.vis
             return max(0.0, p - LAT * self.rate_now * SR / OSR)
         return self.pos
+
+    def frame_reset(self):
+        """0.8.63: opens a frame: heard(), beat() and loop read the engine's fields again. One frame's picture
+        asks for the same fields dozens of times, and the audio thread's block is not a picture boundary"""
+        self._h = self._gb = None
+        self._lp = _NOLOOP
+
+
+# ---------------------------------------------------------------------------------------------- beat lights
+# 0.8.50: the key LEDs follow the beat of the deck that is heard. Sym / Shift / Fn are M5IOE1 lines on
+# /dev/gpiochip2 (the pi user is in the gpio group: no root). The red power LED above them is used too where
+# /sys/class/leds/ACT is writable (a udev rule; not in the store build): red, Sym, Shift, Fn = beats 1-4.
+# Without it: patterns of Sym, Shift, Fn (BEAT_MODES).
+CHIP, LINES = "/dev/gpiochip2", (10, 7, 8)          # top to bottom: Sym, Shift, Fn
+_OUT, _ALOW = 1 << 3, 1 << 1
+_GET = (3 << 30) | (592 << 16) | (0xB4 << 8) | 0x07  # GPIO_V2_GET_LINE_IOCTL
+_SET = (3 << 30) | (16 << 16) | (0xB4 << 8) | 0x0F   # GPIO_V2_LINE_SET_VALUES_IOCTL
+
+
+ACT = "/sys/class/leds/ACT"                           # the red power LED above Sym: root, or the udev rule
+
+
+class KeyLeds:
+    """bits: 1 = red power LED (when writable), 2 = Sym, 4 = Shift, 8 = Fn (top to bottom)."""
+
+    def __init__(self, chip=CHIP, lines=LINES):
+        self.fd, self.n, self.cur, self.act, self.act_trig = None, len(lines), None, None, None
+        try:                                             # take the red LED off its power/activity job
+            t = open(ACT + "/trigger").read()
+            self.act_trig = t[t.index("[") + 1:t.index("]")]
+            with open(ACT + "/trigger", "w") as f:
+                f.write("none")
+            self.act = open(ACT + "/brightness", "w")
+        except (OSError, ValueError):
+            self.act = None
+        import fcntl                                     # Linux only (the PC never gets here: no CHIP)
+        self.ioctl = fcntl.ioctl
+        cfd = os.open(chip, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            offs = struct.pack("64I", *(list(lines) + [0] * (64 - len(lines))))
+            attr = struct.pack("IIQQ", 2, 0, 0, (1 << len(lines)) - 1)      # OUTPUT_VALUES: all off
+            cfg = struct.pack("QI20x", _OUT | _ALOW, 1) + attr + bytes(24 * 9)
+            req = bytearray(offs + b"zerojleds".ljust(32, b"\0") + cfg + struct.pack("II20xi", len(lines), 0, 0))
+            assert len(req) == 592
+            self.ioctl(cfd, _GET, req, True)
+            self.fd = struct.unpack_from("i", req, 588)[0]
+        finally:
+            os.close(cfd)
+
+    def set(self, bits):
+        """bits: bit i lights LINES[i]. Only writes on a change (each write is an I2C transfer)."""
+        if bits == self.cur:
+            return
+        if self.act is not None and (self.cur is None or (bits ^ self.cur) & 1):
+            self.act.write("1" if bits & 1 else "0")
+            self.act.flush()
+        if self.fd is not None and (self.cur is None or (bits ^ self.cur) >> 1):
+            self.ioctl(self.fd, _SET, bytearray(struct.pack("QQ", bits >> 1, (1 << self.n) - 1)), True)
+        self.cur = bits
+
+    def close(self):
+        try:
+            self.set(0)
+        finally:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+            if self.act is not None:
+                self.act.close()
+                self.act = None
+                try:                                     # the red LED back to its own job
+                    with open(ACT + "/trigger", "w") as f:
+                        f.write(self.act_trig or "actpwr")
+                except OSError:
+                    pass
+
+
+BEAT_MODES = ["Off", "Bounce", "Downbeat", "Fill", "Pulse", "Bars", "Phrase", "Decks", "Status"]
+SYM, SHF, FN = 2, 4, 8                                  # KeyLeds bits, top to bottom
+
+
+def beat_mode(cfg):
+    m = cfg.get("beat_leds", "Fill")
+    if m is True:
+        return "Fill"                                   # 0.8.50 kept a bool
+    return m if m in BEAT_MODES else "Off"
+
+
+class BeatLeds(threading.Thread):
+    """polls the decks every 10 ms off the UI thread (each LED write is an I2C transfer).
+    0.8.52: patterns (Settings > Display > Beat lights)"""
+
+    EDGES = (0.15, 0.25, 0.5, 0.6, 1.0)                 # 0.8.61: where in a beat any pattern can change
+
+    def __init__(self, app):
+        super().__init__(name="beatleds", daemon=True)
+        self.app, self.stop_ev, self.leds = app, threading.Event(), KeyLeds()
+        self.nxt = 0.05
+
+    def until(self, d, b):
+        """0.8.61: seconds to the next beat edge of deck d (at beat b): sleep that long, not 10 ms polls"""
+        bps = d.eff_bpm() / 60.0 if d.playing else 0.0
+        if bps <= 0:
+            return
+        f = b - math.floor(b)
+        e = next(x for x in self.EDGES if x > f + 1e-4)
+        self.nxt = min(self.nxt, (e - f) / bps)
+
+    def gains(self):
+        """(deck, how loud it is heard) for each deck that plays"""
+        xf, out = min(1.0, max(0.0, float(MIX.xf))), []
+        for k, d in enumerate(self.app.decks):
+            if not d.playing or d.preview or d.bpm <= 0 or all(d.kill):
+                continue
+            if k == 0:
+                gx = 1.0 if xf <= 0.5 else math.cos((xf - 0.5) * math.pi)
+            else:
+                gx = 1.0 if xf >= 0.5 else math.cos((0.5 - xf) * math.pi)
+            out.append((k, d, d.vol * gx))
+        return out
+
+    def frame(self, mode):
+        """the LED bits for now"""
+        if MIX.mvol <= 0.01:
+            return 0
+        g = self.gains()
+        if mode == "Decks":                             # Sym = deck A's beat, Fn = deck B's: together = in sync
+            bits = 0
+            for k, d, w in g:
+                if w > 0.02:
+                    b = d.beat(d.heard_now())
+                    self.until(d, b)
+                    if b - math.floor(b) < 0.25:
+                        bits |= SYM if k == 0 else FN
+            return bits
+        best = max(g, key=lambda e: e[2], default=None)
+        if best is None or best[2] <= 0.02:
+            return 0
+        d = best[1]
+        b = d.beat(d.heard_now()) + 1e-6
+        self.until(d, b)
+        n = int(math.floor(b))
+        i, f = n % 4, b - n
+        if mode == "Bounce":
+            return 1 << i if self.leds.act is not None else (SYM, SHF, FN, SHF)[i]
+        if mode == "Downbeat":
+            return SYM if i == 0 else FN if f < 0.5 else 0
+        if mode == "Fill":
+            return (SYM, SYM | SHF, SYM | SHF | FN, 0)[i]
+        if mode == "Pulse":
+            return SYM | SHF | FN if f < (0.5 if i == 0 else 0.15) else 0
+        if mode == "Bars":                              # bar 1-4 of the phrase, the top light on the beat
+            bar = (n // 4) % 4
+            return (SYM, SHF, FN, SYM | SHF | FN)[bar] if f < 0.6 else 0
+        if mode == "Phrase":                            # dark, then fills up in the last bar of 16
+            if (n // 4) % 16 == 15:
+                return (SYM, SYM | SHF, SYM | SHF | FN, SYM | SHF | FN)[i]
+            return 0
+        if mode == "Status":                            # Shift: loop on / recording; Sym/Fn alternate on the beat
+            a = self.app
+            st = bool(d.loop) or a.recording_any()
+            return (SHF if st else 0) | ((SYM if i % 2 == 0 else FN) if f < 0.5 else 0)
+        return 0
+
+    def run(self):
+        L = self.leds
+        wait = 0.01
+        while not self.stop_ev.wait(wait):
+            self.nxt = 0.05                              # 0.8.61: at most 50 ms between looks (was 10 ms
+            try:                                         # always: 100 GIL hand-offs a second cost the UI ~1 fps)
+                mode = beat_mode(self.app.cfg)
+                L.set(0 if mode == "Off" else self.frame(mode))
+            except Exception:
+                pass
+            wait = max(0.004, self.nxt + 0.001)
+        L.close()
+
+    def stop(self):
+        self.stop_ev.set()
+        self.join(0.5)
 
 
 # ---------------------------------------------------------------------------------------------- audio
@@ -2434,16 +4044,11 @@ class _CLock:
 
 def sinks():
     """(built-in sink, USB sink) node names from PipeWire, None where there is none"""
-    try:
-        r = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=8)
-        objs = json.loads(r.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    ps = pw_sinks()                                 # 0.8.49: only the sinks are parsed
+    if ps is None:
         return None, None
     builtin = usb = None
-    for o in objs if isinstance(objs, list) else []:
-        p = ((o.get("info") or {}).get("props")) or {}
-        if p.get("media.class") != "Audio/Sink":
-            continue
+    for p in ps:
         name = str(p.get("node.name", ""))
         if name.startswith("zeroj_ctl_"):
             continue                                # 0.3.176: the controller's halves are neither
@@ -2571,12 +4176,45 @@ def ind_sink_parse(line):
     return str(name) if name else ""
 
 
+_ACARD = []
+
+
+def alsa_bool(iface, name):
+    """0.8.49: a boolean control of the unit's own sound card (ES8389Audio) read with one ioctl, not an amixer
+    child (55 ms of CPU each, twice a second while the jack is in). iface 0 CARD, 2 MIXER.
+    None when it cannot be read: the callers then ask amixer, as before."""
+    try:
+        import fcntl
+        if not _ACARD:
+            _ACARD.append(None)
+            with open("/proc/asound/cards") as f:
+                for line in f:
+                    m = re.match(r"\s*(\d+)\s+\[(\S+)\s*\]", line)
+                    if m and m.group(2) == "ES8389Audio":
+                        _ACARD[0] = int(m.group(1))
+        if _ACARD[0] is None:
+            return None
+        buf = bytearray(1224)                    # struct snd_ctl_elem_value (64-bit): id 64, value at 72
+        struct.pack_into("IiII44sI", buf, 0, 0, iface, 0, 0, name.encode(), 0)
+        fd = os.open("/dev/snd/controlC%d" % _ACARD[0], os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            fcntl.ioctl(fd, 0xC4C85512, buf)       # SNDRV_CTL_IOCTL_ELEM_READ
+        finally:
+            os.close(fd)
+        return bool(struct.unpack_from("q", buf, 72)[0])
+    except (ImportError, OSError, ValueError, struct.error):
+        return None
+
+
 def jack_in():
     """0.3.148: True when something is in the headphone jack (the codec then mutes the speaker).
     CZDJ_JACK=1/0 stands in on the PC."""
     v = os.environ.get("CZDJ_JACK")
     if v is not None:
         return v == "1"
+    v = alsa_bool(0, "Headphones Jack")
+    if v is not None:
+        return v
     try:
         r = subprocess.run(["amixer", "-c", "ES8389Audio", "cget",
                             "iface=CARD,name='Headphones Jack'"],
@@ -2607,7 +4245,8 @@ class SpeakerKeep:
 
     def step(self):
         if self.want():
-            if ": values=off" in self.run("cget", "name='Speaker Switch'"):
+            v = alsa_bool(2, "Speaker Switch") if self.run is amix else None
+            if (v is False) if v is not None else ": values=off" in self.run("cget", "name='Speaker Switch'"):
                 self.run("-q", "cset", "name='Speaker Switch'", "on")
                 self.forced = True
         elif self.forced:
@@ -2687,6 +4326,40 @@ def bt_named(name, mac):
     return "" if name.replace("-", ":").upper() == str(mac).upper() else name
 
 
+def pw_sinks():
+    """0.8.49: the props of every Audio/Sink node in pw-dump, or None when pw-dump fails. pw-dump prints one
+    top-level object per "\n  {" ... "\n  }" block, so only the blocks naming Audio/Sink are parsed: one
+    json.loads of all ~470 KB held the GIL ~50 ms (a dropped UI frame each audio re-check, every 10 s).
+    Any other layout gets the whole parse, as before."""
+    try:
+        txt = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=8).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        if txt.startswith("[\n  {"):
+            objs, at = [], 0
+            while True:
+                a = txt.find("\n  {", at)
+                if a < 0:
+                    break
+                b = txt.find("\n  }", a)
+                if b < 0:
+                    raise ValueError("pw-dump: unterminated object")
+                at = b + 4
+                if "Audio/Sink" in txt[a:at]:
+                    objs.append(json.loads(txt[a:at]))
+        else:
+            objs = json.loads(txt)
+    except ValueError:
+        return None
+    out = []
+    for o in objs if isinstance(objs, list) else []:
+        p = ((o.get("info") or {}).get("props")) or {} if isinstance(o, dict) else {}
+        if p.get("media.class") == "Audio/Sink":
+            out.append(p)
+    return out
+
+
 def audio_devices():
     """0.3.62: every PipeWire output as dicts (key, node, label, kind). The key stays the same across boots:
     the ALSA node name, or "bt:<speaker name>" for Bluetooth (never the MAC). Read-only (pw-dump).
@@ -2699,15 +4372,12 @@ def audio_devices():
         except (ValueError, TypeError):
             rows = []
     else:
-        try:
-            objs = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=8).stdout)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        ps = pw_sinks()
+        if ps is None:
             return None
-        for o in objs if isinstance(objs, list) else []:
-            p = ((o.get("info") or {}).get("props")) or {}
-            if p.get("media.class") == "Audio/Sink":
-                rows.append((str(p.get("node.name", "")), str(p.get("node.description", "")),
-                             str(p.get("device.bus", "")).lower()))
+        for p in ps:
+            rows.append((str(p.get("node.name", "")), str(p.get("node.description", "")),
+                         str(p.get("device.bus", "")).lower()))
     out = []
     split = any(r[0].startswith("zeroj_ctl_") for r in rows)
     for node, desc, bus in rows:
@@ -2750,14 +4420,9 @@ def is_bluetooth_sink(name):
     global _BT_AT, _BT_SINKS
     now = time.monotonic()
     if now - _BT_AT > 2.0:
-        try:
-            objs = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=8).stdout)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            objs = []
         _BT_SINKS = set()
-        for o in objs if isinstance(objs, list) else []:
-            p = ((o.get("info") or {}).get("props")) or {}
-            if p.get("media.class") == "Audio/Sink" and str(p.get("device.bus", "")).lower() == "bluetooth":
+        for p in pw_sinks() or []:
+            if str(p.get("device.bus", "")).lower() == "bluetooth":
                 _BT_SINKS.add(str(p.get("node.name", "")))
         _BT_AT = now
     return name in _BT_SINKS
@@ -3039,6 +4704,45 @@ def xrun_counts(text):
     return out
 
 
+_LOGQ = queue.Queue()          # 0.8.65: log lines waiting for their own thread: a write on the SD card waits
+_LOGT = []
+_LOGL = threading.Lock()
+_LOGN = [0]                    # lines queued or being written (so a drain can wait for the last one)
+
+
+def _log_run():
+    """the background logger: one blocking write at a time, in the order the lines were made"""
+    while True:
+        fn, args, kw = _LOGQ.get()
+        try:
+            fn(*args, **kw)
+        except Exception:
+            pass
+        finally:
+            _LOGN[0] -= 1
+
+
+def log_async(fn, *args, **kw):
+    """0.8.65: run a log write (crash.log, dropouts.log) or a print off the UI thread. Those can sit on the SD
+    card, and a stop makes the card busy for seconds; the UI thread must never wait for it. Order is kept"""
+    if not _LOGT:
+        with _LOGL:
+            if not _LOGT:
+                t = threading.Thread(target=_log_run, daemon=True, name="czdj-log")
+                t.start()
+                _LOGT.append(t)
+                atexit.register(log_drain)
+    _LOGN[0] += 1
+    _LOGQ.put((fn, args, kw))
+
+
+def log_drain(timeout=2.0):
+    """0.8.65: wait (at quit) for the queued lines to reach their file"""
+    end = time.monotonic() + timeout
+    while _LOGN[0] > 0 and time.monotonic() < end:
+        time.sleep(0.005)
+
+
 class DropLog:
     """0.3.85: once a second: late writes (the C thread), PipeWire xruns (every 5 s), dropped headphone
     blocks and player restarts. Each change is one time-stamped line with what the machine was doing.
@@ -3063,7 +4767,10 @@ class DropLog:
         return sum(self.n.values())
 
     def write(self, text):
-        line = time.strftime("%Y-%m-%d %H:%M:%S ") + text
+        log_async(self._write_now, time.strftime("%Y-%m-%d %H:%M:%S ") + text)
+
+    def _write_now(self, line):
+        """0.8.65: runs on the log thread (write() stamps and queues it), never on the UI thread"""
         try:
             if os.path.exists(self.path) and os.path.getsize(self.path) > self.LIMIT:
                 os.replace(self.path, self.path + ".1")
@@ -3155,8 +4862,10 @@ class DropLog:
             self.pfaults(now)
             self.write(f"start v{VERSION}" + "  pwlock" * PWLOCK + f"  pwq {PWQ}  sink {bt_sink() or default_sink() or '?'}")
         if (self.pw_top() if DROPSLIM else shutil_which("pw-top")) and not self.busy \
-                and now >= self.due and not self.eng.test_null:
-            self.busy, self.due = True, now + 5.0
+                and now >= self.due and playing != "-" and not self.eng.test_null:
+            # 0.8.62: only while a deck plays (nothing of ours can xrun while it does not) and every 60 s:
+            # the ERR columns are cumulative, so the counts still add up, only the line comes later
+            self.busy, self.due = True, now + 60.0
             threading.Thread(target=self._xruns, daemon=True).start()
         old, self.seen = self.seen, cur
         xnew, self.xnew = self.xnew, 0
@@ -3252,6 +4961,8 @@ class Engine:
         if hasattr(LIB, "djeng_start"):
             # Linux: the C engine runs its own audio thread, so Python (and its GIL) never stalls the sound
             self.rt = LIB.djeng_start(C.byref(self.m), self.fd, BLOCK)
+            if hasattr(LIB, "djeng_tid"):
+                unpin_thread(LIB.djeng_tid())     # 0.8.64: a pinned UI's mask is inherited; the engine is not
             if self.rt == 0 and hasattr(LIB, "djeng_tid"):
                 self.rt = self.rtkit()
             self.lock = _CLock()
@@ -3282,6 +4993,7 @@ class Engine:
         """start the master player; self.fd feeds it"""
         self.out = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, env=pw_env() if self.cmd[0] == "pw-cat" else None)
+        pin3_child(self.out)                       # 0.8.73 (CZDJ_PIN=3): not on the UI's core
         if self.cmd[0] == "pw-cat":
             rt_player(self.out)
         try:
@@ -3312,6 +5024,8 @@ class Engine:
         except OSError:
             return False                            # still dead: the next second tries again
         self.rt = LIB.djeng_start(C.byref(self.m), self.fd, BLOCK)
+        if hasattr(LIB, "djeng_tid"):
+            unpin_thread(LIB.djeng_tid())         # 0.8.64: a pinned UI's mask is inherited; the engine is not
         if self.rt == 0 and hasattr(LIB, "djeng_tid"):
             self.rt = self.rtkit()
         return True
@@ -3322,7 +5036,7 @@ class Engine:
         2 when it worked, else 0"""
         try:
             import resource
-            resource.setrlimit(resource.RLIMIT_RTTIME, (200000, 200000))   # rtkit insists on a limit
+            resource.setrlimit(resource.RLIMIT_RTTIME, rt_rlimit())   # rtkit insists on a limit
             tid = 0
             for _ in range(100):
                 tid = LIB.djeng_tid()
@@ -3375,6 +5089,7 @@ class Engine:
 
     def loop(self):
         """PC tests only: the same job as the C audio thread"""
+        unpin_thread()                            # 0.8.64: a pinned UI's mask is inherited; the engine is not
         p = C.byref(self.m)
         mv = memoryview(self.buf)[:BLOCK * 4]
         tr = os.environ.get("CZDJ_TRACE")            # one line per block: each deck's state (hitch hunting)
@@ -3466,6 +5181,7 @@ class Engine:
                                   "2", "--latency", "%dms" % (PWQ * QUANTUM * 1000 // OSR), "-P", "{ node.force-quantum = %s%s %s }" % (os.environ.get("CZDJ_PQ", str(QUANTUM)), " node.dont-fallback = true" * nofb, PHONES_PROP),
                                   "--target", usb, "-"], stdin=subprocess.PIPE,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=pw_env())
+            pin3_child(p)                          # 0.8.73 (CZDJ_PIN=3): not on the UI's core
             fd = p.stdin.fileno()
             try:
                 import fcntl
@@ -3572,9 +5288,11 @@ def disk_free(path):
         return 1 << 62
 
 
-VID_FPS = int(os.environ.get("CZDJ_VID_FPS", "10"))   # 0.8.19: tests try 25 (fbenc paces itself)
+VID_FPS_ENV = os.environ.get("CZDJ_VID_FPS")          # tests: overrides the 30 fps video rate
+VID_FPS = int(VID_FPS_ENV) if VID_FPS_ENV else 30      # 0.8.78: 30 fps video (0.8.19-0.8.76: 10); fbenc paces itself
 VID_HALF = os.environ.get("CZDJ_VID_HALF", "1") != "0"   # 0.8.19: H.264 at half size: its CMA grab is 5 MB, not 18
 FBENC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fbenc")   # 0.8.19: half-size grab + hardware H.264
+ZJMUX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zjmux")   # 0.8.72: the save without ffmpeg (~3 MB, not ~55)
 VID_SESSION = os.environ.get("CZDJ_VID_SESSION", "0") == "1"   # 0.8.19: the session encoder (test only)
 VID_MIN_FREE = 500 << 20                       # video + WAV + the MP4 made from them
 
@@ -3588,6 +5306,50 @@ def lit_window(col):
 
 
 PBTN_CACHE = {}                                  # 0.8.19: pbutton sprites
+PBTN_HI = {}                                     # 0.8.44 HIRES: (body, label overlays) per button place and look
+PADS_HI = {}                                     # 0.8.47 HIRES: a deck's four pads, per look
+SECT_HI = {}                                     # 0.8.49 HIRES: a drawn box (pixels, overlays) per key
+STATIC = os.environ.get("CZDJ_STATIC", "1") == "1"   # 0.8.73 on (w76 s4): the twin's static sections replay their last pixels
+_ST_HIT = {}                                     # w76 s4: an overlay's box -> does it cross a replayed box
+
+
+def _sect_ok(dr):
+    return dr._np is not None and dr.ov is not None and dr.log is None
+
+
+def sect_hit(dr, key, box):
+    """0.8.49: the box drawn before with this key: its pixels and overlays go back in (True), else False"""
+    if not _sect_ok(dr):
+        return False
+    e = SECT_HI.get(key)
+    if e is None:
+        return False
+    x0, y0, x1, y1 = box
+    if dr.ov:
+        dr._bake((x0, y0, x1 - 1, y1 - 1), 1)    # what lies under the box goes into the image first
+    if dr._np is not None:
+        dr._np[y0:y1, x0:x1] = e[0]
+    else:                                        # a bake fell back to PIL
+        dr.img.paste(Image.fromarray(e[0]), (x0, y0))
+    dr.ov.extend(e[1])
+    return True
+
+
+def sect_begin(dr):
+    return (dr.ov, len(dr.ov), dr._np, len(dr.panel_only)) if _sect_ok(dr) else None
+
+
+def sect_end(dr, st, key, box):
+    """keep the box for next time, unless the drawing baked, left numpy or wrote panel-only strips"""
+    if st is None:
+        return
+    ov, n, npc, pn = st
+    if dr.ov is not ov or dr._np is not npc or len(dr.panel_only) != pn or dr.log is not None:
+        return
+    x0, y0, x1, y1 = box
+    if len(SECT_HI) >= 48:
+        del SECT_HI[next(iter(SECT_HI))]          # the oldest key
+    SECT_HI[key] = (npc[y0:y1, x0:x1].copy(), tuple(ov[n:]))
 LIT_LIP = ((3, 3, 5), (60, 60, 70))                # sunken lip: top/left shadow, bottom/right highlight
 
 
@@ -3626,7 +5388,7 @@ def recording_files(d):
         return out
     for n in names:
         ext = os.path.splitext(n)[1].lower()
-        if ext not in (".wav", ".mp4") or n.startswith("."):
+        if ext not in (".wav", ".mp4", ".mp3") or n.startswith(".") or n.endswith("_live.mp3"):
             continue
         p = os.path.join(d, n)
         try:
@@ -3634,7 +5396,11 @@ def recording_files(d):
         except OSError:
             continue
         e = out.setdefault(os.path.splitext(n)[0], {"wav": None, "mp4": None, "mtime": 0.0})
-        e[ext[1:]] = p
+        if ext == ".mp3":                           # 0.8.69: Record format MP3: the mix's audio
+            if not e["wav"]:
+                e["wav"] = p
+        else:
+            e[ext[1:]] = p
         e["mtime"] = max(e["mtime"], mt)
     return out
 
@@ -3643,12 +5409,16 @@ def rec_info(r):
     """(tag, seconds, megabytes) of a recording row: WAV (audio, loads to a deck) or WAV+MP4"""
     import wave
     wav, mp4 = r.get("wav"), r.get("mp4")
-    tag = "WAV+MP4" if wav and mp4 else ("WAV" if wav else "VIDEO")
+    kind = "MP3" if wav and wav.lower().endswith(".mp3") else "WAV"
+    tag = kind + "+MP4" if wav and mp4 else (kind if wav else "VIDEO")
     secs = 0
     try:
+        if kind == "MP3":                            # 320k CBR
+            secs = int(os.path.getsize(wav) * 8 / 320000)
+            raise StopIteration
         with wave.open(wav, "rb") as w:
             secs = int(w.getnframes() / max(1, w.getframerate()))
-    except Exception:
+    except (Exception, StopIteration):
         pass
     try:
         mb = sum(os.path.getsize(p) for p in (wav, mp4) if p) / 1e6
@@ -3671,6 +5441,39 @@ VID_MUX = r"""
 import json, os, subprocess, sys, threading, time
 data = json.loads(sys.argv[1])
 ff, probe, video, wav, out, nice = data[:6]
+try:                                                 # 0.8.83: a lock on the picture while this save runs, so the
+    import fcntl                                     # next start's leftover check leaves a running save alone
+    vlock = open(video, "rb")
+    fcntl.flock(vlock, fcntl.LOCK_EX)
+except (ImportError, OSError):
+    pass
+def say(t):
+    # 0.8.83: the app may quit while this saves: its pipe then breaks, and the save carries on unseen
+    try:
+        print(t, flush=True)
+    except (OSError, ValueError):
+        try:
+            fd = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(fd, 1)
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+if os.environ.get("CZDJ_MUX_IDLE", "1") != "0":     # 0.8.45: only spare CPU and disk time (ffmpeg inherits both)
+    try:
+        os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    except (AttributeError, OSError):
+        pass
+    if os.path.exists("/usr/bin/ionice"):
+        try:
+            subprocess.call(["ionice", "-c3", "-p", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+cpu = os.environ.get("CZDJ_MUX_CPU", "")            # 0.8.63: <n>: the mux and everything it starts (ffprobe,
+if cpu:                                              # ffmpeg) stay on core n, away from the two decks. Unset: unchanged
+    try:
+        os.sched_setaffinity(0, {int(cpu)})
+    except (AttributeError, OSError, ValueError):
+        pass                                             # Windows, or a core this box does not have
 lead = float(data[6]) if len(data) > 6 else 0.0      # video pre-roll before the WAV opened
 threads = bool(data[7]) if len(data) > 7 else False
 fadv = bool(data[8]) if len(data) > 8 else False
@@ -3678,6 +5481,10 @@ wav_t0 = float(data[9]) if len(data) > 9 else 0.0    # 0.3.102: wall clock when 
 raw = float(data[10]) if len(data) > 10 else 0.0    # 0.8.19: frames per second of a raw H.264 stream (0: an MKV)
 vin = ["-r", "%g" % raw, "-f", "h264"] if raw else []   # -r: the stream's own timing would win over -framerate
 pin = ["-f", "h264"] if raw else []                 # ffprobe has no -r
+lmp3 = data[12] if len(data) > 12 else ""           # 0.8.69: the live MP3 (CZDJ_LIVEMP3), or ""
+lm_s = float(data[13]) if len(data) > 13 else 0.0   # 0.8.69: WAV second its first sample is
+keep = bool(data[14]) if len(data) > 14 else False   # Record format MP3: the live MP3 is the saved mix
+A_KBPS = 320                                        # 0.8.69: the MP4's sound (was 192k)
 secs = float(data[11]) if len(data) > 11 else 0.0   # 0.8.19: how long fbenc filmed, wall seconds   # 0.8.19: the raw stream has no timestamps
 a = max(0.0, (os.path.getsize(wav) - 44) / 192000.0)
 def fnum(v):
@@ -3686,7 +5493,27 @@ def fnum(v):
     except (TypeError, ValueError):
         return 0.0
 start = 0.0
+def count_pics(path):
+    # 0.8.68: pictures in a raw H.264 stream without ffprobe (~0.9 s CPU to start on the board): one per first
+    # slice (NAL type 1 or 5 whose first_mb_in_slice is 0, its first bit set), which is what ffprobe's h264
+    # parser makes a packet of. 0 when the file has none or cannot be read: ffprobe counts then.
+    import mmap
+    try:
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+            n, i, end = 0, 0, len(d) - 4
+            while True:
+                i = d.find(b"\x00\x00\x01", i)
+                if i < 0 or i >= end:
+                    return n
+                if d[i + 3] & 31 in (1, 5) and d[i + 4] & 128:
+                    n += 1
+                i += 3
+    except (OSError, ValueError):
+        return 0
+pics = count_pics(video) if raw and os.environ.get("CZDJ_MUX_PYCOUNT", "1") != "0" else 0
 try:
+    if pics:
+        raise ValueError("raw: counted below")          # 0.8.68: its duration is replaced by the count anyway
     info = json.loads(subprocess.check_output(
         probe + ["-v", "error", "-show_entries", "format=duration,start_time",
                  "-of", "json", *pin, video]))
@@ -3697,9 +5524,9 @@ except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError)
     dur = 0.0
 if raw:                                              # 0.8.19: a raw stream has no duration: count its pictures
     try:
-        n = subprocess.check_output(probe + ["-v", "error", *pin, "-count_packets", "-select_streams", "v:0",
-                                             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", video])
-        n = int(n.split()[0])
+        n = pics or int(subprocess.check_output(probe + ["-v", "error", *pin, "-count_packets", "-select_streams",
+                                                         "v:0", "-show_entries", "stream=nb_read_packets",
+                                                         "-of", "csv=p=0", video]).split()[0])
         if secs > 1.0 and abs(n / secs - raw) > 0.02 * raw:
             raw = n / secs                           # the encoder dropped pictures (25 fps under load): keep time
             vin = ["-r", "%.4f" % raw, "-f", "h264"]
@@ -3728,7 +5555,7 @@ else:
 vskip = min(vskip, max(0.0, d - 0.1))
 askip = min(askip, max(0.0, a - 0.1))
 total = max(0.1, min(max(0.0, d - vskip), max(0.0, a - askip)))
-expected = os.path.getsize(video) + total * 192000.0 / 8.0   # 0.3.102: size-based mux progress
+expected = os.path.getsize(video) + total * A_KBPS * 1000.0 / 8.0   # 0.3.102: size-based mux progress
 if fadv and hasattr(os, "posix_fadvise"):
     for p in (wav, video):
         try:
@@ -3750,19 +5577,20 @@ def emit(frac):
         if frac <= last[0] + 1e-6:
             return
         last[0] = frac
-        print("P %.4f" % frac, flush=True)
+        say("P %.4f" % frac)
 def part_frac():
     try:
         return os.path.getsize(part) / expected if expected > 0 else 0.0
     except OSError:
         return 0.0
-def join(codec):
+def join(codec, ain=None, aoff=None):
+    # 0.8.69: ain/aoff: the live MP3 (copied, no -b:a) instead of the WAV
     th = ["-threads", "1"] if threads else []
     cmd = nice + ff + ["-nostdin", "-loglevel", "error", *th, "-progress", "pipe:1", "-y",
         *([] if raw and not vskip else ["-ss", "%.3f" % vskip]), *vin, "-i", video,
-        "-ss", "%.3f" % askip, "-i", wav,
+        "-ss", "%.3f" % (askip if aoff is None else aoff), "-i", ain or wav,
         "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a"] + codec + [
-        "-b:a", "192k", *(["-t", "%.3f" % total] if raw else ["-shortest", "-shortest_buf_duration", "1"]),
+        *([] if ain else ["-b:a", "%dk" % A_KBPS]), *(["-t", "%.3f" % total] if raw else ["-shortest", "-shortest_buf_duration", "1"]),
         "-flush_packets", "1",
         "-f", "mp4", part]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
@@ -3784,23 +5612,199 @@ def join(codec):
     t.join(0.5)
     emit(part_frac())
     return p.wait()
-if join(["libmp3lame", "-compression_level", "7"]) and join(["aac", "-aac_coder", "fast"]):
+def live_mp3():
+    # 0.8.69: CZDJ_LIVEMP3: LIVE_MP3 encoded the WAV while it was recorded; wait for its last seconds, then
+    # its path when it covers the audio this picture needs, else "" (the WAV is encoded here, as before)
+    if not lmp3:
+        return ""
+    t_end = time.monotonic() + max(60.0, a * 0.5)
+    while time.monotonic() < t_end:
+        if os.path.exists(lmp3 + ".ok"):
+            return lmp3 if askip >= lm_s and os.path.getsize(lmp3) > 0 else ""
+        if os.path.exists(lmp3 + ".fail"):
+            return ""
+        time.sleep(0.1)
+    return ""
+def live_keep():
+    # Record format MP3: a complete live MP3 becomes <mix>.mp3 and the WAV goes
+    if keep and lmp3 and os.path.exists(lmp3 + ".ok"):
+        try:
+            if os.path.getsize(lmp3) > 0:
+                os.replace(lmp3, os.path.splitext(wav)[0] + ".mp3")
+                os.remove(wav)
+        except OSError:
+            pass
+def live_clean():
+    live_keep()
+    for x in (lmp3, lmp3 + ".end", lmp3 + ".ok", lmp3 + ".fail") if lmp3 else ():
+        try:
+            os.remove(x)
+        except OSError:
+            pass
+def zjmux(ain=None, aoff=None):
+    # 0.8.72: zjmux (src/native/zjmux.c) muxes a raw stream with the WAV (libmp3lame, the same 320k) or copies
+    # the live MP3: ~3 MB, where ffmpeg pages in ~55 MB and pushes the playing app into swap. 0 = done
+    zb = os.environ.get("CZDJ_ZJMUX_BIN", "")
+    if not (zb and raw):
+        return 1
+    cmd = nice + [zb, video, "%.6f" % raw, "%.3f" % vskip, ain or wav,
+                  "%.3f" % (askip if aoff is None else aoff), "%.3f" % total, part]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except OSError:
+        return 1
+    for line in p.stdout:
+        if line.startswith("out_time_us="):
+            try:
+                emit(float(line[12:].strip()) / 1e6 / total)
+            except ValueError:
+                pass
+    return p.wait()
+lm = live_mp3()
+if (not lm or zjmux(lm, askip - lm_s)) and zjmux() and \
+        (not lm or join(["copy"], lm, askip - lm_s)) and \
+        join(["libmp3lame", "-compression_level", "7"]) and join(["aac", "-aac_coder", "fast"]):
+    live_clean()
     try:
         os.remove(part)                          # no half-muxed .part left beside the recordings
     except OSError:
         pass
     sys.exit(1)
+live_clean()
 if fadv and hasattr(os, "posix_fadvise"):
-    try:
-        fd = os.open(part, os.O_RDONLY)
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    try:                                             # ffmpeg wrote part, so only drop it once ffmpeg is gone:
+        fd = os.open(part, os.O_RDONLY)              # advising it while the write is under way would evict
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)   # pages ffmpeg is about to need
         os.close(fd)
     except OSError:
         pass
 os.replace(part, out)
 os.remove(video)
-print("DONE", flush=True)
+say("DONE")
 """
+
+
+LIVE_MP3_ON = os.environ.get("CZDJ_LIVEMP3", "0") == "1"
+LIVE_MP3 = r"""
+import json, os, struct, subprocess, sys, time
+ff, wav, off, mp3, final = (json.loads(sys.argv[1]) + [""])[:5]
+ppid = os.getppid()
+try:
+    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+except (AttributeError, OSError):
+    pass
+if os.path.exists("/usr/bin/ionice"):
+    try:
+        subprocess.call(["ionice", "-c3", "-p", str(os.getpid())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+for x in (mp3 + ".ok", mp3 + ".fail"):
+    try:
+        os.remove(x)
+    except OSError:
+        pass
+p = subprocess.Popen(ff + ["-nostdin", "-loglevel", "error", "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
+                           "-i", "pipe:0", "-c:a", "libmp3lame", "-compression_level", "7", "-b:a", "320k",
+                           "-f", "mp3", mp3],
+                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# ffmpeg's -nostdin only stops its key handling; pipe:0 is still read
+pos, ok = off, False
+try:
+    with open(wav, "rb") as f:
+        while True:
+            end = os.path.exists(mp3 + ".end")       # the WAV is closed and its header holds the length
+            if end:
+                f.seek(40)
+                n = struct.unpack("<I", f.read(4))[0]
+                lim = 44 + n if n else os.path.getsize(wav)
+            else:
+                lim = os.path.getsize(wav)
+            lim -= (lim - 44) % 4                    # whole stereo frames only
+            if lim > pos:
+                f.seek(pos)
+                while pos < lim:
+                    b = f.read(min(1 << 16, lim - pos))
+                    if not b:
+                        break
+                    p.stdin.write(b)
+                    pos += len(b)
+            elif end:
+                break
+            elif os.getppid() != ppid:               # the app died: encode what is there, keep the WAV
+                final = ""
+                open(mp3 + ".end", "w").close()
+            else:
+                time.sleep(0.5)
+    p.stdin.close()
+    ok = p.wait() == 0
+except Exception:
+    try:
+        p.kill()
+    except OSError:
+        pass
+if ok and final and os.path.getsize(mp3) > 0:       # Record format MP3, mix only: the MP3 is the saved mix
+    os.replace(mp3, final)
+    for x in (wav, mp3 + ".end"):
+        try:
+            os.remove(x)
+        except OSError:
+            pass
+    sys.exit(0)
+with open(mp3 + (".ok" if ok else ".fail"), "w") as g:
+    g.write("%d" % pos)
+"""
+
+
+def live_mp3_spawn(ff, wav, off, mp3, final=""):
+    """0.8.69: start the LIVE_MP3 helper (its own session, reaped by a thread); None if it cannot start"""
+    try:
+        p = subprocess.Popen([sys.executable, "-c", LIVE_MP3, json.dumps([ff, wav, off, mp3, final])],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+    threading.Thread(target=p.wait, daemon=True).start()
+    return p
+
+
+def vid_leftovers(vid, folder=None):
+    """0.8.83: a save the app quit in the middle of (before 0.8.83 the save died with it) left <mix>_screen.h264
+    beside <mix>.wav and no <mix>.mp4: mux it now, quietly, with the same helper. The ends are lined up (no
+    recorded clock for it), as for a recording without one. A save still running holds a lock and is skipped"""
+    if os.environ.get("CZDJ_LEFTOVERS", "1") == "0":
+        return
+    folder = folder or os.path.expanduser("~/djmix")
+    try:
+        import fcntl
+        names = sorted(os.listdir(folder))
+    except (ImportError, OSError):
+        return
+    for n in names:
+        if not n.endswith("_screen.h264"):
+            continue
+        base = os.path.join(folder, n[:-len("_screen.h264")])
+        video, wav, out = base + "_screen.h264", base + ".wav", base + ".mp4"
+        if os.path.exists(out) or os.path.exists(out + ".fail") or not os.path.isfile(wav):
+            continue                                 # .fail: tried once and it would not mux: not again
+        try:
+            with open(video, "rb") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)   # released at once: the helper takes its own
+            if os.path.getsize(video) < 4096 or time.time() - os.path.getmtime(video) < 10:
+                continue
+        except OSError:
+            continue
+        arg = json.dumps([vid.tool("ffmpeg"), vid.tool("ffprobe"), video, wav, out, vid.nice(19), 0.0,
+                          E_SAVE_THREADS, E_SAVE_FADVISE, 0.0, VID_FPS, 0.0, "", 0.0, False])
+        env = dict(os.environ)
+        if os.access(ZJMUX, os.X_OK):
+            env["CZDJ_ZJMUX_BIN"] = ZJMUX
+        try:
+            rc = subprocess.call([sys.executable, "-c", VID_MUX, arg], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+            if rc and not os.path.exists(out):
+                open(out + ".fail", "w").close()
+        except OSError:
+            pass
 
 
 class VidRec:
@@ -3808,9 +5812,12 @@ class VidRec:
 
     def __init__(self):
         self.p = self.mux = self.fin = None
+        self.lm, self.lm_mp3, self.lm_s = None, "", 0.0   # 0.8.69: CZDJ_LIVEMP3's encoder, its file, WAV second
+        self.keep = False                          # 0.8.69: Record format MP3: encode from the start, keep it
         self.said = ""                             # the toast if no MP4 comes of it
         self.dev, self.size, self.wav, self.enc, self.t0 = "", (0, 0), "", 0, 0.0
         self.video = self.out = ""
+        self.fps = VID_FPS                         # frame rate of the capture this recording started
         self.dur = 0.0                             # known length of the finished capture
         self.stage, self.pct = "", 0.0              # current stage, monotonic 0..99 until the file exists
         self.cap_s, self.mux_f = 0.0, 0.0           # last real ffmpeg out_time / mux fraction
@@ -3844,11 +5851,12 @@ class VidRec:
                 self.shown_t = self.save_t0        # catch up the time already spent saving
             dt = max(0.0, now - self.shown_t)
             self.shown_t = now
-            if self.shown < 89.0 and dt > 0.0:
+            cap = min(89.0, self.pct + 5.0)        # 0.8.75: the creep stays within 5 of real progress, so a
+            if self.shown < cap and dt > 0.0:      # paced mux (1.5x real time) no longer sits at 89% for minutes
                 expected = 5.0 + 0.25 * max(0.0, self.dur)   # mux start + a quarter of the clip
-                step = (89.0 - self.shown) * min(1.0, dt / max(0.2, expected))
+                step = (cap - self.shown) * min(1.0, dt / max(0.2, expected))
                 step = max(step, 0.6 * dt)     # never let the banner sit still: 1% every ~1.7 s
-                self.shown = min(89.0, self.shown + step)
+                self.shown = min(cap, self.shown + step)
         return max(0, min(99, int(max(self.shown, self.pct))))
 
     def read_progress(self, pipe, cap):
@@ -3935,7 +5943,7 @@ class VidRec:
             # 0.8.19: every other row, pixel pairs averaged (17.6 ms of CPU a frame); at 960x540 the encoder takes
             # ~5 MB of CMA, not ~18 MB, which stalled PipeWire when a recording started. Raw H.264 out; stdout
             # has t0= (its first frame's wall clock) and out_time_us= progress lines
-            return self.nice(5) + [FBENC, self.dev, str(VID_FPS), self.video]
+            return self.nice(5) + [FBENC, self.dev, str(self.fps), self.video]
         if enc == "h264_v4l2m2m" and 640 < w <= 1920 and h <= 1088 and not VID_HALF:
             pix, opts = ["-pix_fmt", "rgb565le"], ["-b:v", "3M", "-num_output_buffers", "2"]   # 0.3.98
         else:
@@ -3945,9 +5953,9 @@ class VidRec:
         return (self.nice(5) + self.tool("ffmpeg") +
                 ["-nostdin", "-loglevel", "error", *th, "-progress", "pipe:1", "-y", "-copyts",
                  "-f", "fbdev",
-                 "-framerate", str(VID_FPS), "-i", self.dev,
+                 "-framerate", str(self.fps), "-i", self.dev,
                  *pix, "-c:v", enc, *opts,
-                 "-g", str(VID_FPS * 2), self.video])
+                 "-g", str(self.fps * 2), self.video])
 
     def spawn(self):
         self.t0 = time.monotonic()
@@ -3959,21 +5967,37 @@ class VidRec:
             self.video = os.path.splitext(self.video)[0] + ".mkv"
         self.p = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        pin3_child(self.p)                         # 0.8.73 (CZDJ_PIN=3): fbenc / ffmpeg off the UI's core
         self.rd = threading.Thread(target=self.read_progress, args=(self.p.stdout, True), daemon=True)
         self.rd.start()
 
-    def start(self, dev, size, wav, warm=False):
+    def _mirror(self, on):
+        """CZDJ_HDDRM: tell the screen to keep /dev/fb0 mirrored while a capture films it (or stop)"""
+        cb = getattr(self, "mirror_cb", None)
+        if cb is not None:
+            try:
+                cb(on)
+            except Exception:
+                pass
+
+    def start(self, dev, size, wav, warm=False, fps=None):
         self.dev, self.size, self.wav, self.enc = dev, size, wav, 0
+        self.fps = int(fps) if fps else VID_FPS
         base = os.path.splitext(wav)[0]
         self.video, self.out = base + "_screen.mkv", base + ".mp4"
         self.warm_wait, self.warm_t, self.lead = bool(warm), time.monotonic() if warm else 0.0, 0.0
         s = None if warm else self.sess            # 0.8.19: a ready session encoder films this one instead
-        if s is not None and s.ok and s.dev == dev and s.size == size:
+        if s is not None and s.ok and s.dev == dev and s.size == size and s.fps == self.fps:
             self.se, self.video = s, base + "_screen.h264"
             self.t0, self.cap_t0 = time.monotonic(), 0.0
             s.record_begin(self.video, self.wav_t0)
+            self._mirror(True)
+            self.live_start()
             return
         self.spawn()
+        self._mirror(True)
+        if not warm:
+            self.live_start()
 
     def retarget(self, wav):
         """a pre-started capture is adopted when the WAV opens; the mux trims its lead"""
@@ -3991,10 +6015,41 @@ class VidRec:
         self.t0 += self.lead                      # the real start is now, not the warm-up time
         self.pct, self.cap_s = 0.0, 0.0
         self.warm_wait = False
+        self.live_start()
+
+    def live_start(self):
+        """0.8.69: CZDJ_LIVEMP3=1: encode the WAV to MP3 while it records (an idle-priority helper reading the
+        file behind the writer), from 2 s before now, so the save copies the sound instead of encoding it"""
+        self.live_stop()
+        if not (LIVE_MP3_ON or self.keep) or not self.wav or os.name == "nt":
+            return
+        try:
+            size = os.path.getsize(self.wav)
+        except OSError:
+            return
+        off = 0 if self.keep else max(0, size - 44 - 2 * 192000)   # the saved MP3 holds the whole mix
+        off = 44 + off - off % 4
+        self.lm_mp3, self.lm_s = os.path.splitext(self.wav)[0] + "_live.mp3", (off - 44) / 192000.0
+        self.lm = live_mp3_spawn(self.tool("ffmpeg"), self.wav, off, self.lm_mp3)
+        if self.lm is None:
+            self.lm_mp3 = ""
+
+    def live_stop(self):
+        """0.8.69: drop the live MP3 (a cancelled or failed recording)"""
+        p, self.lm = self.lm, None
+        if p is not None and p.poll() is None:
+            p.kill()
+        for x in (self.lm_mp3, self.lm_mp3 + ".end", self.lm_mp3 + ".ok", self.lm_mp3 + ".fail") if self.lm_mp3 else ():
+            try:
+                os.remove(x)
+            except OSError:
+                pass
+        self.lm_mp3, self.lm_s = "", 0.0
 
     def cancel_warm(self):
         p, self.p = self.p, None
         self.warm_wait = False
+        self._mirror(False)
         if p is not None and p.poll() is None:
             p.send_signal(signal.SIGINT if os.name != "nt" else signal.SIGTERM)
             try:
@@ -4009,6 +6064,7 @@ class VidRec:
             pass
         self.video = self.out = self.wav = ""
         self.warm_t = self.lead = 0.0
+        self.live_stop()
 
     def died(self):
         """True: the capture stopped by itself and no other encoder is left to try"""
@@ -4039,6 +6095,7 @@ class VidRec:
             return
         if p is not None and p.poll() is None:
             p.send_signal(signal.SIGINT if os.name != "nt" else signal.SIGTERM)
+        self._mirror(False)
         self.fin = threading.Thread(target=self.finish, args=(p, wav_stop, s))
         self.fin.start()
 
@@ -4053,6 +6110,11 @@ class VidRec:
             wav_stop()
         finally:
             self.bump(0, 12, 1.0)
+            if self.lm_mp3:                         # 0.8.69: the WAV is closed: the live encoder takes the rest
+                try:
+                    open(self.lm_mp3 + ".end", "w").close()
+                except OSError:
+                    self.live_stop()
             self.stage = "capture"
             if p is not None:
                 try:
@@ -4065,14 +6127,21 @@ class VidRec:
             self.bump(12, 32, 1.0)                  # the capture file is complete
         if not (os.path.isfile(self.video) and os.path.getsize(self.video)):
             self.stage = "failed"
+            self.live_stop()
             return
         self.stage = "mux"
         arg = json.dumps([self.tool("ffmpeg"), self.tool("ffprobe"), self.video, self.wav, self.out,
                           self.nice(19), self.lead, E_SAVE_THREADS, E_SAVE_FADVISE, self.wav_t0,
-                          VID_FPS if self.video.endswith(".h264") else 0, self.film_s])
+                          self.fps if self.video.endswith(".h264") else 0, self.film_s, self.lm_mp3, self.lm_s,
+                          bool(self.keep and self.lm_mp3)])
+        self.lm, self.lm_mp3 = None, ""            # 0.8.69: the mux waits for it and removes its files
+        env = dict(os.environ)
+        if os.environ.get("CZDJ_ZJMUX", "1") != "0" and os.access(ZJMUX, os.X_OK):
+            env["CZDJ_ZJMUX_BIN"] = ZJMUX          # 0.8.72: the helper muxes with it, ffmpeg if it fails
         self.mux = subprocess.Popen([sys.executable, "-c", VID_MUX, arg], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                    bufsize=1, start_new_session=True)
+                                    bufsize=1, start_new_session=True, env=env)
+        pin3_child(self.mux)                       # 0.8.73 (CZDJ_PIN=3): zjmux / ffmpeg / lame, off the UI's core
         threading.Thread(target=self.read_mux, args=(self.mux.stdout,), daemon=True).start()
 
 
@@ -4082,8 +6151,9 @@ class VidSession:
     a recording lasts. It reads the framebuffer itself; its Annex-B output is cut at IDR pictures: one file per
     recording, which VID_MUX then takes as a raw H.264 stream"""
 
-    def __init__(self, vid, dev, size):
+    def __init__(self, vid, dev, size, fps=None):
         self.vid, self.dev, self.size = vid, dev, size
+        self.fps = int(fps) if fps else vid.fps     # frame rate this encoder was started with
         self.p, self.th = None, None                # the encoder and its feeder thread
         self.lk, self.go = threading.Lock(), threading.Event()   # go: set when a recording begins
         self.quit, self.fail = False, ""            # the app is closing / why it is unusable
@@ -4115,8 +6185,8 @@ class VidSession:
         w, h = self.size
         return (self.vid.nice(5) + self.vid.tool("ffmpeg") +
                 ["-nostdin", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", f"{w}x{h}",
-                 "-framerate", str(VID_FPS), "-i", "pipe:0", "-c:v", "h264_v4l2m2m", "-b:v", "3M",
-                 "-num_output_buffers", "2", "-g", str(VID_FPS * 2), "-f", "h264", "pipe:1"])
+                 "-framerate", str(self.fps), "-i", "pipe:0", "-c:v", "h264_v4l2m2m", "-b:v", "3M",
+                 "-num_output_buffers", "2", "-g", str(self.fps * 2), "-f", "h264", "pipe:1"])
 
     def start(self):
         if self.th is None and not self.quit:
@@ -4141,7 +6211,7 @@ class VidSession:
             frame = frame[os.write(fd, frame):]
 
     def _run(self):
-        """the feeder: opens the framebuffer, starts the encoder, primes it with one frame, then feeds VID_FPS
+        """the feeder: opens the framebuffer, starts the encoder, primes it with one frame, then feeds self.fps
         frames a second while a recording lasts. On time each frame is a new picture; behind schedule the same
         one is sent again, so the frame count keeps the wall clock the mux expects"""
         import mmap
@@ -4160,6 +6230,7 @@ class VidSession:
                 os.close(fd)
             self.p = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL)
+            pin3_child(self.p)                     # 0.8.73 (CZDJ_PIN=3): the encoder off the UI's core
             threading.Thread(target=self._read, daemon=True).start()
             self._put(self._snap(mm, stride))      # prime: the encoder takes its memory now, while nothing plays
             self.fed = time.monotonic()
@@ -4172,12 +6243,12 @@ class VidSession:
                     self.go.wait()                 # nothing to do until a recording begins
                     self.go.clear()
                     continue
-                due = rec + self.n / VID_FPS
+                due = rec + self.n / self.fps
                 now = time.monotonic()
                 if now < due:
                     time.sleep(min(0.004, due - now))
                     continue
-                if due > self.last + 0.5 / VID_FPS:   # on time: a fresh picture
+                if due > self.last + 0.5 / self.fps:   # on time: a fresh picture
                     frame, self.last = self._snap(mm, stride), due
                 self._put(frame)                   # behind: the same picture again, to catch up
         except (OSError, ValueError) as exc:
@@ -4244,7 +6315,7 @@ class VidSession:
                         if self.want:
                             self.k += 1            # before the IDR this recording starts at
                         return
-                    self.lead = max(0.0, self.wall0 - self.wav_t0 + self.k / VID_FPS)   # the picture's real time
+                    self.lead = max(0.0, self.wall0 - self.wav_t0 + self.k / self.fps)   # the picture's real time
                     self.fh = open(self.path, "wb")
                     for x in (self.sps, self.pps):
                         self.fh.write(x)
@@ -4355,6 +6426,7 @@ class VideoPlay:
         p = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                              bufsize=1)
+        pin3_child(p)                              # 0.8.73 (CZDJ_PIN=3): the video player off the UI's core
         self.p = p
         threading.Thread(target=self.read_progress, args=(p.stdout,), daemon=True).start()
         return p
@@ -4808,6 +6880,7 @@ class Jobs:
                 p = self.bulk_proc = subprocess.Popen(
                     io + [sys.executable, "-B", os.path.join(HERE, "djanalyze.py"), path, CACHE, "--whole"],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                pin3_child(p)                      # 0.8.73 (CZDJ_PIN=3): the analyser off the UI's core
             ok = stopped = False
             for line in p.stdout:
                 if line.startswith("OK "):
@@ -4869,6 +6942,7 @@ class Jobs:
         return (self.cur and not self.bulk_cur and self.cur[0] == path) or any(j[0] == path for j in self.q)
 
     def loop(self):
+        pin_thread_for("job", None)              # 0.8.67: an analyser's process is not the frame's business
         while self.run:
             with self.cv:
                 job, gen = None, None
@@ -4901,6 +6975,7 @@ class Jobs:
                 p = subprocess.Popen(io + [sys.executable, "-B", os.path.join(HERE, "djanalyze.py"), path, CACHE]
                                      + extra,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+                pin3_child(p)                      # 0.8.73 (CZDJ_PIN=3): the analyser off the UI's core
                 for line in p.stdout:
                     if line.startswith("P "):
                         self.prog = float(line[2:])
@@ -5101,6 +7176,8 @@ def hd_lib():
             else:
                 vp, i = C.c_void_p, C.c_int
                 L.hd_copy_rects.argtypes = [vp, vp, i, i, vp]
+                if L.hd_version() >= 21 and hasattr(L, "hd_trace"):   # PYFUNCTYPE: a UI-thread call that keeps the GIL (0.7.8's lesson)
+                    L.hd_trace = C.PYFUNCTYPE(None, vp, i, i, i, i, i, i, vp)(("hd_trace", L))
                 L.hd_565.argtypes = [vp, i, vp, i, i, vp]
                 L.hd_frame_r.argtypes = [vp, vp, i, i, i, i, vp, i, i, vp, i, vp, i, vp, vp, vp, i, i, i, i, i]
         except (OSError, AttributeError) as exc:
@@ -5112,6 +7189,9 @@ def hd_lib():
 
 def rect_array(rects):
     return array.array("i", [v for r in rects for v in r] or [0, 0, 0, 0])
+
+
+FULL_RECT = ((0, 0, W, H),)          # 0.8.63: the whole frame as one box, the same tuple every frame
 
 
 def rect_cut(rects, holes):
@@ -5157,6 +7237,8 @@ class FbScreen:
         self.s = Screen()
         self.L = hd_lib() if DIRTY else None
         self.view, self.full_t = None, 0.0
+        self.vptr = None               # 0.8.63: the view's address, made once
+        self.cut = None                # 0.8.63: (rects, owned, their cut, its array) from the last frame
         self.owned = ()                # 0.3.106: low-res boxes the C panel scroller writes
 
     last = None
@@ -5183,6 +7265,15 @@ class FbScreen:
             os.makedirs(d, exist_ok=True)
             Image.fromarray(self.last).save(os.path.join(d, name + ".png"))
 
+    def _shadow(self, fr):
+        """0.8.73 (w4): the panel keeps the last frame for changed_rects; overwrite that copy instead of
+        making a new 160 KB one every frame (a still page compares the same way)."""
+        sh = self.shadow
+        if sh is None or sh.shape != fr.shape or sh.dtype != fr.dtype:
+            self.shadow = np.array(fr)             # (a copy: fr is drawn into again)
+        else:
+            np.copyto(sh, fr)
+
     def show(self, fr, rects=None):
         """rects (0.3.71): only these boxes changed; the whole frame still goes out once a second"""
         self.last = fr
@@ -5190,30 +7281,35 @@ class FbScreen:
             s, now = self.s, time.monotonic()
             if self.view is None:
                 self.view = np.frombuffer(s.mm, dtype=np.uint16)
+                self.vptr = _ptr(self.view)
                 rects = None
             if not self.still:
                 if PDIFF and rects is None:            # panel-only: send only changed rows
                     rects = None if self.shadow is None else changed_rects(self.shadow, fr)
-                    self.shadow = fr.copy()
+                    self._shadow(fr)
                 else:
                     self.shadow = None
             else:
                 rects = None if self.shadow is None else changed_rects(self.shadow, fr)
-                self.shadow = fr.copy()
+                self._shadow(fr)
             if rects is None or now - self.full_t > 1.0:
-                rects, self.full_t = [(0, 0, W, H)], now
-            if self.owned:
-                rects = rect_cut(rects, self.owned)
+                rects, self.full_t = FULL_RECT, now
+            c = self.cut                                   # 0.8.63: the same boxes cut once, not 60 times a second
+            if c is None or c[0] is not rects or c[1] is not self.owned:
+                r = rect_cut(rects, self.owned) if self.owned else rects
+                c = self.cut = (rects, self.owned, r, rect_array(r) if r else None)
+            rects = c[2]
             if rects:
-                ra = rect_array(rects)
-                self.L.hd_565(fr.ctypes.data, W, self.view.ctypes.data, s.stride // 2, len(rects),
-                              ra.buffer_info()[0])
-            if FSYNC:                                  # also flushes the scroller's lane writes
-                try:
-                    os.fsync(s.f.fileno())
-                except OSError:
-                    pass
+                self.job = (fr, c[3], len(rects))          # 0.8.66: packed and written by the flush thread
+                _POOL.hold((fr,))                          # 0.8.73 (w4): do not draw into it until packed
+            if FSYNC and FSYNC_BG:
+                self.flush()                               # (its fsync goes after the frame is in)
+            else:
+                self._send()                               # no thread to take it: here, as before
+                if FSYNC:
+                    self.flush()
             return
+        self._send()                                # 0.8.66: a frame still pending goes out before this one
         a = fr.astype(np.uint16)
         px = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
         b = px.astype("<u2")
@@ -5224,12 +7320,65 @@ class FbScreen:
             for y in range(H):
                 s.mm[y * s.stride:y * s.stride + W * 2] = b[y].tobytes()
         if FSYNC:
+            self.flush()
+
+    fs_ev = None
+    job = None                         # 0.8.66: (frame, its rects, how many) the flush thread packs, or None.
+    sd_err = False                     # 0.8.73 (w4): the tuple holds the frame alive until it is read and
+                                       # _POOL.hold() keeps it out of the pool meanwhile, so the panel never
+                                       # reads a frame that is being drawn into
+
+    def _send(self):
+        """0.8.66: hd_565 of the last frame handed over, called by the flush thread before its fsync (or here,
+        when the flush is not on a thread). The frame array stays alive in job until it has been read."""
+        j, self.job = self.job, None
+        if j is None:
+            return
+        fr, ra, nr = j
+        try:
+            self.L.hd_565(_ptr(fr), W, self.vptr, self.s.stride // 2, nr, ra.buffer_info()[0])
+        except Exception as exc:                   # never take the flush thread (and the panel) down
+            if not self.sd_err:
+                self.sd_err = True
+                print(f"panel write failed: {exc!r}", file=sys.stderr, flush=True)
+        finally:
+            _POOL.release((fr,))                   # 0.8.73 (w4): packed: the pool may draw into it again
+
+    def flush(self):
+        """0.8.44: the deferred-io flush (the panel's SPI transfer, about 2 ms) waits on a thread, not the
+        draw loop; requests made while one runs fold into the next"""
+        if FSYNC_BG:
+            if self.fs_ev is None:
+                self.fs_ev, self.fs_stop = threading.Event(), False
+                self.fs_t = threading.Thread(target=self._flush_run, name="panel-flush", daemon=True)
+                self.fs_t.start()
+            self.fs_ev.set()
+            return
+        try:
+            os.fsync(self.s.f.fileno())
+        except OSError:
+            pass
+
+    def _flush_run(self):
+        pin_thread_for("panel", None)        # 0.8.67: with CZDJ_PIN=2 its fsync's kworker moves with it
+        ev, fd = self.fs_ev, self.s.f.fileno()
+        while True:
+            ev.wait()
+            ev.clear()
+            self._send()                     # 0.8.66: the frame is in the panel before its flush
+            if self.fs_stop:
+                return
             try:
-                os.fsync(s.f.fileno())
+                os.fsync(fd)
             except OSError:
                 pass
 
     def close(self):
+        if self.fs_ev is not None:           # 0.8.44: the flush thread ends before the panel closes
+            self.fs_stop = True
+            self.fs_ev.set()
+            self.fs_t.join(1.0)
+            self.fs_ev = None
         if self.motion is not None:
             if not self.motion.stop():
                 return                  # it still writes the mapping: left for the exit
@@ -5244,7 +7393,390 @@ def rgb565_to_rgb(px):
 
 
 STATS_CELLS = bool(os.environ.get("CZDJ_HDCELLS"))
+UI_NICE = int(os.environ.get("CZDJ_UINICE") or -10)   # 0.8.49: the drawing thread's nice (0 = as it was)
+
+
+def _env_prio(name):
+    """0.8.73 (w11): a real-time priority from the environment, 1..10, else 0 (off): junk is off too"""
+    try:
+        v = int(os.environ.get(name) or 0)
+    except ValueError:
+        return 0
+    return v if 1 <= v <= 10 else 0
+
+
+# 0.8.73 (w11): CZDJ_UIRT=<1..10>: the drawing (main) thread in SCHED_FIFO at that priority. Measured on the
+# board: slow frames are not faults or GC, the UI thread waits 2.5-3.5 ms in the run queue (3-4 involuntary
+# switches a slow frame vs 0.4 ms / 1.2 in a normal one) while other threads take its core. Kept below the audio
+# player's PLAYER_RT (a slow frame never waits for the sound). 0, the default: ui_boost()'s nice path, as before.
+UIRT = _env_prio("CZDJ_UIRT")
+# 0.8.88: CZDJ_UIRTK=<1..10> (default 5, 0: off): 4 s after start the drawing thread asks rtkit (as the audio
+# thread does) for SCHED_RR at that priority, below the audio thread (18) and the players (15). Board A/B (r103):
+# recording 57-59 -> 59.5-59.9 fps, saving 58-59 -> 59.5-60. czmix's guard thread (cmix_rtg_*) puts it back to
+# normal priority when it runs 80 ms of CPU without a frame, far inside rtkit's 200 ms RLIMIT_RTTIME kill.
+UIRTK = min(10, max(0, int(os.environ.get("CZDJ_UIRTK") or 5))) if (os.environ.get("CZDJ_UIRTK") or "5").isdigit() else 0
+# 0.8.89 store: CZDJ_UISTALL=<ms> test switch: once ~20 s after start (and again when recording starts with
+# CZDJ_UISTALL_REC=1) the UI thread busy-spins that many ms of CPU in the main loop, to exercise the guard.
+def _env_ms(name):
+    """0.8.89 store: a non-negative millisecond count from the environment, 0 when unset or junk"""
+    try:
+        v = int(os.environ.get(name) or 0)
+    except ValueError:
+        return 0
+    return v if v > 0 else 0
+UISTALL = _env_ms("CZDJ_UISTALL")
+UISTALL_REC = os.environ.get("CZDJ_UISTALL_REC") == "1"
+
+
+def uirt_guard_ready(lib):
+    """0.8.89 store: whether lib is czmix v7+ with every real-time guard symbol uirt_start needs"""
+    if lib is None:
+        return False
+    try:
+        if lib.cmix_version() < 7:
+            return False
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+    return all(hasattr(lib, n) for n in ("cmix_rtg_start", "cmix_rtg_hb", "cmix_rtg_armed", "cmix_rtg_demotes"))
+
+
+def uirt_guard_alive(lib):
+    """0.8.89 store: whether lib exports the v8 guard-loop counter (a v7 .so has none)"""
+    if lib is None:
+        return False
+    try:
+        return lib.cmix_version() >= 8 and hasattr(lib, "cmix_rtg_alive")
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+_XCPU = [None]
+
+
+def rt_rlimit():
+    """0.8.89 store: (soft, hard) RLIMIT_RTTIME in us for this process. Hard 200 ms, rtkit's ceiling. Soft 150 ms
+    only once czmix v9's SIGXCPU catcher is installed: the kernel then signals the overrunning real-time thread
+    at 150 ms and the catcher drops it to normal priority, instead of the hard limit's SIGKILL at 200 ms.
+    Without the catcher soft = hard, as before (a soft SIGXCPU would itself end the app)."""
+    if _XCPU[0] is None:
+        _XCPU[0] = False
+        try:
+            if sys.platform == "linux" and CMIX is not None and CMIX.cmix_version() >= 9 \
+                    and hasattr(CMIX, "cmix_rtg_xcpu_install"):
+                _XCPU[0] = bool(CMIX.cmix_rtg_xcpu_install())
+        except (AttributeError, OSError, TypeError, ValueError):
+            _XCPU[0] = False
+    return (150000 if _XCPU[0] else 200000, 200000)
+
+
+# 0.8.49: czhdmi's wave / jog threads at normal priority (0.8.19 made them FIFO 2): real-time, they pushed the
+# drawing thread off its core, 52.4 -> 54.1 fps busy (video recording 44.1 -> 45.5) and they still drew every tick
+os.environ.setdefault("CZDJ_DRAW_RT", "0")
+LATE_YIELD = float(os.environ.get("CZDJ_LATE_YIELD") or 0.0005)
+if os.environ.get("CZDJ_SWITCH"):              # 0.8.48 test knob: the GIL switch interval (s)
+    sys.setswitchinterval(float(os.environ["CZDJ_SWITCH"]))
 HD_INLINE = bool(os.environ.get("CZDJ_HDINLINE"))      # tests: no worker thread
+HD1PASS = os.environ.get("CZDJ_HD1PASS", "1") == "1"    # 0.8.67: one-pass HDMI compose (hd_frame1, no shadow)
+# 0.8.66: CZDJ_HDASYNC=<1>: show() hands the HDMI worker a frame without waiting for the one before it
+# (NativeOut._offer: frames that come while it composes are staged and composed together, latest-wins).
+# 0, the default: the drawing thread waits for the worker, as it always did. Not with CZDJ_JOGASYNC=0: the
+# drawing thread would repaint a jog buffer a compose still reads (the worker runs the jog jobs itself
+# in the default, so there the buffers alternate one compose at a time, as before).
+HDASYNC = os.environ.get("CZDJ_HDASYNC", "1") not in ("", "0") and JogHi.later
+# 0.8.67: CZDJ_HDPAGES=1 makes czhdmi's writers of the HDMI framebuffer store only the bytes that differ from
+# the app's copy of what the buffer holds: the buffer is DRM fbdev emulation, whose deferred I/O has the kernel
+# copy every 4 KB page the app wrote (8 KB of traffic a page, 7.9 MB a frame). Off, every store is a memcpy.
+HDPAGES = os.environ.get("CZDJ_HDPAGES", "0") != "0"
+# CZDJ_OVLREUSE=1: reuse the built overlay row/pointer blobs across frames while the overlay list is unchanged
+OVLREUSE = os.environ.get("CZDJ_OVLREUSE", "1") == "1"
+# 0.8.64: CZDJ_PIN=<1> keeps each thread of the app on one core (UI 0, HDMI worker 1, the C draw thread 3;
+# the audio engine is never touched). 0, the default, makes no affinity syscalls at all.
+# 0.8.67: CZDJ_PIN=2 does that from /proc/interrupts instead: the UI takes the core with the fewest interrupts
+# (two samples 200 ms apart at startup) and the workers the others, so transient IRQs no longer land on the
+# frame. Anything the table cannot be read from (Windows, a missing or odd /proc/interrupts) keeps PIN=1's cores.
+PIN = int(os.environ.get("CZDJ_PIN") or 0)
+PIN_GAP = 0.2                                   # s: between the two interrupt samples
+PIN_ROLES = ("ui", "hdmi", "jog", "wave", "panel", "job")
+# 0.8.73 (w11): CZDJ_PIN=3 keeps only the drawing thread on one core (CZDJ_UICORE, 0) and everything else the
+# app runs off it: its Python threads, the C draw threads, and the child processes it starts (fbenc, zjmux,
+# ffmpeg, lame). The 1- and 2-modes below are unchanged. 0, the default: no affinity syscalls at all.
+PIN3 = PIN == 3
+PIN3_SCAN = 5.0                                 # s: a new thread starts on the UI's core, then moves here
+PIN3_UI_TID = [0]                               # the drawing thread's tid: never pinned with the rest
+_PIN3_CORE = [None]
+# role -> core; None: no pin of its own, so it inherits the UI's (the panel-flush thread with CZDJ_PIN=1)
+PIN_FALLBACK = {"ui": 0, "hdmi": 1, "jog": 3, "wave": 3, "panel": None, "job": None}
+
+
+class VLock:
+    """0.8.65: CZDJ_VLOCK=<offset ms> starts each frame just after the draw threads' vertical sync, so the
+    main thread wakes on the sync too instead of colliding with their burst mid-frame. slot() is the first
+    hd_vsync_time() + k * period + offset after now (None when there is no recent sync: the caller keeps
+    today's grid, byte for byte). The two clocks are the same: CLOCK_MONOTONIC."""
+
+    STALE = 0.1                                    # s: a sync older than this is no guide
+
+    def __init__(self, get, off):
+        self.get, self.off = get, off
+
+    def slot(self, now, rate):
+        v = self.get()
+        if not rate or v <= 0.0 or now - v > self.STALE:
+            return None
+        period = 1.0 / rate
+        return v + (int((now - v - self.off) // period) + 1) * period + self.off
+
+
+def make_vlock(screen):
+    """0.8.65: the VLock of CZDJ_VLOCK, or None (unset, an older czhdmi, no scroller)"""
+    off = os.environ.get("CZDJ_VLOCK", "").strip()
+    sc = getattr(screen, "scroll", None)
+    get = getattr(sc.L, "hd_vsync_time", None) if sc is not None else None
+    if not off or get is None or sc.L.hd_version() < 16:
+        return None
+    get.argtypes, get.restype = [], C.c_double
+    try:
+        return VLock(get, float(off) * 0.001)
+    except ValueError:
+        return None
+
+
+def parse_stagger(s):
+    """0.8.67: (jog ms, scroll ms) from CZDJ_STAGGER ("4,8"), each clamped to 0..12 ms, or None when unset or
+    junk (then the pacing is unchanged). One number is the scroller's; 0,0 is the same as unset."""
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        v = [min(12, max(0, int(x))) for x in s.split(",")]
+    except ValueError:
+        return None
+    if not 1 <= len(v) <= 2:
+        return None
+    return (0, v[0]) if len(v) == 1 else (v[0], v[1])
+
+
+def apply_stagger(L):
+    """0.8.67: hand CZDJ_STAGGER to czhdmi 17+, where the draw threads hold back from the vertical sync edge
+    (None: unset, junk, or an older library, which has no hd_stagger_set: nothing changes)"""
+    st = parse_stagger(os.environ.get("CZDJ_STAGGER", ""))
+    setter = getattr(L, "hd_stagger_set", None) if st is not None else None
+    if setter is None or L.hd_version() < 17:
+        return None
+    setter.argtypes, setter.restype = [C.c_int32, C.c_int32], None
+    setter(*st)
+    return st
+
+
+def pin_thread(core):
+    """0.8.64: this thread on one core; a no-op on Windows (no os.sched_setaffinity) and with CZDJ_PIN=0"""
+    if not PIN or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        os.sched_setaffinity(threading.get_native_id(), {core})
+    except OSError:
+        pass
+
+
+def unpin_thread(tid=None):
+    """0.8.64: back on every core: a thread the pinned UI creates inherits its core, and the audio engine
+    (the C thread's tid, or this thread) is never pinned. CZDJ_PIN=3: on the other cores (the engine still
+    never shares the UI's)"""
+    if not PIN or not hasattr(os, "sched_setaffinity") or tid == 0:
+        return                                   # 0 means "this thread" to sched_setaffinity: never that
+    try:
+        if tid is None:
+            tid = threading.get_native_id()
+        os.sched_setaffinity(tid, pin3_others() if PIN3 else set(range(os.cpu_count() or 1)))
+    except OSError:
+        pass
+
+
+def _read_irqs():
+    """0.8.67: one snapshot of /proc/interrupts ("" when it cannot be read: then there is no per-CPU table)"""
+    try:
+        with open("/proc/interrupts") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def irq_totals(text):
+    """0.8.67: interrupts so far per CPU, summed down the columns of a /proc/interrupts snapshot; [] when it
+    is not a table with per-CPU headings. A line that is not one count per CPU (ERR, MIS, a short one) is
+    skipped, so a kernel that prints another shape only falls back"""
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return []
+    head = lines[0].split()
+    n = len(head)
+    if n < 2 or any(not h.startswith("CPU") for h in head):
+        return []
+    tot, rows = [0] * n, 0
+    for ln in lines[1:]:
+        f = ln.split()
+        if len(f) < n + 1 or not f[0].endswith(":"):
+            continue
+        try:
+            c = [int(v) for v in f[1:n + 1]]
+        except ValueError:
+            continue
+        tot = [a + b for a, b in zip(tot, c)]
+        rows += 1
+    return tot if rows else []
+
+
+def quiet_cores(now, then, ncpu):
+    """0.8.67: the cores, fewest interrupts in the two samples' delta first (a tie keeps the index order);
+    [] when the samples do not hold one column per CPU"""
+    a, b = irq_totals(then), irq_totals(now)
+    n = min(len(a), len(b), ncpu or 0)
+    if n < 2:
+        return []
+    return [i for _, i in sorted((max(b[i] - a[i], 0), i) for i in range(n))]
+
+
+def pin_plan(order):
+    """0.8.67: the roles' cores from a quietest-first core list: the UI the first, the C draw threads the
+    next, then the HDMI worker and panel-flush on the ones left over (never the UI's: the panel's deferred-IO
+    work runs on the core of the thread that fsyncs it). No list (one CPU, an unreadable table): PIN=1's"""
+    o = list(order)
+    if not o:
+        return dict(PIN_FALLBACK)
+    if len(o) == 1:
+        return {"ui": o[0], "hdmi": o[0], "jog": o[0], "wave": o[0], "panel": None, "job": o[0]}
+    rest = o[1:]
+
+    def pick(k):
+        return rest[min(k, len(rest) - 1)]
+
+    return {"ui": o[0], "jog": pick(0), "wave": pick(1), "panel": pick(2), "hdmi": pick(2), "job": pick(2)}
+
+
+def pin_choose(read, ncpu, gap, sleep):
+    """0.8.67: two /proc/interrupts snapshots `gap` s apart -> pin_plan of their per-CPU delta"""
+    try:
+        a = read()
+        sleep(gap)
+        b = read()
+    except Exception:
+        return dict(PIN_FALLBACK)
+    return pin_plan(quiet_cores(b, a, ncpu))
+
+
+_PIN_PLAN = [None]                               # 0.8.67: pin_roles()'s answer, read once
+
+
+def pin_roles():
+    """0.8.67: role -> core: CZDJ_PIN=2 samples /proc/interrupts here (PIN_GAP, once, at startup) and
+    anything it cannot read keeps CZDJ_PIN=1's fixed cores"""
+    if _PIN_PLAN[0] is None:
+        if PIN == 2 and hasattr(os, "sched_setaffinity"):
+            _PIN_PLAN[0] = pin_choose(_read_irqs, os.cpu_count() or 1, PIN_GAP, time.sleep)
+        else:
+            _PIN_PLAN[0] = dict(PIN_FALLBACK)
+    return _PIN_PLAN[0]
+
+
+def pin3_core():
+    """0.8.73: CZDJ_PIN=3's core for the drawing thread: CZDJ_UICORE (0, junk or out of range: 0)"""
+    if _PIN3_CORE[0] is None:
+        try:
+            c = int(os.environ.get("CZDJ_UICORE") or 0)
+        except ValueError:
+            c = 0
+        _PIN3_CORE[0] = c if 0 <= c < (os.cpu_count() or 1) else 0
+    return _PIN3_CORE[0]
+
+
+def pin3_others():
+    """0.8.73: every core but the UI's (the UI's alone when the app has one core)"""
+    c = pin3_core()
+    o = set(range(os.cpu_count() or 1)) - {c}
+    return o or {c}
+
+
+def pin3_bind(tid, cores=None):
+    """0.8.73: thread or process `tid` on `cores` (CZDJ_PIN=3). Never 0: to sched_setaffinity that means
+    "this thread", not a thread of the app"""
+    if not PIN3 or not tid or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        os.sched_setaffinity(tid, cores if cores is not None else pin3_others())
+    except (OSError, ValueError):
+        pass
+
+
+def pin3_child(p):
+    """0.8.73: a child the UI started (it inherits the UI's one core) off the UI's core, right after Popen"""
+    pin3_bind(getattr(p, "pid", 0))
+
+
+def pin3_scan():
+    """0.8.73: the app's other threads off the UI's core, from one /proc/self/task listing (a thread started
+    since the last scan is on the UI's core until the next one)"""
+    ui = PIN3_UI_TID[0]
+    try:
+        tids = [int(t) for t in os.listdir("/proc/self/task")]
+    except (OSError, ValueError):
+        return
+    for t in tids:
+        if t and t != ui:
+            pin3_bind(t)
+
+
+def pin3_start():
+    """0.8.73: the drawing thread alone on its core, then the cheap re-scan every PIN3_SCAN s in the
+    background (never from the frame loop), and one line saying what runs where"""
+    ui = threading.get_native_id()
+    PIN3_UI_TID[0] = ui
+    pin3_bind(ui, {pin3_core()})
+    pin3_scan()
+    print("[pin3] ui core %d, others {%s}" % (pin3_core(), ", ".join(str(c) for c in sorted(pin3_others()))),
+          file=sys.stderr, flush=True)
+
+    def job():
+        pin3_bind(threading.get_native_id())     # this thread too: it inherits the UI's core
+        while True:
+            time.sleep(PIN3_SCAN)
+            pin3_scan()
+    threading.Thread(target=job, daemon=True, name="pin3").start()
+
+
+def pin_thread_for(role, fixed):
+    """0.8.67: this thread on its role's core, `fixed` (CZDJ_PIN=1's choice) or CZDJ_PIN=2's table. None
+    means the role has no core of its own: the thread keeps the one it was created on. CZDJ_PIN=3: the drawing
+    thread alone on its core, every other thread (and the C draw threads) off it"""
+    if PIN3:
+        pin3_bind(threading.get_native_id(), {pin3_core()} if role == "ui" else None)
+        return
+    core = pin_roles()[role] if PIN >= 2 else fixed
+    if core is not None:
+        pin_thread(core)
+
+
+def pinned_call(fn, role, fixed):
+    """0.8.67: a C thread's target (Thread(target=fn, args=...)) that pins itself before it runs fn"""
+    def call(*a):
+        pin_thread_for(role, fixed)
+        fn(*a)
+    return call
+
+
+def pin_report():
+    """0.8.67: one line for crash.log: the core each role runs on"""
+    p = pin_roles()
+    return "pin " + " ".join("%s=%s" % (r, "-" if p.get(r) is None else p[r]) for r in PIN_ROLES)
+
+
+class _Pend:
+    """0.8.66 CZDJ_HDASYNC: the frames NativeOut got while its worker composed another one. Their canvas is in
+    NativeOut.stage (all of it when full); merged here: the boxes, the marks, the jog jobs in order, and the
+    newest frame's overlays and target."""
+    __slots__ = ("full", "first", "rects", "marks", "jobs", "ov", "fb")
+
+    def __init__(self):
+        self.full, self.first = False, False
+        self.rects, self.marks, self.jobs = [], [], []
+        self.ov = self.fb = None
 
 
 class NativeOut:
@@ -5264,19 +7796,60 @@ class NativeOut:
         self.present = getattr(L, "hd_present", None)
         if self.present is not None:
             self.present.argtypes = [vp, vp, i, i, i, i, i, vp, i, i, i, i]
+        # 0.8.67: CZDJ_HDPAGES: the C writers keep a copy of the framebuffer and store only what differs
+        self.pages = None
+        self.pages_armed = False
+        if HDPAGES and getattr(L, "hd_pages_init", None) is not None and self.present is not None:
+            self.pages = L.hd_pages_init
+            self.pages.argtypes = [vp, i, i]
+            self.pages.restype = i
+        # CZDJ_HDDRM (hd_version 17, default off): present from DRM dumb buffers on a plane instead of
+        # /dev/fb0. Every symbol is optional: an older library leaves them None and nothing changes.
+        self.drm = False                      # HdmiScreen sets it once hd_drm_open() has succeeded
+        self.drm_open = getattr(L, "hd_drm_open", None)
+        self.drm_close = getattr(L, "hd_drm_close", None)
+        self.drm_flip = getattr(L, "hd_drm_flip", None)
+        self.drm_back_fn = getattr(L, "hd_drm_back", None)
+        self.drm_front_fn = getattr(L, "hd_drm_front", None)
+        self.drm_sync_fn = getattr(L, "hd_drm_sync", None)
+        self.drm_single = getattr(L, "hd_drm_single", None) if L.hd_version() >= 18 else None
+        if self.drm_single is not None:
+            self.drm_single.argtypes = []
+            self.drm_single.restype = i
+        if None not in (self.drm_open, self.drm_close, self.drm_flip, self.drm_back_fn,
+                        self.drm_front_fn, self.drm_sync_fn) and L.hd_version() >= 17:
+            self.drm_open.argtypes = [i, i]
+            self.drm_open.restype = i
+            self.drm_close.argtypes = []
+            self.drm_close.restype = None
+            self.drm_flip.argtypes = []
+            self.drm_flip.restype = i
+            self.drm_sync_fn.argtypes = []
+            self.drm_sync_fn.restype = i
+            for fn in (self.drm_back_fn, self.drm_front_fn):
+                fn.argtypes = [C.POINTER(i)]
+                fn.restype = C.c_void_p
+        else:
+            self.drm_open = self.drm_close = self.drm_flip = None
+            self.drm_back_fn = self.drm_front_fn = self.drm_sync_fn = None
         self.gw, self.gh = -(-W // self.CELL), -(-H // self.CELL)
         self.base = np.zeros((H, W, 3), np.uint8)
         self.prev = np.zeros((H, W, 3), np.uint8)
         self.dirty = np.zeros((self.gh, self.gw), np.uint8)
+        self.dprev = np.zeros((self.gh, self.gw), np.uint8)   # CZDJ_HDDRM: previous frame's dirty cells
+        self.dlag = np.zeros((self.gh, self.gw), np.uint8)    # CZDJ_HDDRM: dirty | dprev, per present
         self.ptrs = (self.base.ctypes.data, self.prev.ctypes.data, self.dirty.ctypes.data)
         self.first, self.prev_ov = True, {}
+        self._ovcache = None               # CZDJ_OVLREUSE: last built (count, entries, nu, oi, op)
         self.cells = 0                      # dirty cells in the last frame (CZDJ_STATS)
         self.redraw = []                    # 0.3.94: low-res boxes to compose again whatever the diff says
         self.job, self.alive = None, True
+        self.stage, self.spare, self.pend = None, None, None     # CZDJ_HDASYNC: see _offer
         self.go = threading.Condition()
         threading.Thread(target=self._work, name="hdmi", daemon=True).start()
 
     def _work(self):
+        pin_thread_for("hdmi", 1)                # 0.8.67: the frame's copies off the UI's core (CZDJ_PIN)
         while True:
             with self.go:
                 while self.job is None and self.alive:
@@ -5288,8 +7861,13 @@ class NativeOut:
                 self.cells = job[1](*job[0])
             except Exception:
                 self.cells = 0
+            _POOL.release(job[2])                  # 0.8.73 (w4): the frame it read may be drawn into again
             with self.go:
                 self.job = None
+                if HDASYNC and self.pend is not None:      # CZDJ_HDASYNC: what came while it composed is next
+                    self.job = ((self.pend, self.stage), self._pend_run, (self.pend, self.stage))
+                    self.pend = None
+                    self.stage, self.spare = self.spare, None     # the drawing thread gets the other buffer
                 self.go.notify_all()
 
     def sync(self):
@@ -5316,6 +7894,11 @@ class NativeOut:
         jobs, JogHi.pending = JogHi.pending, []
         if not self.alive:                          # after stop(): no worker to take a job
             return
+        if self.pages is not None and not self.pages_armed:
+            # 0.8.67: the framebuffer was just cleared (the screen zeroes its mapping before this), so the
+            # writers' copy of it starts zeroed too; from here they store only what differs
+            self.pages_armed = True
+            self.pages(fb, stride, oy + chh)
         if dd is not None and dd.fr is fr:          # 0.3.71: only the redrawn boxes
             return self._render_dirty(dd, fb, stride, ox, oy, cw, chh, jobs)
         if d is not None and d.fr is fr and d.basearr is not None:
@@ -5323,7 +7906,7 @@ class NativeOut:
         else:                                       # not a FastDraw frame: no overlays
             ov, src = [], np.ascontiguousarray(fr)
         marks, nu, oi, op, mk = self._overlays(ov)
-        self.sync()
+        self.sync()                                 # CZDJ_HDASYNC too: the job reads src itself, so wait (rare)
         first, self.first = self.first, False
         bp, pp, dp = self.ptrs
         args = (src.ctypes.data, bp, pp, W, H, self.CELL, SCALE, dp, first, 0, None, None, len(marks), mk.buffer_info()[0],
@@ -5336,6 +7919,22 @@ class NativeOut:
 
     def _overlays(self, ov):
         """what C needs: the boxes of overlays that came or went, and every overlay's row and pixels"""
+        if OVLREUSE:
+            c = self._ovcache
+            if c is not None and c[0] == len(ov):
+                same = True
+                for a, b in zip(c[1], ov):
+                    if a is not b:
+                        same = False
+                        break
+                if same:
+                    nu, oi, op = c[2], c[3], c[4]
+                    if self.redraw:
+                        marks, self.redraw = self.redraw, []
+                        mk = array.array("i", [v for b in marks for v in b] or [0])
+                    else:
+                        marks, mk = [], c[5]
+                    return marks, nu, oi, op, mk
         now = {o[1]: o[0] for o in ov}
         old = self.prev_ov
         marks = []
@@ -5348,10 +7947,16 @@ class NativeOut:
         oi = b"".join([o[8] for o in ov]) or bytes(32)               # read-only for C
         op = array.array("Q", [o[9] for o in ov] or [0])
         mk = array.array("i", [v for b in marks for v in b] or [0])
+        if OVLREUSE:
+            self._ovcache = (len(ov), tuple(ov), nu, oi, op, array.array("i", [0]))
         return marks, nu, oi, op, mk
 
     def _post(self, fn, args, keep):
         with self.go:
+            # render() syncs first, so there is no job to displace; if there ever were one, its buffers
+            # stay held (the pool just allocates fresh ones) rather than risk drawing into a frame the
+            # worker may still be reading -- the job tuple itself is replaced, as before.
+            _POOL.hold(keep)                            # 0.8.73 (w4): the worker reads this frame's canvas
             self.job = (args, fn, keep)                 # keeps every buffer alive until done
             self.go.notify_all()
 
@@ -5360,14 +7965,55 @@ class NativeOut:
             f(*a)
         if self.present is None:
             return fn(*args)
+        name = getattr(fn, "__name__", "")
+        if HD1PASS and name in ("hd_frame", "hd_frame_r"):
+            # 0.8.67: hd_frame1 / hd_frame_r1 compose each dirty cell row in a C strip and copy it straight
+            # to the fb with hd_present's rules: the shadow path's pixels, without the 4 MB shadow. Bound
+            # once per frame function; False: this czhdmi is older than version 18 (0.8.67's other half, with
+            # CZDJ_STAGGER's hd_stagger_set, is where hd_frame1 / hd_frame_r1 appeared in one library)
+            one = self.__dict__.get("_one_" + name)
+            if one is None:
+                ver = getattr(self.L, "hd_version", None)
+                one = getattr(self.L, name + "1", None) if ver is not None and ver() >= 18 else None
+                if one is not None:
+                    one.argtypes, one.restype = fn.argtypes, fn.restype
+                self.__dict__["_one_" + name] = one or False
+            if one:
+                return one(*args)
         fb, stride, ox, oy, cw, chh = args[-6:]
         if self.shadow is None or self.shadow.shape != (chh, cw):
             self.shadow = np.zeros((chh, cw), np.uint16)
         sh = self.shadow.ctypes.data
         n = fn(*args[:-6], sh, cw, 0, 0, cw, chh)
-        if n:                                   # every dirty cell is whole in the shadow
+        if n and not self.drm:                  # every dirty cell is whole in the shadow; CZDJ_HDDRM
             self.present(sh, fb, stride, ox, oy, cw, chh, self.ptrs[2], W, H, self.CELL, SCALE)
-        return n
+        return n                                # presents the lag union + flip itself (drm_finish)
+
+    def drm_finish(self, ox, oy, cw, chh):
+        """CZDJ_HDDRM: after the worker composed this frame into the shadow, present into the current
+        back buffer the union of this frame's and the last frame's dirty cells (the buffers alternate,
+        so a cell changed last frame but not this one is stale in the back buffer), then flip. The
+        scroller/jog boxes hd_present skips belong to the C threads, which redraw them into the new
+        back buffer. No shadow yet (no frame composed): nothing to present, no flip. Returns whether
+        a buffer was presented to (False: DRM unavailable, the caller stays on fbdev semantics)."""
+        if not self.drm or self.present is None or self.drm_flip is None or self.drm_back_fn is None:
+            return False
+        self.sync()
+        if self.shadow is None or self.shadow.shape != (chh, cw):
+            return False
+        st = C.c_int(0)
+        bp = self.drm_back_fn(C.byref(st))
+        if not bp:
+            return False
+        np.bitwise_or(self.dirty, self.dprev, out=self.dlag)
+        self.present(self.shadow.ctypes.data, bp, st.value, ox, oy, cw, chh,
+                     self.dlag.ctypes.data, W, H, self.CELL, SCALE)
+        self.dprev[:] = self.dirty
+        r = self.drm_flip()
+        if r < 0 and not getattr(self, "_drm_warned", False):
+            self._drm_warned = True
+            print("CZDJ_HDDRM: flip failed, single-buffer fallback inside czhdmi", file=sys.stderr, flush=True)
+        return True
 
     def _render_dirty(self, dd, fb, stride, ox, oy, cw, chh, jobs):
         rects = dd.rects
@@ -5375,21 +8021,77 @@ class NativeOut:
             return True                             # nothing was redrawn: the overlays are the same too
         L = hd_lib()
         marks, nu, oi, op, mk = self._overlays(dd.ov)
-        self.sync()
+        if not HDASYNC:
+            self.sync()
         first, self.first = self.first, False
         if first:
             rects = [(0, 0, W, H)]
         ra = rect_array(rects)
         bp, pp, dp = self.ptrs
-        # the worker is idle and owns self.base: the canvas is copied now, so the next draw may change it
-        L.hd_copy_rects(dd.base.ctypes.data, bp, W, len(rects), ra.buffer_info()[0])
         args = (bp, pp, W, H, self.CELL, SCALE, dp, first, len(rects), ra.buffer_info()[0], len(marks),
                 mk.buffer_info()[0], nu, oi, op.buffer_info()[0], fb, stride, ox, oy, cw, chh)
         if HD_INLINE:
             self.cells = self._compose(jobs, L.hd_frame_r, args)
             return True
+        if HDASYNC:                           # the boxes into base here when the worker is idle, staged when not
+            self._offer(self._compose, (jobs, L.hd_frame_r, args), (ra, dd.ov, oi, op, mk), dd.base, rects,
+                        ra.buffer_info()[0], first, marks, jobs, (dd.ov, nu, oi, op), args[-6:])
+            return True
+        # the worker is idle and owns self.base: the canvas is copied now, so the next draw may change it
+        L.hd_copy_rects(dd.base.ctypes.data, bp, W, len(rects), ra.buffer_info()[0])
         self._post(self._compose, (jobs, L.hd_frame_r, args), (ra, dd.ov, oi, op, mk))
         return True
+
+    def _offer(self, fn, args, keep, src, rects, rap, first, marks, jobs, ovn, fb):
+        """0.8.66 CZDJ_HDASYNC: a frame for the worker without waiting for it (the drawing thread never calls
+        sync() for it). src: the canvas without overlays; rects: the boxes of it that changed (rap: their
+        array), None when the job's own function copies all of it. The worker idle: a dirty frame's boxes go
+        into base on this thread, as before, and the job is posted. Busy: they go to the staging buffer and
+        the frame joins self.pend, the worker's next job (_pend_run): the frames in between are shown once,
+        together. ovn: (ov, nu, oi, op), the frame's overlays; fb: its target."""
+        with self.go:
+            if self.job is None:
+                if rects is not None:
+                    hd_lib().hd_copy_rects(src.ctypes.data, self.ptrs[0], W, len(rects), rap)
+                _POOL.hold(keep)                       # 0.8.73 (w4): as _post
+                self.job = (args, fn, keep)
+            else:
+                p = self.pend
+                if p is None:
+                    p = self.pend = _Pend()
+                if self.stage is None:
+                    self.stage = np.zeros_like(self.base)
+                if rects is None:                   # a whole frame: nothing older in the buffer counts
+                    p.full = True
+                    self.stage[:] = src
+                else:
+                    hd_lib().hd_copy_rects(src.ctypes.data, self.stage.ctypes.data, W, len(rects), rap)
+                    p.rects.extend(rects)
+                p.first = p.first or first
+                p.marks.extend(marks)
+                p.jobs.extend(jobs)
+                p.ov, p.fb = ovn, fb
+            self.go.notify_all()
+
+    def _pend_run(self, p, st):
+        """0.8.66 CZDJ_HDASYNC (the worker): the staged frames as one job. Their boxes go from the staging
+        buffer into base (this thread is still the only one that writes it), then one hd_frame_r over all of
+        them: the base and prev of the newest frame as if each had been composed, every cell one of them
+        touched dirty."""
+        try:
+            L = hd_lib()
+            rects = FULL_RECT if p.full else p.rects
+            ra = rect_array(rects)
+            mk = array.array("i", [v for b in p.marks for v in b] or [0])
+            bp, pp, dp = self.ptrs
+            L.hd_copy_rects(st.ctypes.data, bp, W, len(rects), ra.buffer_info()[0])
+            ov, nu, oi, op = p.ov
+            args = (bp, pp, W, H, self.CELL, SCALE, dp, p.first, len(rects), ra.buffer_info()[0], len(p.marks),
+                    mk.buffer_info()[0], nu, oi, op.buffer_info()[0]) + p.fb
+            return self._compose(p.jobs, L.hd_frame_r, args)
+        finally:
+            with self.go:
+                self.spare = st                 # the drawing thread may stage into it again
 
 
 TEXT_PXS = 120                # 0.3.95: title scroll, HDMI pixels a second: 2 a frame at 60 Hz
@@ -5413,6 +8115,35 @@ def title_strip(text, col):
     return np.ascontiguousarray(((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3))
 
 
+_MO = None               # w78 (CZDJ_C_MOTION): (the shared doubles, hd_motion_pub), once the lib has them
+MO_STRIDE = 24           # doubles a deck in that block (czhdmi's hd_motion_bind wants at least 24)
+
+
+def motion_bind(L):
+    """w78: register czhdmi's shared deck-motion block, once. True while the switch is on and L can take it
+    (hd_version 23): the lane / clock / jog draw ticks then read a deck's numbers from the block instead of
+    having them handed over four times a frame. False: every hand-over carries its own numbers, as before."""
+    global _MO
+    if _MO is not None:
+        return True
+    if not C_MOTION or L is None or L.hd_version() < 23 or not hasattr(L, "hd_motion_bind"):
+        return False
+    try:
+        blk = (C.c_double * (2 * MO_STRIDE))()
+        L.hd_motion_bind.argtypes = [C.c_void_p, C.c_int]
+        L.hd_motion_bind.restype = C.c_int
+        L.hd_motion_pub.argtypes = []
+        L.hd_motion_pub.restype = None
+        pub = _keep_gil_fn(L, "hd_motion_pub") if MOTIONGIL else L.hd_motion_pub
+        if not L.hd_motion_bind(C.addressof(blk), MO_STRIDE):
+            return False
+    except (OSError, AttributeError, ValueError) as e:
+        print(f"motion_bind: {e!r}", file=sys.stderr, flush=True)
+        return False
+    _MO = (blk, pub)
+    return True
+
+
 class Scroller:
     """0.3.94: czhdmi's waveform thread. lane() hands it a deck's lane, or takes it back"""
 
@@ -5425,9 +8156,34 @@ class Scroller:
         L.hd_text_set.argtypes = [i, vp, vp, vp]
         L.hd_text_draw.argtypes = [C.c_double, vp, i, i, i, i, i]
         L.hd_scroll_set.restype = L.hd_scroll_run.restype = L.hd_text_set.restype = None
+        self.motion = motion_bind(L)               # w78 (CZDJ_C_MOTION): one block for the deck motion
+        global HD_LATE                           # 0.8.82: late ticks wait for the next vsync (CZDJ_LATESYNC=0: old way)
+        if hasattr(L, "hd_latesync"):
+            L.hd_latesync.argtypes, L.hd_latesync.restype = [i], None
+            L.hd_late_count.restype = C.c_uint32
+            L.hd_latesync(int(os.environ.get("CZDJ_LATESYNC", "1") != "0"))
+            HD_LATE = L.hd_late_count
         self.tkeep = [None] * 4
+        # 0.8.63: one ctypes argument pair each, refilled in place: making them costs more than the C call
+        ci, cd = C.c_int32, C.c_double
+        self.aln = [[(ci * 8)(), (cd * 8)()] for _ in range(2)]      # lane()
+        self.lptr = [None, None]                   # w73a C_LANEPTR: lane()'s (refs, pointers) per deck
+        self.acl = [[(ci * 3)(), (cd * 8)()] for _ in range(2)]      # clock()
+        self.ajg = [[(ci * 9)(), (cd * 12)()] for _ in range(2)]     # jog()
+        self.apj = [[(ci * 8)(), (cd * 11)()] for _ in range(2)]     # pjog()
+        self.atx = [[(ci * 5)(), (cd * 3)()] for _ in range(4)]      # text()
+        self.apt = [[(ci * 5)(), (cd * 3)()] for _ in range(4)]      # ptext()
         self.out, self.keep = out, [None, None]
         self.stats = (C.c_uint32 * 2)()
+        # 0.8.49: a dialog's box the C threads keep out of, so they go on under a dialog (hd_version 13)
+        self.can_mask = getattr(L, "hd_mask_set", None) is not None and L.hd_version() >= 13 and \
+            os.environ.get("CZDJ_MASK", "1") != "0"
+        if self.can_mask:
+            L.hd_mask_set.argtypes = [i] * 8
+            L.hd_mask_set.restype = None
+            if MOTIONGIL:
+                L.hd_mask_set = _keep_gil_fn(L, "hd_mask_set")
+        self.mbox, self.mpaint = None, 0
         self.panel, self.pboxes, self.pview = panel, [None, None], None
         self.pscroll = False                     # the panel lanes really have a C thread
         run2 = getattr(L, "hd_scroll_run2", None)
@@ -5438,6 +8194,8 @@ class Scroller:
         # 0.3.108: the jog wheels have their own C thread (CZDJ_JOG60=0: drawn by Python as before)
         # 0.3.110: the same thread also draws the built-in panel's jogs and pixel-scrolled titles
         self.jkeep, self.jstats, self.jthread = [None, None], (C.c_uint32 * 4)(), None
+        self.jpa = [None, None]                 # 0.8.45: (pointer list, its C array) per deck
+        self.pjpa = [None, None]                # 0.8.48: the same for the panel jogs
         jrun = getattr(L, "hd_jog_run2", None)
         want = jrun is not None and os.environ.get("CZDJ_JOG60", "1") != "0"
         self.jogs = want and out is not None
@@ -5455,13 +8213,30 @@ class Scroller:
             L.hd_jog_draw.argtypes = [C.c_double, vp, i, i, i, i, i]
             L.hd_panel_draw.argtypes = [C.c_double, vp, i, i, i]
             L.hd_jog_set.restype = L.hd_pjog_set.restype = L.hd_ptext_set.restype = jrun.restype = None
+        # 0.8.64: one draw thread for the wave, the jogs and the panel (hd_version 15): the two threads woke
+        # on the same vsync and took turns on one frame. Off by default (board A/B: no fps gain, and single
+        # passes up to 150 ms); CZDJ_JOG_MERGE=1 turns it on, else the two threads run apart as before. Its stats are 8: the wave's two, the jogs' two, the panel's two, the longest pass
+        # in us and the passes past 16.67 ms; stats / jstats below are views of them, so CZDJ_STATS reads
+        # the same places.
+        mrun = getattr(L, "hd_merge_run2", None)
+        self.mstats, self.merged = None, False
+        if mrun is not None and run2 is not None and fd is not None and L.hd_version() >= 15 and \
+                os.environ.get("CZDJ_JOG_MERGE", "0") == "1" and (self.jogs or self.pjogs or self.ptitles):
+            self.merged = True
+            mrun.argtypes = [i, C.c_double, i, vp, i, i, i, i, i, vp, i, i, i, vp]
+            mrun.restype = None
+            self.mstats = (C.c_uint32 * 8)()
+            self.stats = (C.c_uint32 * 2).from_buffer(self.mstats)         # the wave's
+            self.jstats = (C.c_uint32 * 4).from_buffer(self.mstats, 8)     # the jogs' and the panel's
+        # 0.8.67: CZDJ_STAGGER=<jog ms>,<scroll ms>: the draw threads hold back from the sync edge (hd_version 17)
+        self.stagger = apply_stagger(L)
         if self.jogs or self.pjogs or self.ptitles:
             L.hd_jog_start()
-            if fd is not None or run:            # else: tests call hd_jog_draw / hd_panel_draw themselves
+            if (fd is not None or run) and not self.merged:   # else: tests call hd_jog_draw / hd_panel_draw
                 jfps = float(os.environ.get("CZDJ_JOG_FPS") or 60)
                 p = self.pj_pix
                 self.jthread = threading.Thread(
-                    target=jrun, name="jog", daemon=True,
+                    target=pinned_call(jrun, "jog", 3), name="jog", daemon=True,
                     args=(-1 if fd is None else fd, jfps, fb, stride, ox, oy, cw, chh,
                           None if p is None else p.ctypes.data, 0 if p is None else panel.s.stride // 2, W, H,
                           self.jstats))
@@ -5476,13 +8251,30 @@ class Scroller:
             L.hd_clock_set.restype = None
             L.hd_clock_draw.argtypes = [C.c_double, i, vp, i, i, i, i, i]
             L.hd_clock_draw.restype = i
+        # CZDJ_C_PCLOCK (hd_version 23): the built-in panel's four clock fields, formatted and stamped by
+        # the panel thread (the same thread as the panel jogs / titles: pj_pix is its view of the panel)
+        self.pckeep, self.pclast, self.apc = [None, None], [None, None], [(cd * 8)(), (cd * 8)()]
+        self.pclocks = bool(C_PCLOCK and self.pj_pix is not None and (self.pjogs or self.ptitles) and
+                            getattr(L, "hd_pclock_set", None) is not None and L.hd_version() >= 23 and
+                            os.environ.get("CZDJ_PCLOCK", "1") != "0")
+        if self.pclocks:
+            L.hd_pclock_set.argtypes = [i, i, i, vp, vp, vp]
+            L.hd_pclock_off.argtypes = [i]
+            L.hd_pclock_set.restype = L.hd_pclock_off.restype = None
         L.hd_scroll_start()
         self.thread = None
         if fd is not None:                       # None: tests call hd_scroll_draw themselves
             fps = float(os.environ.get("CZDJ_SCROLL_FPS") or 60)
-            if run2 is not None:
+            if self.merged:
                 self.pview = np.frombuffer(panel.s.mm, dtype=np.uint16)
-                self.thread = threading.Thread(target=run2, name="wave", daemon=True,
+                self.thread = threading.Thread(target=pinned_call(mrun, "wave", 3), name="draw", daemon=True,
+                                               args=(fd, fps, SCALE, fb, stride, ox, oy, cw, chh,
+                                                     self.pview.ctypes.data, panel.s.stride // 2, W, H,
+                                                     self.mstats))
+                self.pscroll = True
+            elif run2 is not None:
+                self.pview = np.frombuffer(panel.s.mm, dtype=np.uint16)
+                self.thread = threading.Thread(target=pinned_call(run2, "wave", 3), name="wave", daemon=True,
                                                args=(fd, fps, SCALE, fb, stride, ox, oy, cw, chh,
                                                      self.pview.ctypes.data, panel.s.stride // 2, W, H, self.stats))
                 self.pscroll = True
@@ -5502,12 +8294,23 @@ class Scroller:
                 self.own_panel()
                 self.panel.full_t = 0.0                          # one full panel frame without the lane
             return
-        ints, dbl = (C.c_int32 * 8)(*v), (C.c_double * 8)(*d)
-        arr, bg, cols, cue = refs
-        self.L.hd_scroll_set(k, SCALE, ints, dbl, arr.ctypes.data, bg.ctypes.data, cols.ctypes.data, cue.ctypes.data)
+        ints = _fill(self.aln[k][0], v)
+        dbl = None if d is None else _fill(self.aln[k][1], d)      # w78: None: C reads its block
+        if C_LANEPTR:                              # w73a: same refs tuple => same arrays => same pointers
+            pc = self.lptr[k]
+            if pc is not None and pc[0] is refs:
+                pa, pb, pcols, pcue = pc[1]
+            else:
+                arr, bg, cols, cue = refs
+                pa, pb, pcols, pcue = _ptr(arr), _ptr(bg), _ptr(cols), _ptr(cue)
+                self.lptr[k] = (refs, (pa, pb, pcols, pcue))
+            self.L.hd_scroll_set(k, SCALE, ints, dbl, pa, pb, pcols, pcue)
+        else:
+            arr, bg, cols, cue = refs
+            self.L.hd_scroll_set(k, SCALE, ints, dbl, _ptr(arr), _ptr(bg), _ptr(cols), _ptr(cue))
         box = ((v[0], v[3], v[1], v[3] + v[4]), refs)            # alive while C may read them
         self.keep[k] = box
-        if self.pscroll:
+        if self.pscroll and self.pboxes[k] != box[0]:
             self.pboxes[k] = box[0]
             self.own_panel()
 
@@ -5521,8 +8324,8 @@ class Scroller:
                 self.tkeep[k] = None
             return
         h, n = strip.shape
-        ints, dbl = (C.c_int32 * 5)(x, y, w, h, n), (C.c_double * 3)(t0, MARQ_HOLD, TEXT_PXS)
-        self.L.hd_text_set(k, ints, dbl, strip.ctypes.data)
+        ints, dbl = _fill(self.atx[k][0], (x, y, w, h, n)), _fill(self.atx[k][1], (t0, MARQ_HOLD, TEXT_PXS))
+        self.L.hd_text_set(k, ints, dbl, _ptr(strip))
         box = (x // SCALE, y // SCALE, -(-(x + w) // SCALE), -(-(y + h) // SCALE))
         self.tkeep[k] = (box, strip)             # alive while C may read it
 
@@ -5540,9 +8343,30 @@ class Scroller:
             return
         if old is None:
             self.out.sync()                      # a frame still being copied must not land on top
-        ints, dbl = (C.c_int32 * 3)(*v), (C.c_double * 8)(*d)
+        ints = _fill(self.acl[k][0], v)
+        dbl = None if d is None else _fill(self.acl[k][1], d)      # w78: None: C reads its block
         self.L.hd_clock_set(k, SCALE, ints, dbl, _ptr(bg), _ptr(tiles))
         self.ckeep[k] = ((v[0], v[1], v[0] + 100, v[1] + 18), refs)    # alive while C may read them
+
+    def pclock(self, k, x=None, y=None, nums=None, refs=None):
+        """CZDJ_C_PCLOCK: hand deck k's panel clock fields to the panel thread, or take the box back.
+        x, y: the 100 x 18 box's top-left low-res pixels; nums: hd_clock_set's eight doubles;
+        refs: (bg, tiles) from clock_assets_lo, kept alive while C may read them."""
+        if not self.pclocks:
+            return
+        old = self.pckeep[k]
+        if x is None:
+            if old is not None:
+                self.L.hd_pclock_off(k)
+                self.pclast[k] = None
+                self._panel_slot(self.pckeep, k, None)
+            return
+        key = (x, y, refs, nums)
+        if old is not None and self.pclast[k] == key:
+            return                            # the same pixels and numbers: C already has them
+        self.pclast[k] = key
+        self.L.hd_pclock_set(k, x, y, _ptr(refs[0]), _ptr(refs[1]), _fill(self.apc[k], nums))
+        self._panel_slot(self.pckeep, k, ((x, y, x + 100, y + 18), refs))
 
     def jog(self, k, v=None, d=None, ptrs=None, cols=None, box=None, refs=None):
         """0.3.108: hand a deck's jog wheel to the jog thread (JogHi.cargs), or take it back"""
@@ -5558,13 +8382,46 @@ class Scroller:
         elif old[0] != box:                      # 0.3.110: Twin <-> Classic: the old place goes back
             self.out.sync()
             self.out.redraw.append(old[0])
-        ints, dbl, pa = (C.c_int32 * 9)(*v), (C.c_double * 12)(*d), (C.c_uint64 * 25)(*ptrs)
+        pc = self.jpa[k]
+        if pc is not None and pc[0] is ptrs:     # 0.8.45: the same pointers (cargs' cache): the same C array
+            pa = pc[1]
+        else:
+            pa = (C.c_uint64 * 25)(*ptrs)
+            self.jpa[k] = (ptrs, pa)
+        ints = _fill(self.ajg[k][0], v)
+        dbl = None if d is None else _fill(self.ajg[k][1], d)      # w78: None: C reads its block
         self.L.hd_jog_set(k, ints, dbl, pa, cols)
         self.jkeep[k] = (box, refs)              # alive while C may read them
 
     def own_panel(self):
         """0.3.110: the panel boxes the C threads write (lanes, jogs, titles): Python leaves them alone"""
-        self.panel.owned = tuple([b for b in self.pboxes if b] + [k[0] for k in self.pjkeep + self.ptkeep if k])
+        owned = [b for b in self.pboxes if b] + \
+                [k[0] for k in self.pjkeep + self.ptkeep + self.pckeep if k]
+        if owned and self.mbox is not None:
+            owned = rect_cut(owned, [self.mbox])            # 0.8.49: a dialog over them is Python's
+        self.panel.owned = tuple(owned)
+
+    def mask(self, box):
+        """0.8.49: a dialog's low-res box (x0, y0, x1, y1) the C threads keep out of, or None. For three
+        frames after a change the box is composed again, in case a thread's write was on its way."""
+        if not self.can_mask:
+            return
+        if box != self.mbox:
+            self.mbox, self.mpaint = box, 3
+            if box is None:
+                self.L.hd_mask_set(0, 0, 0, 0, 0, 0, 0, 0)
+            else:
+                x0, y0, x1, y1 = box
+                self.L.hd_mask_set(x0 * SCALE, y0 * SCALE, x1 * SCALE, y1 * SCALE, x0, y0, x1, y1)
+            if self.panel is not None and getattr(self.panel, "L", None) is not None:
+                self.own_panel()
+        if self.mpaint:
+            self.mpaint -= 1
+            if box is not None:
+                if self.out is not None:
+                    self.out.redraw.append(box)
+                if self.panel is not None:
+                    self.panel.full_t = 0.0
 
     def _panel_slot(self, keep, k, new):
         """a panel box was taken (new), moved or given back (None)"""
@@ -5581,7 +8438,14 @@ class Scroller:
                 self.L.hd_pjog_set(k, None, None, None)
                 self._panel_slot(self.pjkeep, k, None)
             return
-        ints, dbl, pa = (C.c_int32 * 8)(*v), (C.c_double * 11)(*d), (C.c_uint64 * 192)(*ptrs)
+        pc = self.pjpa[k]
+        if pc is not None and pc[0] is ptrs:     # 0.8.48: the same pointers (pjog_args' cache): the same C array
+            pa = pc[1]
+        else:
+            pa = (C.c_uint64 * 192)(*ptrs)
+            self.pjpa[k] = (ptrs, pa)
+        ints = _fill(self.apj[k][0], v)
+        dbl = None if d is None else _fill(self.apj[k][1], d)      # w78: None: C reads its block
         self.L.hd_pjog_set(k, ints, dbl, pa)
         self._panel_slot(self.pjkeep, k, (box, refs))            # alive while C may read them
 
@@ -5593,8 +8457,8 @@ class Scroller:
                 self._panel_slot(self.ptkeep, k, None)
             return
         h, n = strip.shape
-        ints, dbl = (C.c_int32 * 5)(x, y, w, h, n), (C.c_double * 3)(t0, MARQ_HOLD, PANEL_PXS)
-        self.L.hd_ptext_set(k, ints, dbl, strip.ctypes.data)
+        ints, dbl = _fill(self.apt[k][0], (x, y, w, h, n)), _fill(self.apt[k][1], (t0, MARQ_HOLD, PANEL_PXS))
+        self.L.hd_ptext_set(k, ints, dbl, _ptr(strip))
         self._panel_slot(self.ptkeep, k, ((x, y, x + w, y + h), strip))
 
     def stop(self):
@@ -5614,6 +8478,7 @@ class Scroller:
             self.lane(k)
         for k in (0, 1):
             self.pjog(k)
+            self.pclock(k)
         for k in range(4):
             self.text(k)
             self.ptext(k)
@@ -5656,6 +8521,38 @@ class HdmiScreen:
         self.cw, self.ch = min(W * SCALE, self.w), min(H * SCALE, self.h)
         self.ox, self.oy = (self.w - self.cw) // 2, (self.h - self.ch) // 2
         self.out = NativeOut()
+        # CZDJ_HDDRM=1 (default off): try the DRM plane before any thread starts; on any failure
+        # hd_drm_open has touched nothing and the fbdev path below runs exactly as before.
+        self.drm = False
+        self.mirror = False                       # recording: keep /dev/fb0 mirrored for fbenc
+        # CZDJ_HDDRM=2: one dumb buffer on the plane, never flipped; it stands in for /dev/fb0 (the same
+        # w x h layout), so every draw path runs as on fbdev but the kernel's fbdev copy is gone.
+        self.drm1 = False
+        self.pstride = self.stride // 2
+        mode = os.environ.get("CZDJ_HDDRM", "0")
+        if mode == "2" and self.out.drm_single is None:
+            mode = "0"
+        if mode in ("1", "2") and self.out.drm_open is not None:
+            try:
+                self.drm = bool(self.out.drm_open(self.w, self.h))
+            except Exception as exc:
+                print(f"CZDJ_HDDRM: hd_drm_open failed: {exc!r}", file=sys.stderr, flush=True)
+            if self.drm and mode == "2":
+                st = C.c_int(0)
+                fp = self.out.drm_front_fn(C.byref(st)) if self.out.drm_single() else None
+                if fp and st.value >= self.w:
+                    self.drm, self.drm1 = False, True
+                    self.pstride = st.value
+                    self.dbarr = np.ctypeslib.as_array((C.c_uint16 * (self.h * st.value)).from_address(fp))
+                    self.dbarr[:] = 0
+                else:
+                    self.out.drm_close()
+                    self.drm = False
+            if self.drm:
+                self.out.drm = True
+            elif not self.drm1:
+                print("CZDJ_HDDRM: no DRM plane, staying on fbdev", file=sys.stderr, flush=True)
+        self.fbpix = _ptr(self.dbarr) if self.drm1 else _ptr(self.fbarr)   # 0.8.63: its address, made once
         self.last = None
         self._panel_warned = False
         # Keep the built-in 320x170 panel live. Absent on PC tests.
@@ -5673,19 +8570,57 @@ class HdmiScreen:
             except (OSError, AttributeError) as exc:
                 print(f"no waveform scroller: {exc!r}", file=sys.stderr, flush=True)
 
+    def _front_arr(self):
+        """CZDJ_HDDRM: the buffer on the glass as an (h, stride) uint16 view, or None (fbdev as before)"""
+        if self.drm1:
+            return self.dbarr.reshape(self.h, self.pstride)
+        if not self.drm or self.out.drm_front_fn is None:
+            return None
+        st = C.c_int(0)
+        fp = self.out.drm_front_fn(C.byref(st))
+        if not fp or st.value <= 0:
+            return None
+        return np.ctypeslib.as_array((C.c_uint16 * (self.h * st.value)).from_address(fp)).reshape(self.h, st.value)
+
     def save(self, name):
         d = os.environ.get("CZDJ_SHOTDIR")
         if d and self.fbarr is not None:
             self.out.sync()
+            if self.drm and self.out.drm_sync_fn is not None:
+                self.out.drm_sync_fn()            # let a pending flip land before reading the front
             os.makedirs(d, exist_ok=True)
-            v = self.fbarr.reshape(self.h, self.stride // 2)[self.oy:self.oy + self.ch, self.ox:self.ox + self.cw]
+            arr = self._front_arr()
+            if arr is not None:
+                v = arr[self.oy:self.oy + self.ch, self.ox:self.ox + self.cw]
+            else:
+                v = self.fbarr.reshape(self.h, self.stride // 2)[self.oy:self.oy + self.ch, self.ox:self.ox + self.cw]
             Image.fromarray(rgb565_to_rgb(v)).save(os.path.join(d, name + ".png"))
 
     def show(self, fr):
+        lp = LP_INST
+        if lp is not None:
+            lt = time.perf_counter()
         self.last = fr
         dd = FastDraw.dirty
         rects = dd.rects if dd is not None and dd.fr is fr else None
-        self.out.render(fr, self.fbarr.ctypes.data, self.stride // 2, self.ox, self.oy, self.cw, self.ch)
+        self.out.render(fr, self.fbpix, self.pstride, self.ox, self.oy, self.cw, self.ch)
+        if self.drm1 and self.mirror and self.fbarr is not None:
+            self.out.sync()                     # fbenc films /dev/fb0: only while recording, copy it back
+            dst = self.fbarr.reshape(self.h, self.stride // 2)
+            dst[self.oy:self.oy + self.ch, self.ox:self.ox + self.cw] = \
+                self.dbarr.reshape(self.h, self.pstride)[self.oy:self.oy + self.ch, self.ox:self.ox + self.cw]
+        if self.drm:
+            self.out.drm_finish(self.ox, self.oy, self.cw, self.ch)
+            if self.mirror and self.fbarr is not None:
+                # fbenc films /dev/fb0: only while recording, copy the glass back into it
+                arr = self._front_arr()
+                if arr is not None:
+                    dst = self.fbarr.reshape(self.h, self.stride // 2)
+                    dst[self.oy:self.oy + self.ch, self.ox:self.ox + self.cw] = \
+                        arr[self.oy:self.oy + self.ch, self.ox:self.ox + self.cw]
+        if lp is not None:
+            ln = time.perf_counter()
+            lp.add(LP_HDMI, (ln - lt) * 1000.0)
         if self.panel is not None:                 # the built-in panel: low-res original
             try:
                 self.panel.show(fr, rects)
@@ -5705,6 +8640,8 @@ class HdmiScreen:
                         self._panel_warned = True
                         print(f"HdmiScreen: panel write failed: {exc!r}; reopen failed: {exc2!r}",
                               file=sys.stderr, flush=True)
+        if lp is not None:
+            lp.add(LP_PANEL, (time.perf_counter() - ln) * 1000.0)
 
     def close(self):
         # On quit the HDMI output must not keep our last frame when the mirror
@@ -5712,6 +8649,16 @@ class HdmiScreen:
         if self.scroll is not None and not self.scroll.stop():
             return                          # it still writes the mapping: left for the exit
         self.out.stop()
+        if self.drm or self.drm1:           # draw threads are stopped: release the plane + master
+            try:
+                if self.out.drm_close is not None:
+                    self.out.drm_close()
+            except Exception:
+                pass
+            self.drm = self.drm1 = False
+            self.out.drm = False
+            self.fbpix = _ptr(self.fbarr)
+            self.dbarr = None
         try:
             self.mm[:] = bytes(self.stride * self.h)
         except (OSError, ValueError):
@@ -5722,6 +8669,7 @@ class HdmiScreen:
             except OSError:
                 pass
         self.fbarr = None                   # numpy view exports the mmap; drop it before close
+        self.fbpix = None
         try:
             self.mm.close()
         except BufferError:                 # a stray view is still alive: the OS frees it at exit
@@ -6007,7 +8955,10 @@ class ScriptKeys:
         while self.ev and self.ev[0][0] <= now:
             t, k, v = self.ev.pop(0)
             if k == "shot":
-                self.screen.save(v)
+                try:
+                    self.screen.save(v)
+                except (OSError, ValueError) as e:     # 0.8.89 store: a full card must not end a test run
+                    print(f"[shot] {v}: {e}", flush=True)
             elif k == "say":
                 app = getattr(self, "app", None)
                 print(f"[{now:6.2f}] {v}  {app.debug() if app else ''}", flush=True)
@@ -6069,7 +9020,7 @@ DTAP = 0.35                            # double-tap window (EQ kill, filter cent
 RB_CUE_MODES = R.MODES                       # ("memory", "hotA", "both")
 RB_CUE_LABELS = {"memory": "MEMORY", "hotA": "HOT A", "both": "BOTH"}
 RB_PRIORITIES = ("local", "rb")
-RB_PRIORITY_LABELS = {"local": "Local", "rb": "RB"}
+RB_PRIORITY_LABELS = {"local": "Local", "rb": "Rekordbox"}
 # 0.8.14: one row per thing: Record mix/video live in Recording, the key pages in Keys
 MENU = ["Resume", "Recording", "Analyse all", "Mixing", "Headphones", "Controller", "Sound",
         "Performance", "Outputs", "Bluetooth", "Display", "Network", "Keys", "Quit"]
@@ -6232,10 +9183,21 @@ def bt_cards(text):
 AUDIO_ITEMS = ("Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Safe buffer")
 # the main menu's groups, each a menu of its own
 POPUP_KINDS = ("general", "loop", "sync", "tempo", "cue", "fx", "record", "bluetooth",
-               "usb", "network", "library", "hdmi", "mix", "analysis", "cpu")
+               "usb", "network", "library", "hdmi", "mix", "analysis", "cpu", "warnings")
 POPUP_ALIASES = {"bt": "bluetooth", "wifi": "network", "lan": "network", "track": "library",
                  "analysing": "analysis", "analysed": "analysis", "recording": "record",
-                 "phones": "cue", "speaker": "hdmi"}
+                 "phones": "cue", "speaker": "hdmi",
+                 # 0.8.72: the status messages' first words too, so each has a switch
+                 "rec": "record", "video": "record", "saved": "record", "saving": "record",
+                 "renamed": "record", "codec": "bluetooth", "bluetooth": "bluetooth", "bluealsa": "bluetooth",
+                 "loading": "library", "copying": "library", "nas": "library", "rekordbox": "library",
+                 "rb": "library", "sorted": "library", "view": "library", "local": "library",
+                 "ticks": "library", "reloaded": "library", "opening": "usb", "controller": "usb",
+                 "ddj-sb2": "usb", "lead": "fx", "deck": "mix", "master": "mix", "audio": "hdmi"}
+# 0.8.72: warnings, errors and "press again" prompts: one switch of their own, on unless switched off
+WARN_RE = re.compile(r"\b(again|error|errors|fail|failed|cannot|could not|can't|not allowed|fault|busy|"
+                     r"unsafe|nearly full|no|not|first|still|already|skipped|needs|restart|off while)\b|:$",
+                     re.I)
 
 
 def popup_kind(msg):
@@ -6245,28 +9207,133 @@ def popup_kind(msg):
     return w if w in POPUP_KINDS else "general"
 
 
+def toast_kind(msg):
+    """0.8.72: a status message's switch: warnings by their words, the rest by the first word"""
+    return "warnings" if msg and WARN_RE.search(msg) else popup_kind(msg)
+
+
 GROUPS = {
-    "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "Pitch step", "RB cue source", "RB cue priority", "Auto mix",
-               "Back"],
+    "Mixing": ["Gain A", "Gain B", "Quantize", "Tempo range", "Pitch step",
+               "Rekordbox cue source", "Rekordbox cue priority", "Auto mix", "Back"],
     "Headphones": ["Phones cue", "Phones volume", "Split cue", "Back"],
     "Controller": ["Controller sound", "Controller device", "Set up controller", "Test controller",   # 0.3.190
                    "Edit mapping", "FX button 1", "FX button 2", "FX button 3", "Back"],   # 0.3.183
     "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Back"],
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
-                    "Real-time", "Dropouts", "Back"],
-    "Outputs": ["Audio outputs", "HDMI output", "Fix BT audio", "Reset devices", "Back"],
+                    "Real-time", "Dropouts", "Update check", "Back"],   # 0.8.91: Update check
+    "Outputs": ["Audio outputs", "HDMI output", "Fix BT audio", "Reset devices", "Remove sound settings", "Back"],   # 0.8.89 store
     "Bluetooth": ["Bluetooth audio", "BT volume", "BT codec", "BT buffer", "Internal BT", "USB BT",
-                  "Fix BT audio", "Reset devices", "Back"],
+                  "Fix BT audio", "Reset devices", "Remove sound settings", "Back"],   # 0.8.89 store
     "Display": ["Colours", "Artist colour", "Track colour", "CDJ colour", "Waveform colours",
-                "Pop ups", "Pop up types", "Back"],
+                "Playhead", "Pop ups", "Pop up types", "Beat lights", "Back"],   # 0.8.84 ph: Playhead row
     "Keys": ["Remap keys", "Keys help", "Back"],
     "Pop up types": ["All", *POPUP_KINDS, "Back"],
-    "Recording": ["Start recording", "End recording", "Record type", "Record start", "Record end", "Back"],
+    "Recording": ["Start recording", "End recording", "Record type", "Record start", "Record end", "Record format", "Back"],
 }
 
 
 if os.path.exists(os.environ.get("CZDJ_SMBD", "/usr/sbin/smbd")):     # a device that shares files
     GROUPS["Performance"].insert(GROUPS["Performance"].index("Dropouts"), "File server")
+
+
+# one short footer help line for each menu item (all GROUPS items and the main menu)
+MENU_HELP = {
+    "Resume": "Back to the mix screen",
+    "Recording": "Start, stop, type, format",
+    "Analyse all": "enter: analyse all tracks; waits while decks play",
+    "Mixing": "Gain, quantize, tempo, auto mix",
+    "Headphones": "Phones cue, volume, split cue",
+    "Controller": "Sound, device, setup, test, mapping, FX buttons",
+    "Sound": "Speaker, equaliser, compressor",
+    "Performance": "Buffer, radios, real-time, dropouts",
+    "Outputs": "Audio outputs, HDMI output, repairs",
+    "Bluetooth": "Speaker, volume, codec, buffer, adaptor",
+    "Display": "Colours, waveform, pop ups, beat lights",
+    "Network": "NAS: host, user, password, share",
+    "Keys": "Remap keys, key help pages",
+    "Quit": "Close ZeroJ",
+    "Gain A": "Deck A gain in 0.5 dB steps",
+    "Gain B": "Deck B gain in 0.5 dB steps",
+    "Quantize": "Snap cues and loops to the beat",
+    "Tempo range": "Pitch range: 6, 10, 16 or 100%",
+    "Pitch step": "Tempo change per tap: 0.02, 0.05 or 0.1%",
+    "Rekordbox cue source": "Cue from Rekordbox: memory, hot A or both",
+    "Rekordbox cue priority": "Use the Rekordbox cue or the local one",
+    "Auto mix": "Presets for the space key auto mix",
+    "Phones cue": "What the headphones listen to",
+    "Phones volume": "Headphone output level",
+    "Split cue": "Master left, cue right in the headphones",
+    "Controller sound": "Auto: switch when plugged in; manual: pick",
+    "Controller device": "Which controller when several are plugged",
+    "Set up controller": "enter: learn each control, one by one",
+    "Test controller": "enter: see what each control sends",
+    "Edit mapping": "enter: learn one again, clear, invert",
+    "FX button 1": "Effect for controller button 1",
+    "FX button 2": "Effect for controller button 2",
+    "FX button 3": "Effect for controller button 3",
+    "Speaker": "Tone for the built-in speaker",
+    "Equaliser": "20-band EQ on the master",
+    "Compressor": "Compressor on the master",
+    "Threshold": "Compressor level where it starts",
+    "Ratio": "Compressor amount",
+    "Attack": "How fast the compressor starts",
+    "Release": "How fast the compressor lets go",
+    "Make-up": "Make-up gain after the compressor",
+    "Safe buffer": "Bigger buffer rides out longer stalls",
+    "LAN while DJ": "Switch LAN off while ZeroJ runs",
+    "Wi-Fi while DJ": "Switch Wi-Fi off while ZeroJ runs",
+    "Bluetooth while DJ": "Switch Bluetooth off while ZeroJ runs",
+    "File server": "Share the library on the network",
+    "Real-time": "Sound thread priority",
+    "Dropouts": "Sound dropouts since start",
+    "Audio outputs": "Choose master and phones outputs",
+    "HDMI output": "Mirror or sharp 1080 on HDMI",
+    "Fix BT audio": "Restarts Bluetooth audio and sound",   # 0.8.83 ux: no jargon
+    "Reset devices": "enter: reset devices; asks first",
+    "Remove sound settings": "Undo ZeroJ's sound settings before uninstalling",   # 0.8.89 store
+    "Bluetooth audio": "Turn Bluetooth audio on or off",
+    "BT volume": "Speaker volume",
+    "BT codec": "Audio codec for the Bluetooth speaker",
+    "BT buffer": "Latency for Bluetooth audio",
+    "Internal BT": "Internal Bluetooth on/off (off stays off)",
+    "USB BT": "USB Bluetooth on/off (off stays off)",
+    "Colours": "Colour scheme for the mix screen",
+    "Artist colour": "Artist name colour",
+    "Track colour": "Track title colour",
+    "CDJ colour": "Deck and CDJ colour",
+    "Waveform colours": "Waveform colour set",
+    "Playhead": "Below 50% moves left, above moves right",   # 0.8.84 ph
+    "Pop ups": "Turn pop ups on or off",
+    "Pop up types": "Choose which messages pop up",
+    "Beat lights": "Key LEDs follow the beat",
+    "Update check": "Once a day, look for a newer ZeroJ in the AppStore",   # 0.8.91
+    "Remap keys": "enter: choose a key action to change",
+    "Keys help": "enter: the key help pages",
+    "All": "Turn every pop up type on or off",
+    "general": "General messages",
+    "loop": "Loop messages",
+    "sync": "Sync messages",
+    "tempo": "Tempo messages",
+    "cue": "Headphone cue messages",
+    "fx": "Effect messages",
+    "record": "Recording and saved files",
+    "bluetooth": "Bluetooth messages",
+    "usb": "USB drive messages",
+    "network": "Network and NAS messages",
+    "library": "Library messages",
+    "hdmi": "HDMI messages",
+    "mix": "Mix screen messages",
+    "analysis": "Analysis messages",
+    "cpu": "CPU and performance messages",
+    "warnings": "Warnings and errors",
+    "Start recording": "Start a video or mix recording",
+    "End recording": "Stop and save, or cancel a wait",
+    "Record type": "Video, or mix only",
+    "Record start": "Immediately, on play or 10/15/30 s",
+    "Record end": "Shift+R, or auto at the last track end",
+    "Record format": "WAV, or MP3 320k made while recording",
+    "Back": "Return to the menu above",
+}
 
 
 def menu_group(menu):
@@ -6401,8 +9468,21 @@ FXB_DEF = (1, 5, 9)                             # 0.3.184: JET, CRUSH, ALIEN   #
 FX_ON = False                            # 0.3.139: effects parked: no keys, no help; the code stays
 FX_SEL = {"5": 0, "6": 1}               # with Shift: the next effect on deck A / B
 FX_COL = (255, 90, 200)
-HELP_KEYS, HELP_TEXT = 13, 37          # 0.3.104: dot cells of the key and the text column
+HELP_KEYS, HELP_TEXT = 15, 35          # 0.3.104: dot cells of the key and the text column
 HELP = [
+    ("QUICK START", [                           # 0.8.90 store: the first page
+        ("TAB", "Library / back to the decks"),
+        ("F / X", "Pick a track"),
+        ("Z / C", "Load it to deck A / B"),
+        ("W / O", "Play / pause deck A / B"),
+        ("E / I", "Sync to the other deck"),
+        ("V / B", "Crossfader left / right (hold)"),
+        ("Shift+R", "Start / end recording"),
+        ("ESC", "Menu; Quit is at the bottom"),
+        ("Music", "~/djmusic, USB drive or NAS"),
+        ("Recordings", "~/djmix"),
+        ("Logs", "~/.cache/czdj/crash.log"),
+        ("", "and dropouts.log")]),
     ("DECKS  A / B", [
         ("Q / P", "Cue: playing: back to the cue"),
         ("", "Paused: set the cue here"),
@@ -6417,7 +9497,7 @@ HELP = [
     ("NUDGE, SEARCH", [
         ("Z X / N M", "Playing: hold to nudge (bend)"),
         ("", "Paused: tap 1/32 beat, hold search"),
-        ("SHIFT+Z X", "Playing: wind, deck A (N M: B)"),
+        ("Shift+Z X", "Playing: wind, deck A (N M: B)"),
         ("ALT", "Waveform zoom")]),
     ("MIXER", [
         ("D F G / H J K", "EQ low, mid, high: tap to select"),
@@ -6431,65 +9511,71 @@ HELP = [
     ("CROSSFADER, PHONES", [
         ("V / B", "Crossfader left / right (hold)"),
         ("C", "Crossfader to the centre"),
-        ("SHIFT+V / B", "Crossfader full to deck A / B"),
+        ("Shift+V / B", "Crossfader full to deck A / B"),
         ("SPACE", "Auto mix to the other deck"),
         ("", "SPACE again: stop it"),
-        ("SHIFT+1-4", "Hot cue A-D, deck A"),
-        ("SHIFT+7-0", "Hot cue A-D, deck B"),
+        ("Shift+1-4", "Hot cue A-D, deck A"),
+        ("Shift+7-0", "Hot cue A-D, deck B"),
         ("", "Empty: set it. Set: tap to jump"),
         ("", "Hold 2 s: clear it, no jump"),
         ("1 / 2", "Phones cue: deck A / B"),
         ("3", "Phones cue: master"),
-        ("4", "Phones volume: tap, then DEL / 0"), ("CTRL", "BT volume: tap, then DEL / 0")]),
+        ("4", "Phones volume: tap, DEL / 0"), ("CTRL", "BT volume: tap, DEL / 0")]),
     ("LIBRARY", [
         ("TAB", "Library / back to the decks"),
         ("F / X", "Select, hold to scroll fast"),
         ("R / V", "Page up / down"),
-        ("OK", "Open a folder, load to a free deck"),
+        ("ENTER", "Open a folder, load to a free deck"),   # 0.8.83 ux: enter convention
         ("Z / C", "Load to deck A / B"),
         ("B", "View: folder/artist/BPM/date/title"),
-        ("SHIFT+B", "Sort by BPM / name"),
+        ("Shift+B", "Sort by BPM / name"),
         ("A", "Analyse the tracks shown"),
-        ("ESC", "Up a folder; at the top: the decks"),
+        ("ESC", "Up a folder; at the top: decks"),
         ("SPACE", "USB/NAS: tick a file or folder"),
-        ("S", "Copy ticked to the card; again: stop"),
-        ("SHIFT+SPACE", "Clear all ticks"),
+        ("S", "Copy ticked to the card; stop"),
+        ("Shift+Space", "Clear all ticks"),
         ("USB", "Rekordbox drives open at Contents")]),
     ("RECORDING", [
         ("Start recording", "Video or mix only (Record type)"),
         ("End recording", "Stop and save; cancels a wait"),
-        ("SHIFT+R", "Mix screen: start / end recording"),
-        ("Record start", "Now, on play, or after 10-30 s"),
-        ("Record end", "Shift+R, or auto at the last track end"),
-        ("N", "After a save: rename   OK: close"),
+        ("Shift+R", "Mix screen: start / end recording"),
+        ("Record start", "Immediately, on play or 10/15/30 s"),
+        ("Record end", "Shift+R, or auto at last track end"),
+        ("Record format", "WAV, or MP3 320k as it records"),
+        # 0.8.83 ux: dead MIX SAVED dialog help line removed
         ("Recordings", "Library folder of the saved mixes"),
         ("N", "There: rename the mix"),
         ("Z / C", "There: load the WAV to a deck")]),
-    ("MENU  (ESC)", [
+    ("MENU  (esc)", [
         ("F / X", "Choose"),
         ("Z / C", "Change a value"),
-        ("OK", "Open, start, stop"),
-        ("ESC", "Back, close"),
+        ("enter", "Open, start, stop"),
+        ("esc", "Back, close"),
         ("Analyse all", "Every track, waits while decks play"),
+        ("Recording", "Start, stop, type, format"),
+        ("Resume", "Back to the decks"),
         ("Mixing", "Gain, quantize, tempo, auto mix"),
         ("Headphones", "Phones cue, volume, split cue"),
-        ("Controller", "Sound, device, set up, test, mapping, FX buttons"),
-        ("Sound", "Speaker tone, EQ presets, compressor"),
+        ("Controller", "Sound, device, setup, test, mapping"),
+        ("Sound", "Speaker, EQ presets, compressor"),
         ("Performance", "Buffer, radios, dropouts"),
-        ("Outputs", "Audio outputs and their adaptors, HDMI output"),
-        ("", "Fix BT audio: BlueALSA, unblock, restart"),
-        ("", "Reset devices: restart Bluetooth, asks"),
-        ("Bluetooth", "Speaker, volume, codec, buffer, adaptor"),
-        ("Display", "Colours (artist, track, CDJ), waves, pop ups"),
+        ("Outputs", "Audio outputs, HDMI output"),
+        ("", "Fix BT audio: restart sound"),   # 0.8.83 ux: no jargon
+        ("", "Reset devices: restart Bluetooth"),
+        ("", "Remove sound settings: undo them"),   # 0.8.89 store
+        ("Bluetooth", "Speaker, codec, buffer, adaptor"),
+        ("Display", "Colours, waves, pop ups"),
         ("Keys", "Remap keys, the key help pages"),
         ("Network", "NAS: find, user, password, share")]),
     ("USB DRIVES", [
         ("Refused?", "some systems let only an"),
-        ("", "administrator mount drives"),
-        ("Once", "open the drive: the message shows"),
-        ("", "what to type in a terminal"),
-        ("Always", "one-time rule: see README.md in"),
-        ("", "the cz-dj folder in usr/lib"),
+        ("", "administrator mount a drive"),
+        ("Once", "open the drive: a dialog shows"),
+        ("", "the command, or type in terminal:"),
+        ("", "sudo mount -o ro /dev/sda1 /mnt"),
+        ("", "(sda1 is the drive shown)"),
+        ("Always", "ask an admin for a permanent"),
+        ("", "rule, or use Once each time"),
         ("Unplug", "any time: nothing is written")]),
 ]
 
@@ -6518,9 +9604,8 @@ RELEASES = ("0.6.26", "0.6.27", "0.6.42", "0.8.3", "0.8.16", "0.8.17", "0.8.18",
 
 
 def splash_versions():
-    """0.8.26: the splash counts up through the real releases to this one"""
-    key = lambda v: tuple(int(x) for x in v.split("."))
-    return [v for v in RELEASES if key(v) < key(VERSION)] + [VERSION]
+    """0.8.26: the splash counted up through the real releases; 0.8.70: it shows this version only"""
+    return [VERSION]
 
 
 def splash_version(progress):
@@ -6731,7 +9816,7 @@ class Ctl:
 
     def sound(self):
         """0.3.190: menu Controller sound"""
-        v = self.app.cfg.get("ctl_sound", "auto") if CTL_AUDIO else "off"
+        v = _cfg_str(self.app.cfg, "ctl_sound", "auto") if CTL_AUDIO else "off"
         return v if v in CL_SOUND else "auto"
 
     def sound_set(self, v):
@@ -6744,7 +9829,7 @@ class Ctl:
         self.lled = {}
         if not self.card:
             return
-        p = (self.app.cfg.get("ctl_prof") or {}).get(self.card[1])
+        p = _cfg_dict(self.app.cfg, "ctl_prof").get(self.card[1])
         if not isinstance(p, dict) or not p:
             return
         self.lprof = {k: list(v) for k, v in p.items() if k in CL_BY_ID and isinstance(v, list) and len(v) == 4}
@@ -6763,8 +9848,8 @@ class Ctl:
         if now < self.next_scan:
             return
         self.next_scan = now + 1.0
-        c = None if self.off else ctl_card(tuple((self.app.cfg.get("ctl_prof") or {}).keys()),
-                                          self.app.cfg.get("ctl_card") or "")
+        c = None if self.off else ctl_card(tuple(_cfg_dict(self.app.cfg, "ctl_prof").keys()),
+                                          _cfg_str(self.app.cfg, "ctl_card", ""))
         if c and self.fd >= 0 and c != self.card:
             self.close_midi()                     # another controller came first
         if c and self.fd < 0:
@@ -6780,7 +9865,7 @@ class Ctl:
             if self.ddj:
                 self.send(0x9B, 0x09, 0x7F)      # ask for every knob and fader position
             known = self.ddj or self.lmap is not None
-            self.app.toast(f"{self.cname} connected" + ("" if known else ": menu Controller > Set up controller"),
+            self.app.toast((self.cname + " connected") if known else (self.cname + ": set up in menu"),
                            2.0 if known else 4.0)
         elif not c and self.fd >= 0:
             self.close_midi()
@@ -6968,9 +10053,9 @@ class Ctl:
             self.led_t = now
             self.lights()
 
-    def pop(self, text, secs=0.8):
+    def pop(self, text, secs=None, kind=None):
         if time.monotonic() >= self.quiet:
-            self.app.pop(text, secs)
+            self.app.pop(text, secs, kind=kind)
 
     def handle(self, now, st, d1, d2):
         """0.3.190: setting up or testing: to that page only; a learned map first; else the DDJ-SB2's own"""
@@ -7024,6 +10109,7 @@ class Ctl:
 
     def ddj_handle(self, now, st, d1, d2):
         app, kind, ch = self.app, st & 0xF0, st & 0x0F
+        app.in_src = "ctl"
         if kind == 0x80:
             kind, d2 = 0x90, 0
         if kind == 0x90:
@@ -7098,7 +10184,7 @@ class Ctl:
                 app.toggle_cue_deck(di)
         elif n in CTL_PAD_MODES:
             m = CTL_PAD_MODES[n]
-            self.pop(f"Pads {d.name}: {m}" + (" (not in ZeroJ)" if m == "SAMPLER" else ""), 1.0)
+            self.pop(f"Pads {d.name}: {m}" + (" not in ZeroJ" if m == "SAMPLER" else ""))   # 0.8.83 ux: <=29 chars
 
     def mid_button(self, n, on=True):
         app = self.app
@@ -7116,13 +10202,13 @@ class Ctl:
             elif app.mode == "lib":
                 app.go_up() if shift else app.lib_key("enter")
             elif app.mode == "mix":
-                app.mode = "lib"
+                app.set_mode("lib")
                 app.list_dir()
         elif n in (0x46, 0x47) and on:              # LOAD A / B
             if app.mode == "lib":
                 app.lib_key("z" if n == 0x46 else "c")
             else:
-                self.pop("Turn BROWSE to pick a track", 1.2)
+                self.pop("Turn BROWSE to pick a track", kind="refuse")
 
     def fx_button(self, di, kind, on=True):
         """0.3.182: FX1 / FX2 button 1-3 on deck A / B (0.3.183: the effect set in menu FX buttons); the one that is on: off
@@ -7146,12 +10232,12 @@ class Ctl:
         held[kind] = (d.c.fx, d.c.fx_p_on)
         kind = app.fx_buttons[kind - 1]
         if not d.loaded:
-            self.pop(f"Deck {d.name}: load a track first", 1.0)
+            self.pop(f"Deck {d.name}: load a track first")
             return
         d.c.fx = 0 if d.c.fx == kind else kind
         d.c.fx_p_on = 0                         # 0.3.185: a new effect starts at its own control's default
         app.fx_last = di
-        self.pop(f"Effect {d.name}: {FX_NAMES[d.c.fx] or 'off'}", 1.0)
+        self.pop(f"Effect {d.name}: {FX_NAMES[d.c.fx] or 'off'}")
 
     def fx_knob(self, di, v, shift=False):
         """0.3.182: the FX knob: the effect's volume from the bottom up (0.3.185); with SHIFT its own control"""
@@ -7165,7 +10251,7 @@ class Ctl:
         if not d.c.fx_k_on:
             d.c.fx_k, d.c.fx_k_on = 1.0, 1      # the volume knob not reported yet: full
         if d.c.fx:
-            self.pop(f"{FX_NAMES[d.c.fx]} {d.name}: {FX_CTRL[d.c.fx]} {round(v * 100)}%", 0.8)
+            self.pop(f"{FX_NAMES[d.c.fx]} {d.name}: {FX_CTRL[d.c.fx]} {round(v * 100)}%")
 
     def browse(self, delta):
         app = self.app
@@ -7179,7 +10265,7 @@ class Ctl:
                 app.fxpick_key("down" if delta > 0 else "up", min(abs(delta), 8))
             return
         if app.mode == "mix":
-            app.mode = "lib"
+            app.set_mode("lib")
             app.list_dir()
             return
         if app.mode != "lib" or not delta:
@@ -7203,14 +10289,14 @@ class Ctl:
             else:
                 app.loop_size(d, -1 if j == 1 else 1)
         else:
-            self.pop("Sampler pads: not in ZeroJ", 1.0)
+            self.pop("Sampler pads: not in ZeroJ")
 
     def knob(self, di, what, v):
         app = self.app
         d = app.decks[di]
         if what == "tempo":
             if d.sync and di != app.eng.master:
-                self.pop(f"SYNC on: tempo {d.name} follows the other deck", 1.0)
+                self.pop(f"SYNC on: {d.name} follows other deck")   # 0.8.83 ux: <=29 chars
                 return
             r = RANGES[app.range_i]
             want = (0.5 - v) * 2 * r                # Pioneer: the far end is minus
@@ -7224,7 +10310,7 @@ class Ctl:
                     self.taken[di] = True
                 else:
                     self.tprev[di] = want
-                    self.pop(f"Tempo {d.name}: slider to {d.tempo:+.2f}% to pick it up", 1.0)
+                    self.pop(f"Tempo {d.name}: slider to {d.tempo:+.2f}%")   # 0.8.83 ux: <=29 chars
                     return
             self.tprev[di] = want
             app.set_tempo(d, want)
@@ -7313,50 +10399,79 @@ class Ctl:
                 self.send(0xB0 + di, 2, lv)
 
 
+class _ListShadow:
+    """0.8.85 load (CZDJ_LISTBG): the stand-in App that _list_dir scans against on the worker thread.
+
+    The UI thread fills `s` with what the scan reads (the folder, the NAS listing, the entries it has
+    now, its cursor, the view) and the scan writes into `w` instead of the app, so nothing the screen
+    draws can change while it runs. App.poll_listdir puts `w` into the app on the UI thread, only if
+    the generation is still the one the UI wants. The library's own work (build_flat, path_of, in_rb,
+    at_top, _list_dir) runs as before, bound to the shadow.
+    """
+    _methods = ("_list_dir", "build_flat", "path_of", "in_rb", "at_top")
+
+    def __init__(self, app, snap):
+        object.__setattr__(self, "app", app)
+        object.__setattr__(self, "s", snap)
+        object.__setattr__(self, "w", {})
+
+    def __getattr__(self, k):
+        w = object.__getattribute__(self, "w")
+        if k in w:                             # a value the scan made: a later read of it sees it
+            return w[k]
+        s = object.__getattribute__(self, "s")
+        if k in s:
+            return s[k]
+        if k in _ListShadow._methods:
+            return getattr(type(object.__getattribute__(self, "app")), k).__get__(self)
+        raise AttributeError(k)
+
+    def __setattr__(self, k, v):
+        object.__getattribute__(self, "w")[k] = v
+
+
 class App:
     def __init__(self):
         self.cfg = self.load_cfg()
+        self._cfg_new = not os.path.exists(CFG)       # 0.8.80: first launch: no saved config
         self.decks = [Deck(0), Deck(1)]
+        # w76 (CZDJ_SCRSKIP): the last hand-over each scroll_* made to czhdmi, per deck (see _sk above)
+        self._sk = [[None, None] for _ in range(4)]
+        self._skp = [None, None]
         # Attach the already-loaded library so pump() can drain the C ring on the device.
         # On PC tests (unpatched library) this is None and push() is used instead.
         _rec_lib = LIB if hasattr(LIB, "djeng_rec_take") else None
         self.rec = mixrec.Recorder(rate=OSR, lib=_rec_lib)
         self.rec_wall = 0.0                      # 0.3.102: time.time() when the WAV opened
         self.eng = Engine(self.decks, self.rec)
+        # 0.8.82 save: restore the crossfader position (clamped 0..1, default 0.5)
+        # 0.8.89 store: every numeric setting is type-checked and clamped
+        self.eng.xf = MIX.xf = _cfg_float(self.cfg, "xf", 0.5, 0.0, 1.0)
         for d in self.decks:
             d.pfl = False                # headphones: no cue at start, the master off
         MIX.cue_mst = 0
         for _k, _d in (("pvol", 0.8), ("mvol", 0.4)):      # 0.8.18: a hand-edited value must not stop the start
-            try:
-                setattr(MIX, _k, min(1.0, max(0.0, float(self.cfg.get(_k, _d)))))
-            except (TypeError, ValueError):
-                setattr(MIX, _k, _d)
+            setattr(MIX, _k, _cfg_float(self.cfg, _k, _d, 0.0, 1.0))
         self.btv, self.btv_acc = (None, None), 0.0   # 0.3.66: (Bluetooth sink, its volume %) for esc > BT volume
-        try:
-            self.btbuf = int(self.cfg.get("btbuf", 0)) % len(BT_BUF_LABELS)
-        except (TypeError, ValueError):
-            self.btbuf = 0                   # 0.3.68: esc > BT buffer, cfg index (Off by default)
+        self.btbuf = _cfg_int(self.cfg, "btbuf", 0, 0, len(BT_BUF_LABELS) - 1)   # 0.3.68: cfg index
         if not self.eng.test:
             self.btbuf_apply()               # 0.3.156: replaces a broken file of an earlier version
-        sp = self.cfg.get("split", 0)
+        sp = _cfg_int(self.cfg, "split", 0, 0, 3)
         self.eng.split = 2 if sp == 3 else sp if sp in (0, 1, 2) else 0    # 3: the removed speaker split
         self.spk = None
         if not self.eng.test:
             self.spk = SpeakerKeep(lambda: self.eng.spk_on or jack_in())   # 0.3.175: the jack needs the switch on too
             self.spk.start()
-        self.quant = bool(self.cfg.get("quant", True))
-        try:                                               # 0.8.18: a hand-edited value must not stop the start
-            self.pstep_i = int(self.cfg.get("pstep", 0)) % len(PITCH_STEPS)
-            self.range_i = int(self.cfg.get("trange", 0)) % len(RANGES)   # default ±8%
-        except (TypeError, ValueError):
-            self.pstep_i, self.range_i = 0, 0
+        self.quant = _cfg_bool(self.cfg, "quant", True)
+        self.pstep_i = _cfg_int(self.cfg, "pstep", 0, 0, len(PITCH_STEPS) - 1)
+        self.range_i = _cfg_int(self.cfg, "trange", 0, 0, len(RANGES) - 1)   # default ±8%
         self.cfg_dirty = 0.0             # cue points changed: saved half a second later
         self.cfg["cfg_ver"] = CFG_VER
         for k in ("bt_adapter", "bt_speaker", "bt_speaker_name"):    # always there: threads only change them
-            if not isinstance(self.cfg.get(k), str):
-                self.cfg[k] = ""
+            self.cfg[k] = _cfg_str(self.cfg, k, "")   # 0.8.89 store: strings only
         if not re.match(r"^(internal|usb)\d*$", self.cfg["bt_adapter"]):
             self.cfg["bt_adapter"] = ""      # 0.8.7: an old or hand-edited radio name is no preference
+        self.cfg["bt_radio_off"] = [k for k in _cfg_list(self.cfg, "bt_radio_off") if isinstance(k, str)]
         BT.configure(adapter=self.cfg["bt_adapter"], speaker=self.cfg["bt_speaker"])
         self.seek_acc = [0.0, 0.0]
         # 0.3.32: a loaded track auto CUES (playhead on its cue, paused), never
@@ -7366,10 +10481,19 @@ class App:
         # 0.8.2: a launch-only request (CZDJ_AUTOPLAY=1) starts each restored deck playing. It is not
         # a saved setting: the next normal launch is back to cue-paused.
         self.autoplay = os.environ.get("CZDJ_AUTOPLAY", "0") == "1"
-        self.popup_on = dict(self.cfg.get("popup_on") or {})
-        if "popup_on" not in self.cfg:                 # migrate: the old master switch seeds every kind
-            for _k in POPUP_KINDS:
-                self.popup_on[_k] = bool(self.cfg.get("popups", False))
+        # 0.8.89 store: popup_on must be an object of booleans
+        po = self.cfg.get("popup_on")
+        self.popup_on = {k: bool(v) for k, v in po.items() if isinstance(k, str)} if isinstance(po, dict) else {}
+        if "popup_on" not in self.cfg or not isinstance(po, dict):   # migrate: the old master switch seeds every kind
+            if self._cfg_new:                         # 0.8.80: first launch: some kinds on, the rest off
+                for _k in POPUP_KINDS:
+                    self.popup_on[_k] = _k in ("record", "library", "bluetooth")
+            else:
+                _pop = _cfg_bool(self.cfg, "popups", False)
+                for _k in POPUP_KINDS:
+                    self.popup_on[_k] = _pop
+        self.popup_on["warnings"] = True               # 0.8.72: warnings and faults always show
+        self.cfg["popup_on"] = dict(self.popup_on)
         self.pf_t = 0.0
         os.makedirs(CACHE, exist_ok=True)
         self.drops = DropLog(self.eng, os.path.join(CACHE, "dropouts.log"))
@@ -7377,32 +10501,41 @@ class App:
         # 0.8.2: one view only, Twin CDJ Wide (the split Twin screen is gone). The saved view is
         # ignored; the Wide colours were col2 on older builds, or col1 on a view2 cfg.
         self.view = 0
-        try:                                                # 0.8.18: a hand-edited value must not stop the start
-            self.zoom = int(self.cfg.get("zoom", 1)) % len(ZOOMS)
-            self.wpal = int(self.cfg.get("wpal", 2)) % len(WAVE_PALS)   # 0.3.46: CDJ blue by default
-            self.look = int(self.cfg.get("look", 0)) % len(LOOKS)   # 0.3.44: Pioneer (0) by default
-            _c = self.cfg.get("col2", self.cfg.get("col1", 0)) if not self.cfg.get("view2")             else self.cfg.get("col1", 0)
-            self.cols = [int(_c) % len(SCHEMES[0])]
-        except (TypeError, ValueError):
-            self.zoom, self.wpal, self.look, self.cols = 1, 2, 0, [0]
+        # 0.8.89 store: look, colours and ph_pos are clamped indices
+        self.zoom = _cfg_int(self.cfg, "zoom", 1, 0, len(ZOOMS) - 1)
+        self.wpal = _cfg_int(self.cfg, "wpal", 2, 0, len(WAVE_PALS) - 1)   # 0.3.46: CDJ blue by default
+        self.look = _cfg_int(self.cfg, "look", 0, 0, len(LOOKS) - 1)   # 0.3.44: Pioneer (0) by default
+        if _cfg_bool(self.cfg, "view2", False):
+            _c = _cfg_int(self.cfg, "col1", 0, 0, len(SCHEMES[0]) - 1)
+        else:
+            _c = _cfg_int(self.cfg, "col2",
+                          _cfg_int(self.cfg, "col1", 0, 0, len(SCHEMES[0]) - 1),
+                          0, len(SCHEMES[0]) - 1)
+        self.cols = [_c]
+        # 0.8.84 ph: saved playhead position, 10..90 % in 5% steps
+        self.ph_pos = max(10, min(90, ((_cfg_int(self.cfg, "ph_pos", 50, 10, 90) + 2) // 5) * 5))
         set_wave_pal(self.wpal)
         self.set_colours()
-        if self.cfg.get("comp") not in (*COMP_PRESETS, "Custom"):
+        # 0.8.89 store: string settings fall back to their safe defaults
+        self.cfg["comp"] = _cfg_str(self.cfg, "comp", "Off")
+        if self.cfg["comp"] not in (*COMP_PRESETS, "Custom"):
             self.cfg["comp"] = "Off"
-        if self.cfg.get("buffer") not in BUFFERS:
+        self.cfg["buffer"] = _cfg_str(self.cfg, "buffer", "Safe")
+        if self.cfg["buffer"] not in BUFFERS:
             self.cfg["buffer"] = "Safe"
         no_rt = self.eng.rt == 0
-        if not self.cfg.get("buffer_user"):        # never chosen in the menu: follow real-time
+        if not _cfg_bool(self.cfg, "buffer_user", False):        # never chosen in the menu: follow real-time
             if no_rt and self.cfg["buffer"] == "Safe":
                 self.cfg["buffer"], self.cfg["buffer_auto"] = "Max", True
-            elif not no_rt and self.cfg.pop("buffer_auto", False):
+            elif not no_rt and _cfg_bool(self.cfg, "buffer_auto", False):
                 self.cfg["buffer"] = "Safe"
         self.comp_apply()
-        if self.cfg.get("speaker") not in SPEAKERS:
+        self.cfg["speaker"] = _cfg_str(self.cfg, "speaker", "Off")
+        if self.cfg["speaker"] not in SPEAKERS:
             self.cfg["speaker"] = "Off"
         self.speaker_apply()
         self.cfg["geq_preset"] = geq_migrate(self.cfg)
-        self.cfg["geq_on"] = bool(self.cfg.get("geq_on", True))
+        self.cfg["geq_on"] = _cfg_bool(self.cfg, "geq_on", True)
         self.geq_ui, self.geq_i, self.geq_flat_t = False, 0, 0.0
         self.geq_apply()
         self.syn = self.syn_load()                    # 0.7.0: lead synth settings and pattern
@@ -7417,24 +10550,30 @@ class App:
         self.am_ui, self.am_i, self.am_step = None, 0, 0   # None, "list" or "edit"; preset and step shown
         self.am_del = (-1, 0.0)                        # d pressed once on this preset, at this time
         g = self.cfg.get("gains")                      # 0.3.124: each channel's gain, kept between sessions
-        ok = isinstance(g, list) and len(g) == 2 and all(isinstance(v, (int, float)) for v in g)
-        self.cfg["gains"] = [float(min(GAIN_MAX, max(-GAIN_MAX, v))) for v in g] if ok else [GAIN_DEF] * 2
+        ok = (isinstance(g, list) and len(g) == 2 and
+              all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in g))
+        self.cfg["gains"] = [float(max(-GAIN_MAX, min(GAIN_MAX, v))) for v in g] if ok else [GAIN_DEF] * 2
         MIX.deck_db[0], MIX.deck_db[1] = self.cfg["gains"]
         self.btc = None                  # 0.3.86: esc > BT codec: (card id, current, choices) or a message
         self.btc_busy = False
         self.eng.set_buffer(BUFFERS[self.cfg["buffer"]])
-        self.bt_on = bool(self.cfg.get("bt_on", False))  # esc > Bluetooth > On/Off, saved in the cfg
-        self.rb_mode = R.normalize_mode(self.cfg.get("rb_cue", "memory"))
-        self.rb_priority = self.cfg.get("rb_priority", "local")
+        self.bt_on = _cfg_bool(self.cfg, "bt_on", False)  # 0.8.89 store
+        self.rb_mode = R.normalize_mode(_cfg_str(self.cfg, "rb_cue", "memory"))
+        self.rb_priority = _cfg_str(self.cfg, "rb_priority", "local")
         if self.rb_priority not in RB_PRIORITIES:
             self.rb_priority = "local"
-        hm = self.cfg.get("hdmi_mode", HDMI_DEFAULT)
+        hm = _cfg_str(self.cfg, "hdmi_mode", HDMI_DEFAULT)
         self.hdmi_mode = hm if hm in HDMI_MODES else HDMI_DEFAULT   # esc > HDMI output; next launch
+        # 0.8.89 store: audio outputs are strings and names an object of strings
         a = self.cfg.get("audio") if isinstance(self.cfg.get("audio"), dict) else {}
-        self.aud = {"master": bt_key(str(a.get("master") or "auto")),
-                    "phones": bt_key(str(a.get("phones") or "auto")),
-                    "names": {bt_key(str(k)): str(v) for k, v in (a.get("names") or {}).items()}}
+        am = a.get("master")
+        ap = a.get("phones")
+        an = a.get("names") if isinstance(a.get("names"), dict) else {}
+        self.aud = {"master": bt_key(am if isinstance(am, str) and am else "auto"),
+                    "phones": bt_key(ap if isinstance(ap, str) and ap else "auto"),
+                    "names": {bt_key(str(k)): str(v) for k, v in an.items()}}
         self.aud_devs, self.aud_busy, self.aud_t, self.aud_msg = [], False, -99.0, ""
+        self.aud_fp, self.aud_full = (), -99.0           # 0.8.49: the quick re-check's last sink list
         self.aud_moved = own_clash(self.aud["master"], self.aud["phones"])
         if self.aud_moved:                   # 0.3.156: a pair saved before 0.3.153
             self.aud["phones"] = "off"        # 0.8.7: no Auto to fall back to
@@ -7445,14 +10584,51 @@ class App:
         else:                                # 0.8.7: keep only explicit radio choices
             self.cfg["bt_radio"] = {k: v for k, v in self.cfg["bt_radio"].items()
                                     if k in ("master", "phones") and v in ("adaptor", "builtin")}
-        if not isinstance(self.cfg.get("bt_pinned"), list):
-            self.cfg["bt_pinned"] = []
+        # 0.8.89 store: pinned speakers are strings only
+        self.cfg["bt_pinned"] = [x for x in _cfg_list(self.cfg, "bt_pinned") if isinstance(x, str)]
+        # 0.8.89 store: controller settings clamped to their known shapes
+        cp = self.cfg.get("ctl_prof")
+        self.cfg["ctl_prof"] = ({k: v for k, v in cp.items() if isinstance(k, str) and isinstance(v, dict)}
+                                if isinstance(cp, dict) else {})
+        self.cfg["ctl_card"] = _cfg_str(self.cfg, "ctl_card", "")
+        if _cfg_str(self.cfg, "ctl_sound", "auto") not in CL_SOUND:
+            self.cfg["ctl_sound"] = "auto"
+        for _rk, _rd in RADIOS.values():
+            self.cfg[_rk] = _cfg_bool(self.cfg, _rk, _rd)
+        # 0.8.89 store: cue points and track metadata are numeric and finite
+        _tracks = self.cfg.get("tracks")
+        _clean = {}
+        if isinstance(_tracks, dict):
+            for _tk, _tv in _tracks.items():
+                if not isinstance(_tk, str) or not isinstance(_tv, dict):
+                    continue
+                _te = {}
+                for _fk in ("cue", "grid0", "bpm", "rb_cue"):
+                    _fv = _tv.get(_fk)
+                    if (isinstance(_fv, (int, float)) and not isinstance(_fv, bool)
+                            and math.isfinite(_fv) and (_fk not in ("cue", "rb_cue") or _fv >= 0)):
+                        _te[_fk] = float(_fv)
+                _hot = _tv.get("hot")
+                if isinstance(_hot, list):
+                    _te["hot"] = [float(x) if (isinstance(x, (int, float)) and not isinstance(x, bool)
+                                               and math.isfinite(x) and x >= 0) else None
+                                  for x in _hot[:4]]
+                _clean[_tk] = _te
+        self.cfg["tracks"] = _clean
+        if "net_path" in self.cfg and self.cfg.get("net_path") is not None and not isinstance(self.cfg.get("net_path"), str):
+            self.cfg["net_path"] = None
+        # 0.8.89 store: last_tracks is a list of at most two path strings or None
+        if "last_tracks" in self.cfg:
+            _lt = self.cfg.get("last_tracks")
+            self.cfg["last_tracks"] = ([p if isinstance(p, str) else None for p in _lt[:2]]
+                                       if isinstance(_lt, list) else [])
         self.aud_ren, self.aud_due, self.aud_on = 0, 0.0, ""   # Rename's pick; when a change applies; the master's node
         self.jobs = Jobs()
         self.jobs.rate = self.net_rate
         self.jobs.hold = lambda: ((E_NO_ANALYSE and (self.rec.active or self.vid.saving or
                                                         self.rec_arm is not None)) or
                                   any(d.playing for d in getattr(self, "decks", ())))
+        threading.Thread(target=self._upd_check, daemon=True, name="upd").start()
         shot = os.environ.get("CZDJ_SHOT")
         if HIRES:
             self.screen = ShotScreen(shot) if shot else HdmiScreen()
@@ -7485,11 +10661,12 @@ class App:
         self.cl = None                           # 0.3.190: Set up / Test controller / Edit mapping page
         self.fx_keys = set()             # Del / 0 pressed while a control was active or its key is held
         self.tap_t = {}                  # key -> last tap time (double-tap: EQ kill, filter centre)
-        self.mode = "mix"
+        self.set_mode("mix")
         self.menu_i, self.help_i = 0, 0
         # 0.8.15: menu name -> the row last used there, kept in the cfg between sessions
-        self.menu_mem = {k: v for k, v in (self.cfg.get("menu_pos") or {}).items()
-                         if isinstance(k, str) and isinstance(v, int)} if isinstance(self.cfg.get("menu_pos"), dict) else {}
+        mp = _cfg_dict(self.cfg, "menu_pos")   # 0.8.89 store: menu positions are ints
+        self.menu_mem = {k: v for k, v in mp.items()
+                         if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)}
         self.pick_menu, self.pick = [], None   # 0.8.11: the one scrolling picker for every setting
         self.help_row = self.help_top = 0
         self.menu = MENU                 # or NETMENU / BTMENU (esc > Network / Bluetooth)
@@ -7499,26 +10676,30 @@ class App:
         self.radio_ok, self.smbd = None, None     # which radios this user may pause (None: not asked yet)
         threading.Thread(target=self.radio_start, daemon=True).start()
         if no_rt:
-            self.toast("No real-time priority: buffer " + self.cfg["buffer"], 4.0)
+            self.toast("Audio timing: buffer " + self.cfg["buffer"], 4.0)
         self.confirm = None
         self.ask = None                  # 0.3.97 the confirm dialog: None, else 0 = NO, 1 = YES chosen
         self.ask_what = "reset"          # 0.8.7: "reset" (devices) or "fix" (Bluetooth audio)
-        self.pw = None                   # 0.8.13: the masked sudo password dialog {buf, msg, busy}
         self.reset_t = 0.0               # when a reset was asked for, until the service has finished it
         self.reset_seen = 0.0            # when the service took the request
         self.head_t = 0.0                # 0.3.111 sound-fault watch: headset mode since,
         self.fix_last, self.fix_quiet = -1e9, 0.0      # last own reset, no action before
         self.key_last = 0.0
+        self.in_src = "key"              # last input source: "key" for keyboard, "ctl" for the controller
+        self.cfg.pop("vid_fps", None)                # 0.8.78: the 0.8.77 Video fps setting is gone (always 30)
         self.vid = VidRec()
+        self.vid.fps = self.video_fps()
+        self.vid.mirror_cb = self._vid_mirror
+        threading.Thread(target=vid_leftovers, args=(self.vid,), daemon=True).start()   # 0.8.83
         self.vids = None                            # 0.8.19: the session encoder; vid_tick starts it while silent
         src = self.vid_source() if E_VIDEO_WARM else None
         if src is not None and VID_SESSION and VidSession.fits(src[1]):
-            self.vids = VidSession(self.vid, src[0], src[1])
+            self.vids = VidSession(self.vid, src[0], src[1], self.video_fps())
             self.vid.sess = self.vids
         self.popup = None                        # 0.3.101 finished / failed save dialog
         self.quit_ask = None                     # quit while saving / playing: None, 0 = keep open, 1 = quit
         self.fxpick = None                       # 0.3.188: the effect list: [deck, FX button, effect]
-        self.rec_view = False                    # library > Recordings
+        self.rec_view = _cfg_bool(self.cfg, "rec_view", False)   # 0.8.89 store: library > Recordings, remembered
         self.tags = {}                           # 0.3.114: key -> what to copy to the card
         self.card_copy = None                    # the CardCopy that runs
         self.copy_stop_t = 0.0
@@ -7526,21 +10707,19 @@ class App:
         self.video_play = None                   # the external player, if any
         self._scroll_saved = False
         self.rename_from = None                  # the MixName editor's source base name
-        try:                                     # 0.3.101 task D: a saved Record start mode
-            self.rec_start_i = int(self.cfg.get("rec_start", 0)) % len(REC_STARTS)
-        except (TypeError, ValueError):
-            self.rec_start_i = 0
-        try:                                     # 0.8.20: Record type and Record end
-            self.rec_kind_i = int(self.cfg.get("rec_kind", 0)) % len(REC_KINDS)
-            self.rec_end_i = int(self.cfg.get("rec_end", 0)) % len(REC_ENDS)
-        except (TypeError, ValueError):
-            self.rec_kind_i = self.rec_end_i = 0
+        # 0.8.89 store: record and effect indices are clamped
+        self.rec_start_i = _cfg_int(self.cfg, "rec_start", 0, 0, len(REC_STARTS) - 1)
+        self.rec_fmt_i = _cfg_int(self.cfg, "rec_fmt", 0, 0, len(REC_FORMATS) - 1)
+        self.rec_kind_i = _cfg_int(self.cfg, "rec_kind", 0, 0, len(REC_KINDS) - 1)
+        self.rec_end_i = _cfg_int(self.cfg, "rec_end", 0, 0, len(REC_ENDS) - 1)
         self.rec_end_seen = False                 # 0.8.20: a deck played out since last frame
-        try:                                     # 0.3.183: the effect on each controller FX button
-            self.cfg.pop("fx_buttons", None)     # 0.3.184: new defaults, new key
-            fb = [int(v) for v in self.cfg.get("fx_btn", FXB_DEF)]
-            assert len(fb) == 3 and all(1 <= v < len(FX_NAMES) for v in fb)
-        except (TypeError, ValueError, AssertionError):
+        self.cfg.pop("fx_buttons", None)          # 0.3.184: new defaults, new key
+        fb = []
+        for v in _cfg_list(self.cfg, "fx_btn"):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                break
+            fb.append(int(v))
+        if not (len(fb) == 3 and all(1 <= v < len(FX_NAMES) for v in fb)):
             fb = list(FXB_DEF)
         self.fx_buttons = fb
         self.rec_arm = None                      # None or {"kind", "mode", "at", "src", "warm", "t0", "shown"}
@@ -7549,28 +10728,50 @@ class App:
         self.auto = None                 # auto mix in progress (a dict, see auto_mix)
         self.run = True
         self.frame_ms = self.show_ms = 0.0
+        self.banner_in = False             # 0.8.49: this frame's save banner is already drawn (draw_twin)
         self.fd = FrameDbg() if os.environ.get("CZDJ_FRAMEDBG") else None   # fps/p95 tooling
+        self.p2 = Perf2() if KEY_STATS else None    # 0.8.65: the [perf2] slow-frame split
+        self.pb = Probe() if PROBE else None        # 0.8.73: the [probe] slow-frame line
+        if self.pb is not None and not self.pb.ok:
+            self.pb = None
+        self.lp = LoopProbe() if LOOPPROBE else None
+        if self.lp is not None:
+            global LP_INST
+            LP_INST = self.lp
         self.fps_n, self.fps_s, self.fps_late = [0, 0], [0.0, 0.0], 0  # 0.3.75: [idle, busy] frames / seconds
         # library
-        self.dir = self.cfg.get("dir", MUSIC)
+        # 0.8.89 store: dir must be a string; browse and sort flags are clamped
+        self.dir = _cfg_str(self.cfg, "dir", MUSIC) or MUSIC
         self.vmap = {}                       # "From NAS": file name -> real path
         view = nas_view(self.dir)
         if view and view[1]:
             self.dir = os.path.join(view[2], view[0]) if view[0] else view[2]
         elif not os.path.isdir(self.dir) or not os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC)):
             self.dir = MUSIC
-        os.makedirs(MUSIC, exist_ok=True)
-        self.sort_bpm = bool(self.cfg.get("sort_bpm", False))
+        try:
+            os.makedirs(MUSIC, exist_ok=True)
+        except OSError:                      # 0.8.89 store: a read-only or missing music path must not stop the start
+            pass
+        self.sort_bpm = _cfg_bool(self.cfg, "sort_bpm", False)
         self.lib_scroll_acc = 0.0            # held library scroll: rows/s accumulator, not deck seek_acc
-        self.browse_mode = int(self.cfg.get("browse", 0)) % len(MODES)   # 0 = native folder tree
+        self.browse_mode = _cfg_int(self.cfg, "browse", 0, 0, len(MODES) - 1)   # 0 = native folder tree
         self.flat_entries = []               # [(label, "group"|False)] for the 16 px rows
         self.flat_by_key = {}                # label -> rbmeta.Entry (first wins)
         self.flat_rows = []                  # row-aligned entries; survives duplicate labels
         self.native_entries = []             # source listing used to rebuild flat views
         self.entries, self.sel, self.top = [], 0, 0
-        n = self.cfg.setdefault("net", dict(NET_DEFAULT))
+        # 0.8.89 store: net is an object of strings
+        n = self.cfg.get("net")
+        n = dict(n) if isinstance(n, dict) else {}
         for k, v in NET_DEFAULT.items():
             n.setdefault(k, v)
+        for k in ("host", "share", "mode"):
+            if not isinstance(n.get(k), str):
+                n[k] = NET_DEFAULT[k]
+        if "pace" in n and (isinstance(n["pace"], bool) or not isinstance(n["pace"], (int, float))
+                            or not math.isfinite(n["pace"])):
+            n.pop("pace", None)
+        self.cfg["net"] = n
         self.net_last = None             # 0.3.53: the NAS folder a track was last loaded from (this session only)
         self.net_path = None             # browsing the NAS: the path in the share ("" = its top), else None
         self.net_list, self.net_err, self.net_busy = [], "", False
@@ -7578,6 +10779,8 @@ class App:
         self.fetch = [None, None]        # per deck: (Fetch, local path) while a track is copied from the NAS
         self._reselect = None
         self._first = False              # 0.3.44: a folder just opened: put the cursor on its first item
+        self._list_gen = 0               # 0.8.85 load: which folder's scan the UI is waiting for
+        self._list_res = None            # 0.8.85 load: the worker's (generation, _ListShadow) hand-over
         self.scan = None                 # esc > Network > Find NAS: {hosts, prog, sub, err, i, proc}
         # esc > Bluetooth: all reads/writes happen in daemon threads; the UI only reads this cache.
         self.bt = {"ui": "", "devs": [], "sel": BT.SPEAKER, "i": 0, "devbusy": False, "msg": "",
@@ -7610,23 +10813,32 @@ class App:
         self.list_dir()
         if self.browse_mode:                 # 0.3.142: the first call listed the folder, this one the saved view
             self.list_dir()
+        # 0.8.82 save: always restore saved net_path; keep saved lib_row pending for the NAS listing
+        # 0.8.89 store: net_path and lib_row are strings (or None)
+        self._net_restore = _cfg_str(self.cfg, "net_path", None) if not self.rec_view else None
+        self._lib_row_restore = _cfg_str(self.cfg, "lib_row", None) if isinstance(self._net_restore, str) else None
         loops = self.cfg.get("loop")
         if isinstance(loops, list):
             for d, v in zip(self.decks, loops):
-                if v in LOOP_SIZES:
+                if (isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and math.isfinite(v) and v in LOOP_SIZES):
                     d.loop_beats = v
         # Silent/scripted tests drive their own loads; a normal launch restores the
         # two decks from the previous session (local files/NAS cache only).
         if not (script or shot or os.environ.get("CZDJ_NULL")):
-            row = self.cfg.get("lib_row")         # 0.8.29: back on the row the library was left on
+            row = _cfg_str(self.cfg, "lib_row", None)   # 0.8.29: back on the row the library was left on
             i = next((i for i, e in enumerate(self.entries) if e[0] == row and e[1] != "group"), None)
             if i is not None:
                 self.sel = i
                 self.lib_show()
             self.restore_last_tracks()
         if not os.path.exists(CFG) and not self.has_music():     # first run: show where music comes from
-            self.mode = "lib"
+            self.set_mode("lib")
         self.bg = self.make_bg()
+        # 0.8.89 store: one pop up after start when the settings file was damaged (old copy kept)
+        if getattr(self, "_cfg_bad", None):
+            self.toast("Settings reset (" + self._cfg_bad[len(os.path.basename(CFG)):] + " kept)",
+                       6.0, kind="warnings")
 
     def splash(self, progress):
         """0.3.136: the start-up picture; a screen that cannot show it must not stop the start.
@@ -7646,12 +10858,60 @@ class App:
 
     # -- settings
     def load_cfg(self):
+        # 0.8.89 store: a damaged or non-object file is kept as .bad/.bad1..5 and start runs fresh
+        self._cfg_bad = None
         try:
-            with open(CFG) as f:
+            with open(CFG, encoding="utf-8") as f:
                 d = json.load(f)
-            return d if isinstance(d, dict) else {}
-        except (OSError, ValueError):
+            if not isinstance(d, dict):
+                raise ValueError("settings are not an object")
+            return d
+        except FileNotFoundError:
             return {}
+        except (ValueError, UnicodeDecodeError):
+            for ext in (".bad", ".bad1", ".bad2", ".bad3", ".bad4", ".bad5"):
+                bad = CFG + ext
+                if not os.path.exists(bad):
+                    try:
+                        with open(CFG, "rb") as src, open(bad, "wb") as dst:
+                            dst.write(src.read())
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                        self._cfg_bad = os.path.basename(bad)
+                    except OSError:
+                        self._cfg_bad = None
+                    break
+            return {}
+        except OSError:
+            return {}
+
+    def _upd_check(self):
+        """0.8.90 store: once a day, a while after the start and with no deck playing, look for a newer
+        ZeroJ in the AppStore and say so once per version. Only reads the store's public list; offline,
+        or anything odd, it says nothing. Never downloads or installs."""
+        url = os.environ.get("CZDJ_UPD_URL", UPD_URL)
+        if os.environ.get("CZDJ_UPDCHECK", "1") == "0" or (
+                "CZDJ_UPD_URL" not in os.environ and (os.environ.get("CZDJ_NULL") or os.environ.get("CZDJ_SCRIPT"))):
+            return
+        time.sleep(float(os.environ.get("CZDJ_UPD_DELAY", "60")))
+        if self.cfg.get("upd_off", False):           # 0.8.91: Performance > Update check
+            return
+        if time.time() - _cfg_float(self.cfg, "upd_t", 0.0, 0.0, 1e12) < UPD_EVERY:
+            return
+        while any(d.playing for d in getattr(self, "decks", ())):
+            time.sleep(30)
+        if self.cfg.get("upd_off", False):           # 0.8.92: switched off while it waited
+            return
+        v = store_version(url, pace=0.06, stop=lambda: any(d.playing for d in self.decks))
+        if v is None:
+            return                                   # offline: try again at the next start
+        self.cfg["upd_t"] = time.time()
+        if _vtuple(v) > _vtuple(VERSION) and v != _cfg_str(self.cfg, "upd_seen", ""):
+            while any(d.playing for d in self.decks):
+                time.sleep(5)
+            self.toast(f"ZeroJ {v} is in the AppStore", 5.0, kind="warnings")
+            self.cfg["upd_seen"] = v                 # 0.8.92: seen only once it was said
+        self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
     def save_cfg(self):
         last = []
@@ -7659,30 +10919,45 @@ class App:
             p = d.path or getattr(d, "pending", None)
             last.append(p if isinstance(p, str) and p else None)
         if os.environ.get("CZDJ_NULL"):                  # 0.3.174: a silent test never replaces the user's last tracks
-            last = self.cfg.get("last_tracks", last)
-        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[0], dir=self.dir, lib_row=self.entries[self.sel][0] if 0 <= self.sel < len(self.entries) else None,
+            lt = self.cfg.get("last_tracks")             # 0.8.89 store: keep only path strings
+            if isinstance(lt, list):
+                last = [p if isinstance(p, str) else None for p in lt[:2]]
+        self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, ph_pos=self.ph_pos, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[0], dir=self.dir, lib_row=self.entries[self.sel][0] if 0 <= self.sel < len(self.entries) else None,
+                        # 0.8.82 save: never overwrite a saved net_path while it is None (Recordings view)
+                        rec_view=self.rec_view, net_path=self.net_path if self.net_path is not None else _cfg_str(self.cfg, "net_path", None),
+                        xf=self.eng.xf,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
-                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, rec_kind=self.rec_kind_i, rec_end=self.rec_end_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
+                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, rec_fmt=self.rec_fmt_i, rec_kind=self.rec_kind_i, rec_end=self.rec_end_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
         _c0 = time.perf_counter()
         try:
             os.makedirs(os.path.dirname(CFG), exist_ok=True)
             with CFG_LK:                             # two writers must not interleave in the .tmp
-                with open(CFG + ".tmp", "w") as f:
-                    json.dump(dict(self.cfg), f)     # a copy: a worker may add a key meanwhile
+                with open(CFG + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(dict(self.cfg), f)     # 0.8.89 store: a copy, a worker may add a key meanwhile
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(CFG + ".tmp", CFG)
         except (OSError, RuntimeError):
-            pass
+            try:
+                os.remove(CFG + ".tmp")              # 0.8.89 store: a full card leaves no half-written .tmp
+            except OSError:
+                pass
         if getattr(self, "fd", None) is not None:
             self.fd.sync("save_cfg", time.perf_counter() - _c0)
 
     def track_cfg(self, d):
-        return self.cfg.setdefault("tracks", {}).setdefault(d.key, {})
+        # 0.8.89 store: tracks and each track's entry are objects
+        tracks = _cfg_dict(self.cfg, "tracks")
+        if self.cfg.get("tracks") is not tracks:
+            self.cfg["tracks"] = tracks
+        t = tracks.get(d.key)
+        if not isinstance(t, dict):
+            t = tracks[d.key] = {}
+        return t
 
     def store_cues(self, d):
         if d.key:
@@ -7691,6 +10966,8 @@ class App:
             if "rb_cue" in t and abs(cue - t["rb_cue"]) > 1e-3:
                 t.pop("rb_cue")                     # DJ moved the imported cue
             t["cue"] = cue
+            if d.bpm > 0:
+                d.grid0 = bar_at(d.grid0, d.bpm, d.cue)
             t["grid0"], t["bpm"] = d.grid0, d.bpm
             self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
@@ -7739,21 +11016,75 @@ class App:
                        f"row={self.entries[self.sel][0] if self.entries else ''}")
         return "  ".join(out)
 
-    def toast(self, msg, secs=1.6):
+    _sv_pct = None
+
+    def save_toast(self):
+        """0.8.73: the save's progress is a pop up (the record kind), not a banner; it waits for another
+        pop up to end rather than cut it short"""
+        if not self.vid.saving:
+            self._sv_pct = None
+            return
+        pct = self.vid.save_percent()
+        cur = self.toast_msg if time.monotonic() < self.toast_t else ""
+        if (pct != self._sv_pct or not cur) and (not cur or cur.startswith("Saving")):
+            self._sv_pct = pct
+            self.toast(f"Saving {pct}%", 1.5)
+
+    def popup_state(self):
+        """0.8.80: the real per-kind state of the switches that can be turned off"""
+        v = [bool(self.popup_on.get(_k, False)) for _k in POPUP_KINDS if _k != "warnings"]
+        return "On" if all(v) else "Off" if not any(v) else "Some"
+
+    def set_mode(self, mode, keep_toast=False):
+        """0.8.80: a new screen starts without the last screen's pop up"""
+        if getattr(self, "mode", None) != mode and not keep_toast:   # 0.8.83 ux: load path keeps its toast
+            self.toast_msg, self.toast_t = "", 0.0
+        self.mode = mode
+
+    def toast(self, msg, secs=None, kind=None):
+        """a status message. 0.8.72: every one has a switch too (Display > Pop up types): warnings, errors
+        and "again" prompts are the warnings kind, the rest go by their first word.
+        0.8.80: refusals and warnings always show; the time follows the length when not given"""
+        k = kind or toast_kind(msg)
+        if k not in ("refuse", "warnings") and not self.popup_on.get(k, False):
+            return
+        if secs is None:
+            secs = max(1.2, 0.06 * len(msg))
         self.toast_msg, self.toast_t = msg, time.monotonic() + secs
 
-    def pop(self, msg, secs=1.6):
-        """0.3.139: a key's pop up. Off by default since 0.8.2; Display > Pop up types switches each
-        kind, Display > Pop ups is the master switch. Warnings (toast) still show."""
-        if not self.popup_on.get(popup_kind(msg), False):
+    def pop(self, msg, secs=None, kind=None):
+        """0.3.139: a key's pop up. Display > Pop up types switches each kind, Display > Pop ups is the
+        master switch; 0.8.80: refusals and warnings always show, the rest by length when no time is given"""
+        k = kind or toast_kind(msg)
+        if k not in ("refuse", "warnings") and not self.popup_on.get(k, False):
             return
-        self.toast(msg, secs)
+        if secs is None:
+            secs = max(1.2, 0.06 * len(msg))
+        self.toast_msg, self.toast_t = msg, time.monotonic() + secs
 
     def radio_start(self):
         """in a thread at start: what may be paused here, then pause what the settings say"""
         self.smbd = RAD.smbd_state()
         self.radio_ok = RAD.available()
         RAD.apply(self.cfg)
+        self.radio_keep_off()
+
+    def radio_keep_off(self):
+        """0.8.81: a radio the user turned off (Internal BT / USB BT, z/c) is turned off again at every start"""
+        offs = [k for k in _cfg_list(self.cfg, "bt_radio_off") if isinstance(k, str)]
+        if not offs:
+            return
+        try:
+            for a in BT.adapters(BT.bluez()[0]):
+                if a["powered"] and any(a["key"].startswith(k) for k in offs):
+                    BT._set(a["path"], BT.ADAPTER_IF, "Powered", False)
+        except Exception:                          # no BlueZ: nothing to turn off
+            pass
+
+    def radio_off_mark(self, kind, off):
+        """0.8.81: remember a radio turned off by hand; using or turning it on clears that"""
+        offs = [k for k in _cfg_list(self.cfg, "bt_radio_off") if isinstance(k, str) and k != kind]
+        self.cfg["bt_radio_off"] = offs + [kind] if off else offs
 
     def radios_apply(self, name, kind):
         def job():
@@ -7809,7 +11140,7 @@ class App:
         A radio turned on becomes preferred; turning the preferred one off moves it to another."""
         r = self.radio
         if r["busy"] or self.fix_busy or self.place_busy:
-            self.toast("Busy: an adaptor change is running", 2.5)
+            self.toast("Busy: changing audio output")
             return
         r["busy"] = True
         run = self.bt_run or subprocess.run
@@ -7829,6 +11160,7 @@ class App:
                         r["msg"] = a["label"] + " will not power on"
                         return
                     self.cfg["bt_adapter"] = a["key"]
+                    self.radio_off_mark(kind, False)
                     r["msg"] = a["label"] + " preferred"
                 else:
                     on = not a["powered"]
@@ -7836,6 +11168,7 @@ class App:
                     if not ok:
                         r["msg"] = "could not turn " + a["label"] + (" on" if on else " off") + ": " + why[:16]
                         return
+                    self.radio_off_mark(kind, not on)
                     if on:
                         self.cfg["bt_adapter"] = a["key"]
                     elif self.cfg.get("bt_adapter") == a["key"]:
@@ -7853,7 +11186,8 @@ class App:
                 r["msg"] = "failed: " + str(exc)[:30]
             finally:
                 r["busy"] = False
-                self.toast("BT " + r["msg"], 3.0)
+                m = "BT " + r["msg"]
+                self.toast(m if len(m) <= 29 else m[:28] + "\u2026", 3.0)
         threading.Thread(target=job, daemon=True).start()
 
     def radio_exclusive(self, a, ads, run):
@@ -7936,14 +11270,16 @@ class App:
         if (kind == "video" and E_VIDEO_WARM and mode and src is not None
                 and not (self.vids is not None and self.vids.ok)):   # 0.8.19: a primed encoder needs no pre-start
             try:
-                self.vid.start(src[0], src[1], os.path.join(self.rec.out_dir, WARM_PREFIX), warm=True)
+                self.vid.start(src[0], src[1], os.path.join(self.rec.out_dir, WARM_PREFIX), warm=True,
+                               fps=self.video_fps())
                 arm["warm"] = True
             except OSError as exc:
-                self.toast("Video warm-up: " + str(exc)[:32], 3.0)
+                log_async(print, "video warm-up: " + str(exc), file=sys.stderr, flush=True)
+                self.toast("Video warm-up failed", 3.0)
                 return
         self.rec_arm = arm
         if mode == 1:
-            self.toast("REC PAUSE: waiting for play", 2.5)
+            self.toast("Record paused: play a deck", 2.5)
         else:
             self.rec_arm_tick(arm, now)
 
@@ -7952,12 +11288,22 @@ class App:
         r = self.rec.start()
         ok, msg = r if isinstance(r, tuple) else (bool(r), "")
         if not ok:
-            self.toast("REC error: " + str(msg or "cannot start"), 2.5)
+            log_async(print, "rec start: " + str(msg or "cannot start"), file=sys.stderr, flush=True)
+            self.toast("Record: " + err_text(msg or "cannot start"), 2.5)
             if kind == "video" and getattr(self.vid, "warm_wait", False):
                 self.vid.cancel_warm()
             return False
         self.rec_wall = time.time()                  # 0.3.102: the WAV's real start
         self.vid.wav_t0 = self.rec_wall
+        if UISTALL and UISTALL_REC:                  # 0.8.89 store: CZDJ_UISTALL_REC stalls again at this start
+            self._uistall_rec = True
+        mp3 = self.rec_fmt_i == 1 and os.name != "nt" and bool(self.rec.path)
+        self.vid.keep = mp3 and kind == "video"      # 0.8.69: the video's own live encoder keeps its MP3
+        if mp3 and kind != "video":
+            w = str(self.rec.path)
+            b = os.path.splitext(w)[0]
+            self.rec_lm = (live_mp3_spawn(self.vid.tool("ffmpeg"), w, 44, b + "_live.mp3", b + ".mp3"),
+                           b + "_live.mp3")
         if kind == "video":
             src = src or self.vid_source()
             if src is None:
@@ -7970,17 +11316,39 @@ class App:
                 if getattr(self.vid, "warm_wait", False):
                     self.vid.retarget(self.rec.path)   # trim this pre-roll in the mux
                 else:
-                    self.vid.start(src[0], src[1], str(self.rec.path))
+                    self.vid.start(src[0], src[1], str(self.rec.path), fps=self.video_fps())
             except OSError as exc:
                 self.rec_toggle()
                 if getattr(self.vid, "warm_wait", False):
                     self.vid.cancel_warm()
-                self.toast(f"Video error: {exc}"[:50], 3.0)
+                log_async(print, "video start: " + str(exc), file=sys.stderr, flush=True)
+                self.toast("Video: " + err_text(exc), 3.0)
                 return False
             self.toast("REC \u25cf video", 2.0)
         else:
-            self.toast("REC \u25cf " + str(self.rec.path or msg or "~/djmix"), 2.0)
+            t = "REC \u25cf " + os.path.basename(str(self.rec.path or msg or "~/djmix"))   # 0.8.83 ux: fit 29 chars
+            self.toast(t if len(t) <= 29 else t[:28] + "\u2026", 2.0)
         return True
+
+    def rec_lm_end(self, ok):
+        """0.8.69: the mix WAV is closed: its live MP3 encodes the rest and becomes the saved mix, or goes"""
+        lm, self.rec_lm = getattr(self, "rec_lm", None), None
+        if not lm or not lm[1]:
+            return
+        p, mp3 = lm
+        try:
+            if ok and p is not None:
+                open(mp3 + ".end", "w").close()
+                return
+        except OSError:
+            pass
+        if p is not None and p.poll() is None:
+            p.kill()
+        for x in (mp3, mp3 + ".end", mp3 + ".ok", mp3 + ".fail"):
+            try:
+                os.remove(x)
+            except OSError:
+                pass
 
     def recording_any(self):
         """0.8.20: a recording running or waiting to start"""
@@ -7989,7 +11357,7 @@ class App:
     def rec_begin_ui(self):
         """0.8.20: Start recording / Shift+R: the Record type, with the Record start wait"""
         if self.recording_any():
-            self.toast("Already recording: End recording stops it", 2.0)
+            self.toast("Already recording")
             return
         if self.rec_kind_i == 0:
             self.vid_toggle()
@@ -8004,8 +11372,6 @@ class App:
             self.vid_stop(say)
         elif self.rec.active:
             self.rec_toggle()
-        else:
-            self.toast("Not recording", 1.5)
 
     def rec_auto_end(self):
         """0.8.20: Record end = auto: a deck reaching its track end while no deck plays ends the recording"""
@@ -8020,8 +11386,13 @@ class App:
     def rec_check(self, now):
         """called on every UI frame: cheap reads only; arming never blocks the audio thread"""
         if getattr(self.rec, "stopped_itself", False) and not self.vid.active and not self.vid.saving:
-            ok, msg = self.rec.stop()               # ends the C tap and closes the file
-            self.toast("REC stopped: " + str(msg)[:40], 5.0)
+            def done(ok, msg):                       # 0.8.65: the finalize (an fsync) runs off the UI thread
+                log_async(print, "rec stop: " + str(msg), file=sys.stderr, flush=True)
+                self.toast("Record: " + err_text(msg), 5.0)
+            sa = getattr(self.rec, "stop_async", None)
+            if sa is None or not sa(done):
+                ok, msg = self.rec.stop()            # ends the C tap and closes the file
+                done(ok, msg)
         a = self.rec_arm
         if a is None:
             self.bt_settle_left(now)                # keeps the speaker's connect time and last dropout
@@ -8042,6 +11413,16 @@ class App:
                 a["shown"] = sec
                 self.toast(("REC IN %d s: speaker settling" if bt else "REC IN %d s") % sec, 1.5)
         return left
+
+    def _vid_mirror(self, on):
+        """CZDJ_HDDRM: while a capture films /dev/fb0 the HDMI screen mirrors its plane there"""
+        sc = getattr(self, "screen", None)
+        if sc is not None and hasattr(sc, "mirror"):
+            sc.mirror = bool(on and (getattr(sc, "drm", False) or getattr(sc, "drm1", False)))
+
+    def video_fps(self):
+        """the recording frame rate: 30, or CZDJ_VID_FPS (tests)"""
+        return VID_FPS
 
     def vid_source(self):
         """(framebuffer, size) to film: HDMI when in use, else the built-in panel"""
@@ -8066,7 +11447,7 @@ class App:
             self.toast("No screen to record", 2.5)
             return
         if self.vid.saving:
-            self.toast("Still saving the last recording", 2.5)
+            self.toast("Still saving the last mix", 2.5)
             return
         if disk_free(self.rec.out_dir) < VID_MIN_FREE:
             self.toast("Card nearly full: no video", 2.5)
@@ -8084,13 +11465,14 @@ class App:
             if getattr(self.vid, "warm_wait", False):
                 self.vid.retarget(self.rec.path)
             else:
-                self.vid.start(src[0], src[1], str(self.rec.path))
+                self.vid.start(src[0], src[1], str(self.rec.path), fps=self.video_fps())
         except OSError as exc:
             if self.rec.active:
                 self.rec_toggle()
             if getattr(self.vid, "warm_wait", False):
                 self.vid.cancel_warm()
-            self.toast(f"Video error: {exc}"[:50], 3.0)
+            log_async(print, "video start: " + str(exc), file=sys.stderr, flush=True)
+            self.toast("Video: " + err_text(exc), 3.0)
             return
         self.toast("REC \u25cf video", 2.0)
 
@@ -8101,24 +11483,30 @@ class App:
             self.vid.stop(self.rec.stop)
         except (OSError, RuntimeError):
             pass
-        self.toast(say or "Saving video...", 3.0)
+        self.toast(say or "Saving video\u2026", 3.0)
 
     def vid_tick(self):
         """once a second"""
         v = self.vid
         s = self.vids
+        want = self.video_fps()
+        if s is not None and s.fps != want and s.rec is None and s.fh is None and not v.active \
+                and not v.saving and (s.th is None or not self.master_audible()):
+            s.close()                               # Video fps changed: the next recording gets a new encoder
+            self.vids = s = VidSession(v, s.dev, s.size, want)
+            v.sess = s
         if s is not None and s.th is None and not self.master_audible():
             s.start()                               # 0.8.19: its memory is taken while nothing plays
         if v.active and not v.warm_wait:
             if v.se is not None:                    # 0.8.19: no -progress from the session encoder: count its frames
-                v.cap_s = max(v.cap_s, v.se.n / VID_FPS)
+                v.cap_s = max(v.cap_s, v.se.n / v.se.fps)
                 v.bump(12, 32, v.cap_s / max(0.2, v.dur))
             if v.died():
                 self.vid_stop("Video capture failed")
             elif not self.rec.active:
-                self.vid_stop("Recording stopped: saving video")
+                self.vid_stop("Record stopped: saving video")
             elif disk_free(self.rec.out_dir) < VID_MIN_FREE:
-                self.vid_stop("Card nearly full: video stopped")
+                self.vid_stop("Card full: video stopped")
         elif v.fin is not None:
             if not v.fin.is_alive():
                 v.fin = None
@@ -8131,18 +11519,17 @@ class App:
             if ok:
                 v.done = True                       # the only place that may claim 100
                 base = os.path.splitext(os.path.basename(v.out))[0]
-                self.popup = ("ok", base, mmss(v.dur), os.path.dirname(v.out))
-                self.toast("Saved " + os.path.basename(v.out), 4.0)
+                # 0.8.73: a pop up (the record kind), not a dialog; rename from the recordings list (n)
+                self.toast(saved_text(v.out, v.dur), 4.0)
             else:
                 kept = "WAV kept" + (" + %s kept" % ("H264" if v.video.endswith(".h264") else "MKV")
                                      if os.path.isfile(v.video) else "")   # 0.8.19: the session encoder leaves a .h264
                 self.popup = ("fail", "Video join failed", kept)
-                self.toast("Video join failed: files kept", 4.0)
             if self.rec_view or self.mode == "lib":
                 self.list_dir()
 
     def video_play_selected(self, name):
-        self.toast("Video playback is off for now", 2.5)      # 0.3.172
+        self.toast("Video playback is off", 2.5, kind="refuse")      # 0.3.172
         return
         e = self.rec_map.get(name) or {}
         mp4 = e.get("mp4")
@@ -8150,10 +11537,10 @@ class App:
             self.toast("No video for this mix", 2.5)
             return
         if any(d.playing for d in self.decks):
-            self.toast("Stop the decks before video", 2.5)
+            self.toast("Stop the decks before video", 2.5, kind="refuse")
             return
         if self.vid.saving:
-            self.toast("Still saving the last recording", 2.5)
+            self.toast("Still saving the last mix", 2.5)
             return
         self.play_video(mp4)
 
@@ -8171,10 +11558,11 @@ class App:
             p.start()
         except OSError as exc:
             self.screen_resume()
-            self.toast("Video player: " + str(exc)[:36], 3.0)
+            log_async(print, "video player: " + str(exc), file=sys.stderr, flush=True)
+            self.toast("Video: " + err_text(exc), 3.0)
             return
         self.video_play = p
-        self.mode = "mix"
+        self.set_mode("mix")
         self.toast("Video: esc stop, space pause", 2.5)
 
     def video_stop(self):
@@ -8236,23 +11624,41 @@ class App:
         elif k in ("esc", "tab", "backspace", "n"):
             self.ask = None
         elif k in ("enter", "space", "y"):
-            yes, self.ask = k == "y" or self.ask == 1, None
+            yes, what, self.ask = k == "y" or self.ask == 1, self.ask_what, None
             if yes:
-                (self.bt_fix if self.ask_what == "fix" else self.reset_devices)()
+                if what.startswith("restart"):
+                    self.restart_now()
+                elif what == "fix":
+                    self.bt_fix()
+                elif what == "remove":   # 0.8.89 store
+                    self.remove_sound_settings()
+                else:
+                    self.reset_devices()
+
+    def ask_restart(self, what):
+        """ask whether to restart the app now (offered after a setting that needs it)"""
+        if self.recording_any() or self.rec_arm is not None or any(d.playing or d.preview for d in self.decks):
+            return                                   # never offered mid-set: the toast says when it applies
+        self.ask_what, self.ask = "restart_" + what, 0
+
+    def restart_now(self):
+        """quit cleanly; main() starts the app again"""
+        self.restart = True
+        self.run = False
 
     def reset_devices(self):
         """power Bluetooth off and on and reconnect the speaker (all that needs no admin rights)"""
         if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
-            self.toast("Bluetooth is off while DJ runs", 3.0)
+            self.toast("Bluetooth off while DJ runs", 3.0)
             return False
         if self.place_busy or self.reset_busy or self.fix_busy:
-            self.toast("Busy: an adaptor change is running", 3.0)
+            self.toast("Busy: changing audio output")
             return False
         mac = self.cfg.get("bt_speaker", "")
         wants = self.place_wants()
         run = self.bt_run or subprocess.run
         self.reset_busy = True
-        self.toast("Restarting Bluetooth...", 4.0)
+        self.toast("Restarting Bluetooth\u2026", 4.0)
 
         def job():
             try:
@@ -8264,7 +11670,7 @@ class App:
                         done, said = bt_place(name, want, run)
                         if not done:
                             msg = said
-                self.toast(msg[:50], 3.0)
+                self.toast(msg if len(msg) <= 29 else msg[:28] + "\u2026", 3.0)
             finally:
                 self.reset_busy = False
                 self.bt["routed"], self.aud_due = "", time.monotonic() + 0.8
@@ -8274,15 +11680,42 @@ class App:
     def reset_check(self, now):
         """(the root edition waited for its service here)"""
 
+    def remove_sound_settings(self):
+        # 0.8.89 store: same WirePlumber removal as cz-dj --remove-settings
+        # 0.8.91: it restarts WirePlumber (up to 10 s, the output drops): never mid-set, never on the UI thread
+        if self.recording_any() or self.rec_arm is not None or any(d.playing or d.preview for d in self.decks):
+            self.toast("Stop the decks and recording first", 2.5, kind="refuse")
+            return
+        if self.fix_busy or self.place_busy or self.reset_busy:
+            self.toast("Busy: changing audio output")
+            return
+        self.fix_busy = self.rm_busy = True
+        self.toast("Removing sound settings: sound restarts", 10.0)   # 0.8.92: say it is working
+
+        def job():
+            try:
+                import czdj_launch
+                czdj_launch.remove_wp_files()
+            except Exception as exc:
+                self.toast("Remove failed: " + str(exc)[:20], 3.0)
+                return
+            finally:
+                self.fix_busy = self.rm_busy = False
+                self.bt["routed"], self.bt["prev"] = "", ""   # 0.8.92: route the new streams again, as bt_fix
+                self.aud_due = time.monotonic() + 2.0
+            self.toast_msg = ""
+            self.popup = ("sound",)
+        threading.Thread(target=job, daemon=True, name="rmset").start()
+
     def bt_fix(self):
         """0.8.7: the Bluetooth audio repair, also in the Cleanup app: BlueALSA off (it grabs the
         A2DP transport and WirePlumber never makes a sink), every paired device unblocked,
         WirePlumber restarted, then the chosen output and the speaker reconnect are applied again."""
         if self.fix_busy or self.place_busy or self.reset_busy:
-            self.toast("Busy: an adaptor change is running", 3.0)
+            self.toast("Busy: changing audio output")
             return False
         if self.cfg.get(*RADIOS["Bluetooth while DJ"]):
-            self.toast("Bluetooth is off while DJ runs", 3.0)
+            self.toast("Bluetooth off while DJ runs", 3.0)
             return False
         self.fix_busy = True
         self.toast("Fixing Bluetooth audio\u2026", 5.0)
@@ -8300,8 +11733,7 @@ class App:
                     said.append("BlueALSA off")
                 elif "password" in out.lower() or "terminal is required" in out.lower():
                     said.append("BlueALSA: password")
-                    if self.pw is None:          # the dialog opens over the menu
-                        self.pw = {"buf": "", "msg": "", "busy": False}
+                    self.popup = ("btfix",)      # 0.8.89 store: no password dialog
                 else:
                     said.append("BlueALSA: " + (out.splitlines()[-1][:24] if out else "failed"))
                 n = 0
@@ -8331,56 +11763,11 @@ class App:
                 self.bt_born, self.bt_next = None, 3.0       # reconnect the speaker soon
                 self.aud_due = time.monotonic() + 5.0        # and put the master back on its output
                 self.bt_status_start(True)
-                self.toast("BT fix: " + ", ".join(said)[:60], 6.0)
+                log_async(print, "bt fix: " + ", ".join(said), file=sys.stderr, flush=True)
+                bad = any(("fail" in x.lower() or "password" in x.lower()) for x in said)
+                self.toast("Bluetooth fix failed" if bad else "Bluetooth audio fixed", 6.0)
         threading.Thread(target=job, daemon=True).start()
         return True
-
-    def pw_key(self, k):
-        """0.8.13: the masked sudo password for the BlueALSA stop. It goes to sudo's stdin only."""
-        p = self.pw
-        if p is None or p["busy"]:
-            return
-        if k in ("esc", "tab"):
-            self.pw = None
-            self.toast("BlueALSA skipped", 2.0)
-        elif k == "backspace":
-            p["buf"], p["msg"] = p["buf"][:-1], ""
-        elif k in ("enter", "kpenter"):
-            if not p["buf"]:
-                p["msg"] = "password required"
-                return
-            pw, p["buf"], p["busy"] = p["buf"], "", True
-            self.bt_fix_root(pw)
-        elif k in CHARS and len(p["buf"]) < 64:
-            p["buf"] += CHARS[k]["leftshift" in self.down or "rightshift" in self.down]
-            p["msg"] = ""
-
-    def bt_fix_root(self, password):
-        """0.8.13: stop BlueALSA with the password just typed, then restart the sound service again"""
-        def job():
-            p = self.pw
-            try:
-                r = subprocess.run(["sudo", "-S", "-p", "", "systemctl", "stop", "bluealsa", "bluealsa-aplay"],
-                                   input=password + "\n", capture_output=True, text=True, timeout=60)
-                out = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()
-                if r.returncode != 0:
-                    wrong = any(s in out.lower() for s in ("incorrect password", "sorry, try again",
-                                                          "no password was provided"))
-                    if p is not None:
-                        p.update(buf="", busy=False,
-                                 msg="wrong password" if wrong else (out.splitlines()[-1][:32] if out else "failed"))
-                    return
-                self.pw = None
-                subprocess.run(["systemctl", "--user", "restart", "wireplumber"], capture_output=True, timeout=30)
-                self.bt["routed"], self.bt["prev"] = "", ""
-                self.bt_born, self.bt_next = None, 3.0
-                self.aud_due = time.monotonic() + 5.0
-                self.bt_status_start(True)
-                self.toast("BlueALSA off: Bluetooth audio repaired", 3.0)
-            except (OSError, subprocess.SubprocessError) as exc:
-                if p is not None:
-                    p.update(buf="", busy=False, msg=str(exc)[:32])
-        threading.Thread(target=job, daemon=True).start()
 
     def fault_check(self, now):
         """0.3.111, once a second: act on a sound fault that does not clear by itself"""
@@ -8402,11 +11789,11 @@ class App:
             self.drops.storm, self.head_t = 0, 0.0
             self.drops.write(f"sound fault ({why}): resetting devices")
             if self.reset_devices():
-                self.toast("Sound fault: resetting devices", 6.0)
+                self.toast("Sound fault: resetting", 6.0)
         else:
             self.fix_quiet = now + 30.0
             self.drops.write(f"sound fault ({why}): told the user")
-            self.toast("SOUND FAULT: esc > Outputs > Reset devices", 8.0)
+            self.toast("Sound fault: Outputs > Reset", 8.0)
 
     def rec_toggle(self):
         """esc > Record mix: start/stop the WAV; a second press cancels an armed start"""
@@ -8417,13 +11804,25 @@ class App:
             self.vid_stop()
             return
         if self.vid.saving:
-            self.toast("Still saving the last recording", 2.5)
+            self.toast("Still saving the last mix", 2.5)
             return
         if self.rec.active:
+            def done(ok, msg):                       # 0.8.42: the WAV's fsync runs off the UI thread
+                self.rec_lm_end(ok)
+                if not ok:
+                    log_async(print, "rec stop: " + str(msg or "cannot stop"), file=sys.stderr, flush=True)
+                try:
+                    dur = self.rec.status()[1]
+                except (AttributeError, IndexError, TypeError):
+                    dur = 0.0
+                self.toast("Record: " + err_text(msg or "cannot stop") if not ok else
+                           saved_text(self.rec.path or msg or "~/djmix", dur), 2.5)
+            sa = getattr(self.rec, "stop_async", None)
+            if sa is not None:
+                sa(done)
+                return
             r = self.rec.toggle()                    # core returns (ok, msg) or a bool
-            ok, msg = r if isinstance(r, tuple) else (bool(r), "")
-            self.toast("REC error: " + str(msg or "cannot stop") if not ok else
-                       "Saved " + str(self.rec.path or msg or "~/djmix"), 2.5)
+            done(*(r if isinstance(r, tuple) else (bool(r), "")))
             return
         if self.rec_start_i and not self.master_audible():
             self.rec_arm_start("mix")
@@ -8474,11 +11873,13 @@ class App:
         return None
 
     def restore_last_tracks(self):
+        # 0.8.89 store: only path strings are restored
         saved = self.cfg.get("last_tracks")
         if not isinstance(saved, list):
             return
+        saved = [p if isinstance(p, str) else None for p in saved[:2]]   # 0.8.91: keep deck positions
         reloaded = False
-        for di, p in enumerate(saved[:2]):
+        for di, p in enumerate(saved):
             safe = self.safe_last_path(p)
             if safe:
                 self.load_to(di, safe, force=True)
@@ -8490,6 +11891,7 @@ class App:
         """show a NAS folder: listed in a thread (the network can be slow); start: the configured first
         folder, which falls back to the share's top if it can't be listed"""
         self.net_path, self.net_list, self.net_err, self.net_busy = path, [], "", True
+        self.cfg_dirty = self.cfg_dirty or time.monotonic()
         self.flat_entries, self.flat_rows, self.flat_by_key = [], [], []
         self.entries, self.sel, self.top = [("..", True)], 0, 0
         self.first_item()
@@ -8503,6 +11905,14 @@ class App:
                 return self.net_open("")
             self.net_list, self.net_err, self.net_busy = lst or [], err, False
             self.list_dir()
+            # 0.8.82 save: re-apply the saved library row once the restored NAS listing arrives
+            if self._lib_row_restore is not None:
+                row = self._lib_row_restore
+                self._lib_row_restore = None
+                i = next((i for i, e in enumerate(self.entries) if e[0] == row and e[1] != "group"), None)
+                if i is not None:
+                    self.sel = i
+                    self.lib_show()
         threading.Thread(target=job, daemon=True).start()
 
     def usb_scan(self, wait=False):
@@ -8524,7 +11934,8 @@ class App:
             if rb:
                 mp, err = U.mount(rb[0])         # mount it (read-only where the system allows)
                 if not mp:
-                    self.toast("USB: " + err, 2.5)
+                    log_async(print, "USB mount: " + str(err), file=sys.stderr, flush=True)
+                    self.toast("USB: " + err_text(err), 2.5)
                     rb = None
             old = self.rb
             if rb and self.rb != mp:
@@ -8546,7 +11957,7 @@ class App:
                 threading.Thread(target=scan_cues, daemon=True).start()
                 if self.net_path is None:
                     self.dir, self.sel, self.top = self.rb_root, 0, 0
-                    self.mode = "lib"
+                    self.set_mode("lib")
                     self.first_item()
                     self.list_dir()
                     self.toast("Rekordbox USB \u25b8 Contents", 2.0)
@@ -8563,7 +11974,10 @@ class App:
                 if not wait and self.net_path is None and self.at_top() and not self.rb:
                     cur = self.entries[self.sel][0] if self.entries else None
                     self.list_dir()
-                    self.sel = next((i for i, e in enumerate(self.entries) if e[0] == cur), self.sel)
+                    if LISTBG:                # 0.8.85 load: put the cursor back when the scan has landed
+                        self._reselect = cur
+                    else:
+                        self.sel = next((i for i, e in enumerate(self.entries) if e[0] == cur), self.sel)
             self.usb_busy = False
 
         def run():
@@ -8588,7 +12002,8 @@ class App:
                 self.toast_t = 0
                 return
             if not mp:
-                self.toast("USB: " + err, 2.5)
+                log_async(print, "USB mount: " + str(err), file=sys.stderr, flush=True)
+                self.toast("USB: " + err_text(err), 2.5)
                 return
             self.usb_mp[mp] = (dev, lab)
             if self.net_path is None and self.at_top() and self.mode == "lib":
@@ -8652,8 +12067,73 @@ class App:
         self.flat_entries, self.flat_rows, self.flat_by_key = flat, rows, by
 
     def list_dir(self):
+        # 0.8.85 load: the scan is os.listdir + an isdir per name + nas_view + the BPM tags of a sort,
+        # and it ran inside the key press. CZDJ_LISTBG: a worker scans against a snapshot and leaves its
+        # result in one attribute; the UI keeps the list it has and swaps the new one in on its next
+        # frame (poll_listdir), then does what the old tail did here (the folder's first item, lib_show).
+        # CZDJ_LISTBG=0: scan and swap in one go, on the UI thread, exactly as before.
+        if LISTBG and self.entries:            # nothing on screen yet (the first listing): nothing to keep
+            self._list_scan_async()
+            return
         self._list_dir()
-        if self.dir != self.cfg.get("dir"):     # 0.3.142: the folder is saved too
+        self._list_done()
+
+    def _list_scan_async(self):
+        """start one folder scan on a worker for the state the UI has now; the last call wins"""
+        self._list_gen += 1
+        st = self._list_state()
+        threading.Thread(target=self._list_work, args=(self._list_gen, st), daemon=True,
+                         name="libscan").start()
+
+    def _list_state(self):
+        """what _list_dir reads, taken on the UI thread: one snapshot per scan (see _ListShadow)"""
+        return {"rec_view": self.rec_view, "rec": self.rec, "rec_map": dict(self.rec_map),
+                "browse_mode": self.browse_mode, "flat_entries": self.flat_entries,
+                "entries": self.entries, "sel": self.sel, "top": self.top, "vmap": self.vmap,
+                "native_entries": self.native_entries, "net_path": self.net_path,
+                "net_list": self.net_list, "net_info": self.net_info, "sort_bpm": self.sort_bpm,
+                "dir": self.dir, "usb": self.usb, "rb_root": self.rb_root, "net": self.net}
+
+    def _list_work(self, gen, st):
+        """the worker: the same _list_dir, on a shadow of the app; nothing of the screen is touched"""
+        sh = _ListShadow(self, st)
+        try:
+            App._list_dir(sh)
+        except Exception as e:                 # a scan that failed keeps the old list (it never raises today)
+            log_async(print, "library scan: " + str(e), file=sys.stderr, flush=True)
+            return
+        self._list_res = (gen, sh, st["sel"], st["top"])   # one attribute: the UI thread's whole hand-over
+
+    def poll_listdir(self):
+        """UI thread: put a finished scan in, unless the UI has since asked for another folder"""
+        r = self._list_res
+        if r is None:
+            return
+        self._list_res = None
+        gen, sh, sel0, top0 = r
+        if gen != self._list_gen:
+            return                             # another folder was asked for: that scan will land
+        st = sh.s
+        if (st["dir"], st["net_path"], st["rec_view"], st["browse_mode"]) != \
+                (self.dir, self.net_path, self.rec_view, self.browse_mode):
+            self._list_scan_async()            # the state moved on while the scan ran: scan it again
+            return
+        w = sh.w
+        for k, v in w.items():
+            if k not in ("sel", "top"):
+                setattr(self, k, v)
+        n = len(self.entries)
+        # 0.8.85 load: the scan clamped the cursor it was asked about. A cursor the DJ moved while the
+        # scan ran is kept (clamped to the list that just landed), so a fast down/down/load stands.
+        s = w.get("sel")
+        self.sel = s if (s is not None and self.sel == sel0) else min(self.sel, max(0, n - 1))
+        t = w.get("top")
+        self.top = t if (t is not None and self.top == top0) else min(self.top, max(0, n - 8))
+        self._list_done()
+
+    def _list_done(self):
+        """0.8.85 load: what follows a listing (was the tail of list_dir)"""
+        if self.dir != _cfg_str(self.cfg, "dir", MUSIC):
             self.cfg_dirty = self.cfg_dirty or time.monotonic()
         if self._first and not (self.net_path is not None and self.net_busy):
             self._first = False
@@ -8759,44 +12239,75 @@ class App:
         if getattr(d, "pending", None) == path and self.jobs.pending(path):
             self.toast(f"Deck {d.name}: still analysing")   # 0.3.35: a second press queued a second load,
             return                                          # which reset the deck when the analysis ended
-        if d.playing and not force and not self.confirm_ok(di, path):
-            self.confirm = (di, path, time.monotonic())
-            self.toast(f"Deck {d.name} is playing: again to load")
+        if not force and self.load_needs_confirm(di, path):
             return
         self.confirm = None
         self.unload(di)
-        pcm, npz = A.paths(path, CACHE)
         d.status, d.progress = "ANALYSING", 0.0
         d.pending = path
         d.autoplay = self.autoplay
+        if LOADBG:
+            # 0.8.85 load: the cache look-up (two npz reads: current()'s "ver" and the info) and, for a
+            # first-minute cache, early_load's _prepare were on the UI thread inside this key press.
+            # A worker takes the same branch and does the same work; the deck's data still lands by the
+            # same attribute swap and the engine still gets it through _swap under its lock.
+            threading.Thread(target=self._load_start, args=(di, path), daemon=True,
+                             name="load").start()
+            return
+        self._load_start(di, path)
+
+    def _load_start(self, di, path):
+        """0.8.85 load: which way a track reaches its deck (a full cache, a first-minute one, the analyser)"""
+        d = self.decks[di]
+        try:
+            empty = os.path.getsize(path) == 0     # 0.8.90: no analyser start (seconds under load) to learn that
+        except OSError:
+            empty = True
+        if empty:
+            self.finish_load(di, path, None)
+            return
+        pcm, npz = A.paths(path, CACHE)
         if os.path.exists(pcm) and os.path.exists(npz) and current(npz):
             info = A.load(npz)
             if int(info.get("partial", 0)):
                 # a first-minute cache: play it now, and finish the rest behind the decks
                 self.early_load(di, path, npz, quiet=True)
                 self.jobs.add(path, lambda p, z, di=di: self.finish_load(di, p, z), front=True)
-                self.toast(f"Deck {d.name}: live, analysing the rest")
+                self.toast(f"Deck {d.name}: live, analysing more")
             else:
                 threading.Thread(target=self.finish_load, args=(di, path, npz), daemon=True).start()
-                self.toast(f"Loading deck {d.name}")
+                self.toast(f"Loading deck {d.name}\u2026")
         else:
             self.jobs.add(path, lambda p, z, di=di: self.finish_load(di, p, z),
                           early=lambda p, z, di=di: self.early_load(di, p, z),
                           grow=lambda p, n, di=di: self.grow_load(di, p, n), front=True)
-            self.toast(f"Loading deck {d.name}")
+            self.toast(f"Loading deck {d.name}\u2026")   # 0.8.83 ux: ellipsis like cached path
 
     def confirm_ok(self, di, path):
         """0.8.29: the second press confirms only within 3 s of the first"""
         c = self.confirm
         return bool(c) and c[:2] == (di, path) and time.monotonic() - c[2] < 3.0
 
+    def load_needs_confirm(self, di, path):
+        """a playing deck or a running recording needs a second press within 3 s"""
+        d = self.decks[di]
+        if self.confirm_ok(di, path):
+            return False
+        if d.playing:
+            msg = f"Deck {d.name} is playing: again to load"
+        elif self.recording_any():
+            msg = f"Deck {d.name}: recording, again to load"
+        else:
+            return False
+        self.confirm = (di, path, time.monotonic())
+        self.toast(msg)
+        return True
+
     def net_load(self, di, name):
         """a NAS track: load its copy on the card, or copy it first (poll_fetch loads it when it is there)"""
         d = self.decks[di]
         local = self.path_of(name)
-        if d.playing and not self.confirm_ok(di, local):
-            self.confirm = (di, local, time.monotonic())
-            self.toast(f"Deck {d.name} is playing: again to load")
+        if self.load_needs_confirm(di, local):
             return
         self.confirm = None
         self.net_last = self.net_path            # also when the copy is already on the card
@@ -8821,22 +12332,28 @@ class App:
             d.pending, d.status, d.progress = local, "STREAMING", 0.0
             d.autoplay = self.autoplay
             self.fetch[di] = None
-            if os.path.exists(pcm) and os.path.exists(npz) and current(npz):
-                info = A.load(npz)
-                if int(info.get("partial", 0)):
-                    self.early_load(di, local, npz, quiet=True)
-                    self.jobs.err.pop(local, None)
-                    self.jobs.add(local, lambda p, z, di=di: self.finish_load(di, p, z), front=True,
-                                  extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)])
+            def by_cache(di=di, local=local, pcm=pcm, npz=npz, rp=rp, size=size, mt=mt):
+                # 0.8.85 load (CZDJ_LOADBG): the same two npz reads, on a worker instead of the key press
+                if os.path.exists(pcm) and os.path.exists(npz) and current(npz):
+                    info = A.load(npz)
+                    if int(info.get("partial", 0)):
+                        self.early_load(di, local, npz, quiet=True)
+                        self.jobs.err.pop(local, None)
+                        self.jobs.add(local, lambda p, z, di=di: self.finish_load(di, p, z), front=True,
+                                      extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)])
+                    else:
+                        threading.Thread(target=self.finish_load, args=(di, local, npz), daemon=True).start()
                 else:
-                    threading.Thread(target=self.finish_load, args=(di, local, npz), daemon=True).start()
+                    self.jobs.err.pop(local, None)
+                    self.jobs.add(local, lambda p, z, di=di: self.finish_load(di, p, z),
+                                  early=lambda p, z, di=di: self.early_load(di, p, z),
+                                  grow=lambda p, n, di=di: self.grow_load(di, p, n), front=True,
+                                  extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)])
+            if LOADBG:
+                threading.Thread(target=by_cache, daemon=True, name="load").start()
             else:
-                self.jobs.err.pop(local, None)
-                self.jobs.add(local, lambda p, z, di=di: self.finish_load(di, p, z),
-                              early=lambda p, z, di=di: self.early_load(di, p, z),
-                              grow=lambda p, n, di=di: self.grow_load(di, p, n), front=True,
-                              extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)])
-            self.toast(f"Loading deck {d.name} from the NAS")
+                by_cache()
+            self.toast(f"Loading deck {d.name} from NAS\u2026")
             return
         self.unload(di)
         d.pending, d.status, d.progress = local, "COPYING", 0.0
@@ -8905,13 +12422,13 @@ class App:
     def tag_toggle(self):
         it = self.tag_item(self.sel)
         if it is None:
-            self.toast("Tick files and folders on USB or the NAS", 1.6)
+            self.toast("Tick files and folders first", kind="refuse")
         else:
             st = self.tag_state(it["key"])
             if st == 2:
                 del self.tags[it["key"]]
             elif st == 1:
-                self.toast("Its folder is ticked", 1.2)
+                self.toast("Its folder is ticked", 1.2, kind="refuse")   # 0.8.83 ux: refusal always shows
             else:
                 self.tags[it["key"]] = it
         if self.sel < len(self.entries) - 1:
@@ -8924,9 +12441,9 @@ class App:
                 self.card_copy.cancel()
             else:
                 self.copy_stop_t = time.monotonic()
-                self.toast("s again: stop copying", 2.5)
+                self.toast("S again: stop copying", 2.5)
         elif not self.tags:
-            self.toast("space ticks files and folders first", 1.6)
+            self.toast("Tick files and folders first", kind="refuse")   # 0.8.83 ux: refusal always shows
         else:
             self.copy_stop_t = 0.0
             self.card_copy = CardCopy(self.tags.values(), self.copy_held, self.copy_rate,
@@ -8968,12 +12485,13 @@ class App:
         elif c.stop.is_set():
             msg = f"Copy stopped: {c.copied} copied"
         elif c.failed:
-            msg = f"{c.copied} copied, {c.failed} failed: {c.lasterr}"[:50]
+            msg = f"{c.copied} copied, {c.failed} failed"
         elif c.copied:
-            msg = f"Copied {c.copied} to the card" + (f", {c.skipped} there" if c.skipped else "")
+            msg = f"Copied {c.copied} to card" + (f", {c.skipped} skipped" if c.skipped else "")
         else:
-            msg = "All on the card already" if c.skipped else "No music in the ticked folders"
-        self.toast(msg, 4.0)
+            msg = "All on the card already" if c.skipped else "No music in ticked folders"
+        log_async(print, "copy: " + str(msg), file=sys.stderr, flush=True)
+        self.toast(msg if len(msg) <= 29 else msg[:28] + "\u2026", 4.0)
         if self.net_path is None and not self.rec_view and U.root_of(self.dir, {MUSIC: 0}):
             self.list_dir()
 
@@ -8992,7 +12510,8 @@ class App:
                 self.fetch[di] = None
                 if F.err:
                     d.status = ""
-                    self.toast("NAS: " + F.err, 2.5)
+                    log_async(print, "NAS: " + str(F.err), file=sys.stderr, flush=True)
+                    self.toast("NAS: " + err_text(F.err), 2.5)
                 else:
                     self.load_to(di, local, force=True)
                     N.prune(CACHE, keep={x.path for x in self.decks if x.path} | {local})
@@ -9011,7 +12530,18 @@ class App:
         for z in ZOOMS:
             k = 100 // z
             n = len(wave) // k * k
-            zw.append(wave[:n].reshape(-1, k, 4).max(axis=1) if k > 1 else wave)
+            if PREPZW and k > 1:
+                # 0.8.87 prep: chunked reduction, time.sleep(0) hands the GIL back between chunks
+                out = np.empty((n // k, 4), wave.dtype)
+                step = 512 * k
+                for i in range(0, n, step):
+                    j = min(i + step, n)
+                    out[i // k:j // k] = wave[i:j].reshape(-1, k, 4).max(axis=1)
+                    if j < n:
+                        _SLEEP0(0)
+                zw.append(out)
+            else:
+                zw.append(wave[:n].reshape(-1, k, 4).max(axis=1) if k > 1 else wave)
         ov = self.make_overview(wave)
         key = os.path.basename(npz)[:-4]
         t = self.cfg.setdefault("tracks", {}).setdefault(key, {})   # writable: an RB cue may be imported
@@ -9030,6 +12560,7 @@ class App:
         cue = cue0 * SR if cue0 is not None else None
         if cue is None or cue >= len(pcm) - 2 * SR:     # 0.3.34: a cue left at the very end made the deck unplayable
             cue = loud[0] * A.HOP if len(loud) else 0.0
+        grid0 = bar_at(grid0, float(info["bpm"]), cue)
         return info, pcm, pcm_path, zw, ov, key, grid0, cue
 
     def _ring(self, di, d, fd, n, keep=False):
@@ -9094,7 +12625,7 @@ class App:
         _meta.pop(key, None)
         self.prefetch(d, float(cue))
         if not quiet:
-            self.toast(f"Deck {d.name}: live, analysing the rest", 2.0)
+            self.toast(f"Deck {d.name}: live, analysing more")
 
     def grow_load(self, di, path, frames):
         """more of the track has been decoded: extend the deck's PCM without touching its playhead"""
@@ -9131,7 +12662,9 @@ class App:
         if not npz:
             d.status = ""
             e = self.jobs.err.pop(path, "")
-            self.toast("NAS: " + e if e else "Could not read that track", 2.5 if e else 1.6)
+            if e:
+                log_async(print, "NAS: " + str(e), file=sys.stderr, flush=True)
+            self.toast("NAS: " + err_text(e) if e else "Could not read that track", 2.5 if e else 1.6)
             return
         upgrade = d.partial and d.path == path and d.pcm is not None
         t0 = time.monotonic()
@@ -9184,6 +12717,8 @@ class App:
                 self._ramp_gain(di, path, old_gain, gain)
             _meta.pop(key, None)
             self.prefetch(d)
+            if GCCTL is not None:
+                GCCTL.settle()                     # GCCTL (w4): the load's garbage is permanent-free
             return
         try:
             fd = os.open(pcm_path, os.O_RDONLY)
@@ -9216,6 +12751,8 @@ class App:
         del old
         _meta.pop(key, None)
         self.prefetch(d, float(cue))
+        if GCCTL is not None:
+            GCCTL.settle()                         # GCCTL (w4): the load's garbage is permanent-free
 
     def prefetch(self, d, pos=None, secs=None):
         """ask the kernel to read the track ahead (from the SD card) so the audio thread never waits on it"""
@@ -9237,12 +12774,25 @@ class App:
         n = len(wave)
         edges = np.linspace(0, n, W + 1).astype(int)
         cols = np.zeros((W, 4), np.float32)
-        for i in range(W):
-            a, b = edges[i], max(edges[i] + 1, edges[i + 1])
-            if a < n:
-                seg = wave[a:min(b, n)]
-                cols[i, 0] = seg[:, 0].max()
-                cols[i, 1:] = seg[:, 1:].mean(axis=0) * 1.25
+        if PREPOV and n >= W:                    # 0.8.87 prep: vectorised, same edges and columns
+            starts, ends = edges[:-1], edges[1:]
+            cols[:, 0] = np.maximum.reduceat(wave[:, 0], starts)
+            cs = np.zeros((n + 1, 3), np.float64)
+            for i in range(0, n, 4096):      # 0.8.87 prep: chunk the cumsum, hand the GIL back between
+                j = min(i + 4096, n)
+                np.cumsum(wave[i:j, 1:], axis=0, dtype=np.float64, out=cs[i + 1:j + 1])
+                if i:
+                    cs[i + 1:j + 1] += cs[i]
+                if j < n:
+                    _SLEEP0(0)
+            cols[:, 1:] = (cs[ends] - cs[starts]) / (ends - starts)[:, None] * 1.25
+        else:
+            for i in range(W):
+                a, b = edges[i], max(edges[i] + 1, edges[i + 1])
+                if a < n:
+                    seg = wave[a:min(b, n)]
+                    cols[i, 0] = seg[:, 0].max()
+                    cols[i, 1:] = seg[:, 1:].mean(axis=0) * 1.25
         cols[:, 1:] = np.clip(cols[:, 1:] / (np.percentile(cols[:, 1:], 98, axis=0) + 1e-6), 0, 1) * 255
         half = h / 2
         yy = np.abs(np.arange(h) - (h - 1) / 2)[:, None]
@@ -9290,7 +12840,7 @@ class App:
     def do_sync(self, d):
         o = self.other(d)
         if not d.loaded or not o.loaded:
-            self.toast("Load both decks to sync")
+            self.toast("Load both decks to sync", kind="refuse")
             return
         if d.sync:
             d.sync = False
@@ -9331,13 +12881,16 @@ class App:
         if not d.loaded:
             if getattr(d, "pending", None) and d.status:   # 0.8.39: pressed while loading: play when ready
                 d.autoplay = not getattr(d, "autoplay", False)
-                self.toast(f"Deck {d.name}: " + ("plays when loaded" if d.autoplay else "won't play when loaded"))
+                self.toast(f"Deck {d.name}: " + ("plays on load" if d.autoplay else "won't play on load"))
             return
         if d.preview:
             d.preview, d.playing = False, True
         elif d.playing:
             d.playing = False
         else:
+            if getattr(self, "rm_busy", False):   # 0.8.92: WirePlumber is restarting
+                self.toast("Wait: sound settings are being removed", 2.0, kind="refuse")
+                return
             if d.pos >= d.n - 1:
                 d.jump = d.cue
             d.end = False
@@ -9395,11 +12948,14 @@ class App:
                 self.hot_cue(d, j, True)
 
     def load_hot(self, d):
-        v = self.cfg.get("tracks", {}).get(d.key, {}).get("hot")
+        tracks = self.cfg.get("tracks")
+        t = tracks.get(d.key) if isinstance(tracks, dict) else None
+        v = t.get("hot") if isinstance(t, dict) else None   # 0.8.89 store: safe nested read
         v = v if isinstance(v, list) else []
         hot = [None] * 4
         for j, x in enumerate(v[:4]):
-            if isinstance(x, (int, float)) and 0.0 <= x * SR < d.n:
+            if (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                    and 0.0 <= x * SR < d.n):
                 hot[j] = x * SR
         d.hot = hot
 
@@ -9422,19 +12978,19 @@ class App:
             if d.hot[j] is not None:
                 d.hot[j] = None
                 self.store_hot(d)
-                self.pop(name + " cleared", 0.8)
+                self.pop(name + " cleared")
             return
         if d.hot[j] is None:
             d.hot[j] = max(0.0, min(d.n - 1.0, d.pos))  # exactly where it is, like CUE
             self.store_hot(d)
-            self.pop(name + " set", 0.8)
+            self.pop(name + " set")
             return
         live = d.playing or d.preview
         t = self.phase_jump(d, d.hot[j]) if live else d.hot[j]
         t = min(max(t, 0.0), d.n - 1.0)
         if d.loop and not (d.loop[0] <= t < d.loop[1]):
             d.loop = None
-            self.pop(f"Loop {d.name} off", 0.8)       # 0.8.29: a jump out of the loop says so
+            self.pop(f"Loop {d.name} off")       # 0.8.29: a jump out of the loop says so
         d.end = False
         d.jump = t
         if not live:
@@ -9446,7 +13002,7 @@ class App:
             return
         if d.loop:
             if d.loop_beats < 1 and (d.playing or d.preview) and 0 <= d.c.spos < d.n:
-                d.jump = d.c.spos            # 0.8.25: a short loop rolls: back in time with the other deck
+                d.jump_shadow(d.c.spos)      # 0.8.25: a short loop rolls: back in time with the other deck
             d.loop = None
             return
         p = d.pos
@@ -9467,19 +13023,22 @@ class App:
     def loop_size(self, d, sign):
         i = LOOP_SIZES.index(d.loop_beats if d.loop_beats in LOOP_SIZES else 4)
         i = int(np.clip(i + sign, 0, len(LOOP_SIZES) - 1))
-        d.loop_beats = LOOP_SIZES[i]
+        old_beats, d.loop_beats = d.loop_beats, LOOP_SIZES[i]
         self.loop_last = d.idx
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
         if d.loop:
             L = d.loop_beats * d.beatlen()
             sp = d.c.spos
             bl = d.beatlen()
-            if d.loop_beats < 1 and L > 0 and bl > 0 and 0 <= sp < d.n:
+            # 0.8.59: back up from a short loop (1/2 -> 1) rolls too: the 1-beat loop is the whole beat the track
+            # is in, played from where the track would be. It kept the 1/2 loop's start (maybe mid-beat) and the
+            # short loop's place, so every 1 -> 1/2 -> 1 moved the loop further off the beat
+            if (d.loop_beats < 1 or old_beats < 1) and d.loop_beats <= 1 and L > 0 and bl > 0 and 0 <= sp < d.n:
                 t = sp - round((sp - d.pos) / bl) * bl   # 0.8.25: in time with the track's shadow, whole beats
                 s = self.loop_grid(d, t, L)              # back to stay on the same bit of the track
                 d.loop = (s, s + L)
                 if d.playing or d.preview:
-                    d.jump = t
+                    d.jump_shadow(t)
                 return self.loop_size_pop(d)
             s = d.loop[0]
             e = s + L
@@ -9490,7 +13049,7 @@ class App:
 
     def loop_size_pop(self, d):
         lb = d.loop_beats
-        self.pop(f"Loop {d.name} {lb:g} beats" if lb >= 1 else f"Loop {d.name} 1/{round(1 / lb)} beat", 0.8)
+        self.pop(f"Loop {d.name} {lb:g} beats" if lb >= 1 else f"Loop {d.name} 1/{round(1 / lb)} beat")
 
     def target(self, di):
         """0.3.125: the held key Del / 0 changes on deck di (loop / EQ / filter / volume), else tempo"""
@@ -9545,7 +13104,9 @@ class App:
     def adj_pop(self, hint=True, secs=ADJ_IDLE):
         a = self.active()
         if a is not None:
-            self.pop(self.adj_text(*a) + (": Del / 0" if hint else ""), secs)
+            # 0.8.83 ux: hint shows regardless of the kind's popup switch
+            self.pop(self.adj_text(*a) + (": Del / 0" if hint else ""), secs,
+                     kind="warnings" if hint else None)
 
     def hp_lit(self, d):
         """0.3.118: a headphone symbol: 2 (green) in phones volume mode, else cued or not"""
@@ -9624,7 +13185,7 @@ class App:
         a = self.active()
         if a is None:
             if dt is None:
-                self.toast("Tap an EQ, filter or volume key first", 1.2)   # (the arrows only; F / X are deck keys then)
+                self.toast("Tap a control key first")   # (the arrows only; F / X are deck keys then)
             return
         di, what, i = a
         self.act[3] = time.monotonic()
@@ -9667,7 +13228,7 @@ class App:
         elif what == "gain":
             self.gain_step(di, sign * (0.5 if dt is None else 6.0 * dt))
         if what != "loop":
-            self.pop(self.adj_text(di, what, i), 0.8)
+            self.pop(self.adj_text(di, what, i))
 
     def fxpick_open(self, di, j):
         """0.3.188: two FX buttons held: all the effects, for FX button j + 1"""
@@ -9685,24 +13246,25 @@ class App:
             self.fxpick = None
             self.fx_buttons[j] = v
             self.cfg["fx_btn"] = list(self.fx_buttons)
+            self.cfg_dirty = time.monotonic()   # 0.8.82 save: schedule the choice to be written
             d = self.decks[di]
             if d.loaded:                             # on, as a press of that button
                 d.c.fx, d.c.fx_p_on = v, 0
                 self.fx_last = di
             self.pop(f"FX button {j + 1}: {FX_NAMES[v]}", 1.2)
-        elif k == "esc":
+        elif k in ("esc", "backspace"):   # 0.8.83 ux: backspace cancels like esc
             self.fxpick = None
 
     def fx_cycle(self, di):
         """0.3.135: Shift+5 / 6: off, JET, ZIP, WAH"""
         d = self.decks[di]
         if not d.loaded:
-            self.toast(f"Deck {d.name}: load a track first", 1.0)
+            self.toast(f"Deck {d.name}: load a track first")
             return
         d.c.fx = (d.c.fx + 1) % len(FX_NAMES)
         self.fx_last = di                        # Del / 0 sweep the deck changed last
         self.fx_dirs()
-        self.pop(f"Effect {d.name}: {FX_NAMES[d.c.fx] or 'off'}", 1.0)
+        self.pop(f"Effect {d.name}: {FX_NAMES[d.c.fx] or 'off'}")
 
     def fx_sweeps(self, d):
         """Del / 0 can sweep the effect: it is on and the deck is heard"""
@@ -9734,7 +13296,7 @@ class App:
 
     def nudge_pop(self, d, sign):
         what = "Nudge" if d.playing else "Search"
-        self.pop(f"{what} {d.name} {'forward' if sign > 0 else 'back'}", 0.8)
+        self.pop(f"{what} {d.name} {'forward' if sign > 0 else 'back'}")
 
     def nudge_key(self, d, sign, press):
         if not d.loaded:
@@ -9764,7 +13326,7 @@ class App:
         t = min(max(t, 0.0), d.n - 1.0)
         if d.loop and not (d.loop[0] <= t < d.loop[1]):
             d.loop = None
-            self.pop(f"Loop {d.name} off", 0.8)       # 0.8.29: a jump out of the loop says so
+            self.pop(f"Loop {d.name} off")       # 0.8.29: a jump out of the loop says so
         d.end = False
         d.jump = t
         if not (d.playing or d.preview):
@@ -9779,7 +13341,7 @@ class App:
     def xf_pop(self):
         v = self.eng.xf - 0.5
         t = "centre" if abs(v) < 0.005 else f"{'B' if v > 0 else 'A'} {round(abs(v) * 200)}%"
-        self.pop("Crossfader " + t, 0.8)
+        self.pop("Crossfader " + t)
 
     def auto_mix(self):
         """space: mix from the deck you hear to the other one along the active preset (fewer bars if the track ends
@@ -9799,7 +13361,7 @@ class App:
         if not o.loaded or not o.playing:
             o, i = i, o
             if not (o.loaded and o.playing):
-                self.toast("Play a deck to mix from")
+                self.toast("Play a deck to mix from", kind="refuse")
                 return
         if not i.loaded:
             self.toast("Load the other deck first")
@@ -9872,6 +13434,8 @@ class App:
 
     def key(self, k, v):
         self.key_last = time.monotonic()
+        if v:
+            self.in_src = "key"
         if v == 1:                                    # 0.3.139: remapped on the mixer; repeat, release match
             to = km_load(self.cfg.get("keymap")).get(k, k) if self.mixing_keys() else k
             self.phys[k] = to
@@ -9922,15 +13486,12 @@ class App:
             return
         if self.popup is not None:
             if v:
-                if k == "n" and self.popup[0] == "ok":
-                    self.rename_from = self.popup[1]
-                    self.edit = ["MixName", self.popup[1]]
-                elif k in ("enter", "esc", "space"):
+                if k in ("enter", "esc", "space", "backspace"):   # 0.8.83 ux: dead MIX SAVED n branch removed
                     self.popup = None
             return
         if self.video_play is not None:
             if v:
-                if k in ("esc", "tab"):
+                if k in ("esc", "tab", "backspace"):
                     self.video_stop()
                 elif k == "space":
                     self.video_play.toggle()
@@ -9970,7 +13531,7 @@ class App:
                     self.fx_swp.add(k)
                     d = self.decks[self.fx_target()]
                     d.c.fx_k_on = 0                        # 0.3.184: the keys take over from the knob
-                    self.pop(f"{FX_NAMES[d.c.fx]} {d.name} sweep {'up' if k == 'backspace' else 'down'}", 0.8)
+                    self.pop(f"{FX_NAMES[d.c.fx]} {d.name} sweep {'up' if k == 'backspace' else 'down'}")
                     self.fx_dirs()
                 elif r:
                     self.fx_keys.add(k)
@@ -10010,13 +13571,13 @@ class App:
                 if v == 1:
                     self.do_sync(d)
                     if d.loaded and self.other(d).loaded:
-                        self.pop(f"Sync {d.name} {'on' if d.sync else 'off'}", 1.0)
+                        self.pop(f"Sync {d.name} {'on' if d.sync else 'off'}")
                 return
             if k == km["loop"]:
                 if v == 0 and k not in self.used:
                     self.loop_toggle(d)
                     if d.loaded:
-                        self.pop(f"Loop {d.name} {f'on: {d.loop_beats:g} beats' if d.loop else 'off'}", 1.0)
+                        self.pop(f"Loop {d.name} {f'on: {d.loop_beats:g} beats' if d.loop else 'off'}")
                 self.used.discard(k)
                 return
             if k in (km["minus"], km["plus"]):
@@ -10029,7 +13590,7 @@ class App:
                     if k not in self.used:
                         if self.tap_ctl(k, di, "eq", i):
                             d.kill[i] = not d.kill[i]
-                            self.pop(self.adj_text(di, "eq", i), 1.0)
+                            self.pop(self.adj_text(di, "eq", i))
                     self.used.discard(k)
                 return
             if k == km["filt"]:
@@ -10037,7 +13598,7 @@ class App:
                     if k not in self.used:
                         if self.tap_ctl(k, di, "filt"):
                             d.filt = 0.0
-                            self.pop(self.adj_text(di, "filt"), 1.0)
+                            self.pop(self.adj_text(di, "filt"))
                     self.used.discard(k)
                 return
             if k == km["vol"]:
@@ -10052,7 +13613,7 @@ class App:
                     self.ffw.add(k)                  # 0.3.139: one beat now, held: winds on
                     d.nudge, d.nudge_sign = 0.0, 0
                     self.wind(d, s * d.beatlen())
-                    self.pop(f"{'Forward' if s > 0 else 'Rewind'} {d.name}", 0.8)
+                    self.pop(f"{'Forward' if s > 0 else 'Rewind'} {d.name}")
                     return
                 if k in self.ffw:
                     self.ffw.discard(k)
@@ -10076,7 +13637,7 @@ class App:
         if k in ("leftctrl", "rightctrl"):           # 0.3.120: the BT speaker volume (tap, then Del / P)
             if v == 1:
                 if not self.bt_on:
-                    self.toast("Bluetooth is off", 1.5)
+                    self.toast("Bluetooth is off", 1.5, kind="refuse")
                 else:
                     self.tap_ctl(k, 2, "btv")
                     if self.active() is not None:
@@ -10093,7 +13654,7 @@ class App:
             return
         if k in ("minus", "equal") and v in (1, 2):           # headphone volume (held: repeats)
             self.phones_vol(1 if k == "equal" else -1)
-            self.pop(f"Phones volume {round(MIX.pvol * 100)}%", 1.0)
+            self.pop(f"Phones volume {round(MIX.pvol * 100)}%")
             return
         if v != 1:
             return
@@ -10115,12 +13676,13 @@ class App:
         elif k == "leftalt":
             self.zoom = (self.zoom + 1) % len(ZOOMS)
             self.cfg_dirty = time.monotonic()
-            self.pop(f"Zoom {ZOOMS[self.zoom]} px/s", 0.8)
+            self.pop(f"Zoom {self.zoom + 1} of {len(ZOOMS)}")
         elif k == "tab":
-            self.mode = "lib"
+            self.set_mode("lib")
             self.list_dir()
         elif k == "esc":
-            self.mode, self.menu = "menu", MENU
+            self.set_mode("menu")   # 0.8.83 ux: clear toast on screen change
+            self.menu = MENU
             self.menu_i = max(0, min(self.menu_mem.get("main", 0), len(MENU) - 1))   # where you left
             self.btv_refresh()
 
@@ -10271,12 +13833,12 @@ class App:
                 self.sel = min(n - 1, self.sel + page)
             self.lib_skip(1)
         elif k in ("tab",):
-            self.mode = "mix"
+            self.set_mode("mix")
             self.cfg_dirty = self.cfg_dirty or time.monotonic()   # 0.8.29: the row is saved
         elif k == "space" and not self.rec_view:
             if "leftshift" in self.down:
                 self.tags.clear()
-                self.toast("Ticks cleared", 1.0)
+                self.toast("Ticks cleared")
             elif n:
                 self.tag_toggle()
         elif k == "s" and not self.rec_view:
@@ -10285,22 +13847,22 @@ class App:
             if self.rec_view or self.net_path is not None or self.rb or not self.at_top():
                 self.go_up()
             else:
-                self.mode = "mix"
+                self.set_mode("mix")
                 self.cfg_dirty = self.cfg_dirty or time.monotonic()
         elif k == "b":
             if "leftshift" in self.down:                # keep the old sort, now on shift+b
                 self.sort_bpm = not self.sort_bpm
                 self.cfg_dirty = time.monotonic()
                 self.list_dir()
-                self.toast("Sorted by BPM" if self.sort_bpm else "Sorted by name", 0.8)
+                self.toast("Sorted by BPM" if self.sort_bpm else "Sorted by name")
             else:
                 self.browse_mode = (self.browse_mode + 1) % len(MODES)
                 self.cfg_dirty = time.monotonic()
                 self.build_flat()
                 self.list_dir()
-                self.toast("View " + MODES[self.browse_mode], 0.8)
+                self.toast("View " + MODES[self.browse_mode])
         elif k == "a" and self.net_path is not None:
-            self.toast("NAS tracks are analysed when loaded")
+            self.toast("NAS tracks analyse on load")
         elif k == "a":
             c = 0
             base = self.native_entries if self.browse_mode else self.entries
@@ -10331,7 +13893,8 @@ class App:
                         last = self.net_last                # else at cfg net.start (top if either fails)
                         self.net_open(self.net.get("start", "").strip("/") if last is None else last, start=True)
                     else:
-                        self.mode, self.menu, self.menu_i = "menu", NETMENU, 0
+                        self.set_mode("menu")   # 0.8.83 ux: clear toast on screen change
+                        self.menu, self.menu_i = NETMENU, 0
                         self.scan_start()
                 return
             if isdir == "usb":
@@ -10341,6 +13904,7 @@ class App:
             if isdir == "rec":
                 if k == "enter":
                     self.rec_view = True
+                    self.cfg_dirty = time.monotonic()
                     self.sel, self.top, self._first = 0, 0, True
                     self.list_dir()
                 return
@@ -10377,7 +13941,7 @@ class App:
                 else:
                     self.load_to(di, e.path)            # local or mounted USB path
                 if not self.decks[di].playing:
-                    self.mode = "mix"
+                    self.set_mode("mix", keep_toast=True)   # 0.8.83 ux: keep loading toast
                 return
             if k == "enter":
                 di = 0 if not self.decks[0].loaded else 1 if not self.decks[1].loaded else \
@@ -10389,12 +13953,13 @@ class App:
             else:
                 self.load_to(di, p)
             if not self.decks[di].playing:
-                self.mode = "mix"
+                self.set_mode("mix", keep_toast=True)   # 0.8.83 ux: keep loading toast
 
     def go_up(self):
         global _rb_index, _rb_root
         if self.rec_view:
             self.rec_view = False
+            self.cfg_dirty = time.monotonic()
             self.dir = MUSIC
             self.sel, self.top, self._first = 0, 0, True
             self.list_dir()
@@ -10402,6 +13967,7 @@ class App:
         if self.net_path is not None:
             if not self.net_path:                      # the share's top: back to the local library
                 self.net_path = None
+                self.cfg_dirty = time.monotonic()
                 self.list_dir()
                 self.sel = 0
                 return
@@ -10427,7 +13993,10 @@ class App:
         else:
             self.dir = os.path.dirname(self.dir)
         self.list_dir()
-        self.sel = next((i for i, e in enumerate(self.entries) if e[0] == old), 0)
+        if LISTBG:
+            self._reselect = old          # 0.8.85 load: the cursor is put back once the scan has landed
+        else:
+            self.sel = next((i for i, e in enumerate(self.entries) if e[0] == old), 0)
 
     def menu_key_name(self, menu=None):
         """A stable name for a menu, to remember its row between sessions (0.8.15)."""
@@ -10496,19 +14065,16 @@ class App:
         """0.8.11: (labels, get index, set index) for a list-valued row, else None.
         One table for every menu, so all of them open the same scrolling list."""
         def ci(key, n, d=0):
-            try:
-                return int(self.cfg.get(key, d)) % n
-            except (TypeError, ValueError):
-                return d
+            return _cfg_int(self.cfg, key, d, 0, n - 1)   # 0.8.89 store: clamped index
 
         if m == "Tempo range":
             return [f"\u00b1{x}%" for x in RANGES], lambda: self.range_i, lambda i: setattr(self, "range_i", i)
         if m == "Pitch step":
             return [f"{x:g}%" for x in PITCH_STEPS], lambda: self.pstep_i, lambda i: setattr(self, "pstep_i", i)
-        if m == "RB cue source":
+        if m == "Rekordbox cue source":
             return list(RB_CUE_MODES), lambda: RB_CUE_MODES.index(self.rb_mode), \
                 lambda i: setattr(self, "rb_mode", RB_CUE_MODES[i])
-        if m == "RB cue priority":
+        if m == "Rekordbox cue priority":
             return list(RB_PRIORITIES), lambda: RB_PRIORITIES.index(self.rb_priority), \
                 lambda i: setattr(self, "rb_priority", RB_PRIORITIES[i])
         if m == "Split cue":
@@ -10529,15 +14095,12 @@ class App:
                 v = CL_SOUND[i]
                 self.cfg["ctl_sound"] = v
                 self.cfg_dirty = time.monotonic()
-                self.ctl.sound_set(v)
-                self.toast({"auto": "Sound goes to the controller when it is plugged in",
-                            "manual": "Controller outputs in Audio outputs; nothing switches",
-                            "off": "Sound stays on the Cardputer"}[v], 2.5)
+                self.ctl.sound_set(v)   # 0.8.83 ux: row value shows state; no toast
             cur = self.ctl.sound()
             return list(CL_SOUND), lambda: CL_SOUND.index(cur) if cur in CL_SOUND else 0, set_cs
         if m == "Controller device":            # 0.8.16: which MIDI card when several are plugged in
             cards = ctl_cards()
-            cur = self.cfg.get("ctl_card") or ""
+            cur = _cfg_str(self.cfg, "ctl_card", "")
 
             def set_card(i, cards=cards):
                 self.cfg["ctl_card"] = "" if i <= 0 or i - 1 >= len(cards) else cards[i - 1][1]
@@ -10556,16 +14119,21 @@ class App:
         if m == "BT buffer":
             def set_btb(i):
                 self.btbuf = i
-                self.btbuf_apply()
-                self.toast("BT buffer: restart the device to apply", 2.0)
+                self.btbuf_apply()   # 0.8.83 ux: row value shows state; no toast
+                self.ask_restart("btbuf")
             return list(BT_BUF_LABELS), lambda: self.btbuf, set_btb
         if m == "Record start":
             def set_rs(i):
                 self.rec_start_i = i
                 self.cfg["rec_start"] = i
-                self.cfg_dirty = time.monotonic()
-                self.toast("Record start: " + REC_STARTS[i], 1.8)
+                self.cfg_dirty = time.monotonic()   # 0.8.83 ux: row value shows state; no toast
             return list(REC_STARTS), lambda: self.rec_start_i, set_rs
+        if m == "Record format":                             # 0.8.69
+            def set_rf(i):
+                self.rec_fmt_i = i
+                self.cfg["rec_fmt"] = i
+                self.cfg_dirty = time.monotonic()   # 0.8.83 ux: row value shows state; no toast
+            return list(REC_FORMATS), lambda: self.rec_fmt_i, set_rf
         if m in ("Record type", "Record end"):                # 0.8.20
             kind = m == "Record type"
             labels = REC_KINDS if kind else REC_ENDS
@@ -10576,8 +14144,7 @@ class App:
                 else:
                     self.rec_end_i = i
                     self.cfg["rec_end"] = i
-                self.cfg_dirty = time.monotonic()
-                self.toast(m + ": " + labels[i], 1.8)
+                self.cfg_dirty = time.monotonic()   # 0.8.83 ux: row value shows state; no toast
             return list(labels), (lambda: self.rec_kind_i) if kind else (lambda: self.rec_end_i), set_re
         if m == "Speaker":
             names = list(SPEAKERS)
@@ -10604,7 +14171,8 @@ class App:
                 self.cfg["buffer_user"] = True
                 self.cfg.pop("buffer_auto", None)
                 if not self.eng.set_buffer(BUFFERS[names[i]]):
-                    self.toast("Smaller buffer from the next start", 2.5)
+                    self.toast("Smaller buffer after a restart", 2.5)
+                    self.ask_restart("buffer")
                 self.comp_apply()
                 self.save_cfg()
             return names, lambda: names.index(self.cfg["buffer"]) if self.cfg["buffer"] in names else 0, set_sb
@@ -10614,12 +14182,12 @@ class App:
                 return None
             ch = list(b[2])
             return [c[1] for c in ch], lambda: next((n for n, c in enumerate(ch) if c[0] == b[1]), 0), \
-                lambda i: (self.toast(f"Codec {ch[i][1]}: the speaker reconnects", 2.5), self.btc_refresh(ch[i][0]))
+                lambda i: self.btc_refresh(ch[i][0])   # 0.8.83 ux: row value shows state; no toast
         if m in HDMI_MODES:
             def set_hm(i):
                 self.hdmi_mode = HDMI_MODES[i]
-                self.save_cfg()
-                self.toast(f"HDMI {self.hdmi_mode} saved - next launch", 2.5)
+                self.save_cfg()   # 0.8.83 ux: row value shows state; no toast
+                self.ask_restart("hdmi")
             return list(HDMI_MODES), lambda: HDMI_MODES.index(self.hdmi_mode), set_hm
         if m in ("Master", "Phones"):
             f = m.lower()
@@ -10642,7 +14210,7 @@ class App:
 
             def set_rad(i, f=f):
                 want = PLACE_CHOICES[i]
-                self.cfg["bt_radio"] = dict(self.cfg.get("bt_radio", {}), **{f: want})
+                self.cfg["bt_radio"] = dict(_cfg_dict(self.cfg, "bt_radio"), **{f: want})
                 self.save_cfg()
                 self.aud_msg = ""
                 if self.aud[f].startswith("bt:"):
@@ -10674,6 +14242,14 @@ class App:
                     if d.ov is not None:
                         d.ov = self.colour_ov(d.ov[2])
             return [p[0] for p in WAVE_PALS], lambda: self.wpal, set_wave
+        if m == "Playhead":                       # 0.8.84 ph: playhead column on the lanes, 10..90 %
+            def set_ph(i):
+                self.ph_pos = 10 + i * 5
+                self.cfg["ph_pos"] = self.ph_pos
+                self.cfg_dirty = time.monotonic()
+                self.lane_args = None             # 0.8.84 ph: rebuild the lane's fixed args with the new column
+                self._wpc = [None, None]          # 0.8.84 ph: rebuild C's wave pointers/state after a move
+            return [f"{x}%" for x in range(10, 95, 5)], lambda: (self.ph_pos - 10) // 5, set_ph
         return None
 
     def menu_back(self, name):
@@ -10695,7 +14271,7 @@ class App:
             self.help_i = (self.help_i + (-1 if k in ("left", "z") else 1)) % len(HELP)
             self.help_row = self.help_top = 0
         elif k in ("esc", "tab", "backspace"):
-            self.mode = "menu"                      # self.menu / menu_i still point at Keys help
+            self.set_mode("menu")                      # self.menu / menu_i still point at Keys help
 
     def km_key(self, k):
         """f/x pick, enter then the new key, esc back / cancel"""
@@ -10725,7 +14301,7 @@ class App:
         """0.3.190: Set up controller (a new map, learned one control at a time), Test controller, Edit mapping"""
         c = self.ctl
         if c.fd < 0 or not c.card:
-            self.toast("Plug in a controller first (USB)", 2.0)
+            self.toast("Plug in a controller first", 2.0)
             return
         self.cl = {"ui": ui, "i": 0, "top": 0, "wait": ui == "setup", "t": 0.0, "log": [], "ign": set(),
                    "map": {} if ui == "setup" else {k: list(v) for k, v in (c.lprof or {}).items()}}
@@ -10734,7 +14310,9 @@ class App:
         cl, c = self.cl, self.ctl
         if not c.card:
             return
-        prof = self.cfg.setdefault("ctl_prof", {})
+        prof = _cfg_dict(self.cfg, "ctl_prof")
+        if self.cfg.get("ctl_prof") is not prof:
+            self.cfg["ctl_prof"] = prof
         if cl["map"]:
             prof[c.card[1]] = {k: list(v) for k, v in cl["map"].items()}
         else:
@@ -10795,7 +14373,7 @@ class App:
         cl = self.cl
         if cl["map"]:
             self.cl_save()
-            self.toast(f"Controller saved: {len(cl['map'])} of {len(CL_FUNCS)} controls. Try them here", 3.0)
+            self.toast(f"Controller saved: {len(cl['map'])} of {len(CL_FUNCS)}")
             self.cl = {"ui": "test", "i": 0, "top": 0, "wait": False, "t": 0.0, "log": [], "ign": set(),
                        "map": cl["map"]}
         else:
@@ -10813,7 +14391,7 @@ class App:
                 if cl["i"] >= len(CL_FUNCS):
                     self.cl_done()
             elif k in ("left", "z"):
-                cl["i"] = max(0, cl["i"] - 1)
+                cl["i"] = (cl["i"] - 1) % len(CL_FUNCS)
                 cl["ign"].discard(cl_key(*cl["map"].get(CL_FUNCS[cl["i"]][0], [0, 0])[:2]))
             return
         if ui == "test":
@@ -10902,10 +14480,10 @@ class App:
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
         if ui == "setup":
             lcd(4, y + 2, f"{pos}  press, move or turn it", TXT, 52)
-            lcd(4, y + 13, "c skip  z back  esc save + stop", DIM, 52)
+            lcd(4, y + 13, "c skip  z prev  esc back: saves + stops", DIM, 52)   # 0.8.83 ux: esc back
         elif cl["wait"]:
-            lcd(4, y + 2, "Press, move or turn the control", TXT, 52)
-            lcd(4, y + 13, "esc cancels", DIM, 52)
+            lcd(4, y + 2, "press, move or turn the control", TXT, 52)
+            lcd(4, y + 13, "esc back", DIM, 52)
         else:
             lcd(4, y + 2, "enter learn  z clear  c invert", TXT, 52)
             lcd(4, y + 13, f"esc back  {pos}", DIM, 52)
@@ -10939,8 +14517,8 @@ class App:
             lcd(220, y + 3, text, SEL_TXT if key != action else CUE_COL, 15)
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
-        lcd(4, y + 2, "Press the new key" if self.km_wait else "f/x pick  enter change", TXT, 52)
-        lcd(4, y + 13, "esc cancels" if self.km_wait else "keys swap places  esc back", DIM, 52)
+        lcd(4, y + 2, "press the new key" if self.km_wait else "f/x pick  enter change", TXT, 52)
+        lcd(4, y + 13, "esc back" if self.km_wait else "keys swap places  esc back", DIM, 52)
 
     # -- 0.7.0: lead synth ---------------------------------------------------------------
     def syn_load(self):
@@ -11013,7 +14591,7 @@ class App:
             self.cfg_dirty = time.monotonic()         # the pattern and knobs are saved half a second later
 
     def syn_open(self):
-        self.mode = "synth"
+        self.set_mode("synth")
         self.syn_row, self.syn_step = 0, 0
         self.syn_follow = True
         self.syn_pick, self.syn_pick_top = None, 0
@@ -11025,7 +14603,7 @@ class App:
         self.syn_swallow = set(self.syn_live)          # their releases must not act on the decks below
         self.syn_live, self.syn_live_key = {}, None
         MIX.syn_live_on = 0
-        self.mode = "menu"                            # back to the row that opened the page
+        self.set_mode("menu")                            # back to the row that opened the page
 
     def syn_toggle(self):
         s = self.syn
@@ -11149,15 +14727,15 @@ class App:
         elif k == "3":
             s["wave"] = 0 if s["wave"] else 1
             self.syn_apply()
-            self.toast("Lead wave: " + ("square" if s["wave"] else "saw"), 0.9)
+            self.toast("Lead wave: " + ("square" if s["wave"] else "saw"))
         elif k == "4":
             s["sync"] = not s["sync"]
             self.syn_apply()
-            self.toast("Lead sync: " + ("master" if s["sync"] else "own tempo"), 0.9)
+            self.toast("Lead sync: " + ("master" if s["sync"] else "own tempo"))
         elif k == "5":
             s["on"] = not s["on"]
             self.syn_apply()
-            self.toast("Lead " + ("on" if s["on"] else "muted"), 0.9)
+            self.toast("Lead " + ("on" if s["on"] else "muted"))
         elif k in dict(SYN_LIVE):
             off = dict(SYN_LIVE)[k]
             note = self.syn_live_oct + off
@@ -11300,7 +14878,8 @@ class App:
         dr.rectangle((0, 148, W - 1, H - 1), fill=PANEL)
         dr.text((4, 149), f"KEYS {syn_note_name(self.syn_live_oct)}  1 accent  2 slide  3 wave  4 sync  5 mute",
                 font=F8, fill=DIM)
-        dr.text((4, 159), "space play  enter note  tab tunes  ,/. page  z/x oct  del/0  esc", font=F8, fill=DIM)
+        dr.text((4, 159), "space play  enter note  tab tunes  ,/. page  z/x oct  del/0  esc back",
+                font=F8, fill=DIM)   # 0.8.83 ux: esc back
 
     def menu_key(self, k):
         if self.cl is not None:
@@ -11317,9 +14896,6 @@ class App:
             return
         if self.ask is not None:
             self.ask_key(k)
-            return
-        if self.pw is not None:                 # 0.8.13: the admin password dialog owns the keys
-            self.pw_key(k)
             return
         if self.scan is not None:
             self.scan_key(k)
@@ -11351,9 +14927,9 @@ class App:
         elif self.menu is self.pick_menu and k in (
                 "esc", "tab", "backspace", "left", "right", "z", "c", "enter", "space"):
             self.picker_key(k)
-        elif k in ("esc", "tab"):
+        elif k in ("esc", "tab", "backspace"):
             self.menu_remember()                           # reopen where you left
-            self.mode = "mix"
+            self.set_mode("mix")
         elif self.menu is NETMENU and k in ("enter", "space", "left", "right", "z", "c"):
             self.net_menu_key(self.menu[self.menu_i], k)
         elif self.menu is BTMENU and k in ("enter", "space", "left", "right", "z", "c"):
@@ -11397,16 +14973,13 @@ class App:
                 self.aud_refresh()
             elif m == "Resume":
                 self.menu_remember()
-                self.mode = "mix"
+                self.set_mode("mix")
             elif m == "Controller sound":            # 0.3.190
                 cur = self.ctl.sound()
                 v = CL_SOUND[(CL_SOUND.index(cur) + (-1 if k in ("left", "z") else 1)) % len(CL_SOUND)]
                 self.cfg["ctl_sound"] = v
                 self.cfg_dirty = time.monotonic()
-                self.ctl.sound_set(v)
-                self.toast({"auto": "Sound goes to the controller when it is plugged in",
-                            "manual": "Controller outputs in Audio outputs; nothing switches",
-                            "off": "Sound stays on the Cardputer"}[v], 2.5)
+                self.ctl.sound_set(v)   # 0.8.83 ux: row value shows state; no toast
             elif m in ("Set up controller", "Test controller", "Edit mapping"):
                 self.cl_open({"Set up controller": "setup", "Test controller": "test", "Edit mapping": "edit"}[m])
             elif m in FXB_ITEMS:
@@ -11422,8 +14995,8 @@ class App:
                 self.btv_step(-1 if k in ("left", "z") else 1)
             elif m == "BT buffer":
                 self.btbuf = (self.btbuf + (-1 if k in ("left", "z") else 1)) % len(BT_BUF_LABELS)
-                self.btbuf_apply()
-                self.toast("BT buffer: restart the device to apply", 2.0)
+                self.btbuf_apply()   # 0.8.83 ux: row value shows state; no toast
+                self.ask_restart("btbuf")
             elif m in ("Internal BT", "USB BT"):
                 kind = "internal" if m == "Internal BT" else "usb"
                 if k in ("enter", "space"):
@@ -11438,30 +15011,32 @@ class App:
                 if self.radio_ok is None:
                     self.toast("Still checking", 1.5)
                 elif kind not in self.radio_ok and not self.cfg.get(key, dflt):
-                    self.toast(f"{name}: not allowed without admin rights", 3.0)
+                    self.toast(f"{name}: needs admin rights", 3.0)
                 else:
                     self.cfg[key] = off = not self.cfg.get(key, dflt)
-                    if off and key in ("lan_off", "wifi_off"):
-                        self.toast(f"{name} off while DJ: remote links over it drop", 3.0)
-                    else:
-                        self.toast(f"{name} {'off' if off else 'on'} while DJ runs", 2.0)
+                    # 0.8.83 ux: row value shows state; no off toast
                     self.radios_apply(name, kind)
             elif m == "Real-time":
-                self.toast("Sound thread priority: set by the system", 2.5)
+                self.toast("Audio timing: automatic", 2.5)
             elif m == "File server":
-                self.toast("Stopping it needs admin rights", 2.5)
+                self.toast("Stopping needs admin rights", 2.5)
+            elif m == "Update check":                 # 0.8.91
+                self.cfg["upd_off"] = not bool(self.cfg.get("upd_off", False))
+            elif m == "Beat lights":
+                self.cfg["beat_leds"] = BEAT_MODES[(BEAT_MODES.index(beat_mode(self.cfg)) + 1) % len(BEAT_MODES)]
             elif m in ("Pop ups", "All"):
-                self.cfg["popups"] = new = not self.cfg.get("popups", False)
+                new = self.popup_state() != "On"
                 for _k in POPUP_KINDS:
-                    self.popup_on[_k] = new
+                    self.popup_on[_k] = True if _k == "warnings" else new
                 self.cfg["popup_on"] = dict(self.popup_on)
                 self.toast_msg = ""
             elif m in POPUP_KINDS:
-                self.popup_on[m] = not self.popup_on.get(m, False)
-                self.cfg["popup_on"] = dict(self.popup_on)
+                if m != "warnings":             # warnings and faults always show
+                    self.popup_on[m] = not self.popup_on.get(m, False)
+                    self.cfg["popup_on"] = dict(self.popup_on)
             elif m == "Split cue":
                 if self.eng.master_bt:
-                    self.toast("Split cue is for headphones on the jack: off with a Bluetooth master", 3.0)
+                    self.toast("Split cue: off with Bluetooth", kind="refuse")   # 0.8.83 ux: refusal always shows
                 else:
                     self.eng.split = (self.eng.split + 1) % len(SPLIT_LABELS)
             elif m == "Quantize":
@@ -11472,18 +15047,21 @@ class App:
                 step = -1 if k in ("left", "z") else 1
                 self.rec_start_i = (self.rec_start_i + step) % len(REC_STARTS)
                 self.cfg["rec_start"] = self.rec_start_i
-                self.cfg_dirty = time.monotonic()
-                self.toast("Record start: " + REC_STARTS[self.rec_start_i], 1.8)
+                self.cfg_dirty = time.monotonic()   # 0.8.83 ux: row value shows state; no toast
+            elif m == "Record format":
+                self.rec_fmt_i = (self.rec_fmt_i + (-1 if k in ("left", "z") else 1)) % len(REC_FORMATS)
+                self.cfg["rec_fmt"] = self.rec_fmt_i
+                self.cfg_dirty = time.monotonic()   # 0.8.83 ux: row value shows state; no toast
             elif m == "Start recording" and k in ("enter", "space"):
                 self.rec_begin_ui()
             elif m == "End recording" and k in ("enter", "space"):
                 self.rec_end_ui()
-            elif m in ("Reset devices", "Fix BT audio") and k in ("enter", "space"):
-                self.ask_what, self.ask = ("fix" if m == "Fix BT audio" else "reset"), 0
-            elif m == "RB cue source":
+            elif m in ("Reset devices", "Fix BT audio", "Remove sound settings") and k in ("enter", "space"):
+                self.ask_what, self.ask = ({"Fix BT audio": "fix", "Remove sound settings": "remove"}.get(m, "reset")), 0   # 0.8.89 store
+            elif m == "Rekordbox cue source":
                 i = RB_CUE_MODES.index(self.rb_mode)
                 self.rb_mode = RB_CUE_MODES[(i + 1) % len(RB_CUE_MODES)]
-            elif m == "RB cue priority":
+            elif m == "Rekordbox cue priority":
                 i = RB_PRIORITIES.index(self.rb_priority)
                 self.rb_priority = RB_PRIORITIES[(i + 1) % len(RB_PRIORITIES)]
             elif m == "Tempo range":
@@ -11498,11 +15076,13 @@ class App:
                 else:
                     self.jobs.bulk_start(MUSIC)
             elif m == "Dropouts":
-                self.toast(self.drops.last or "No dropouts since start", 3.0)
+                d = self.drops.last or "No dropouts since start"
+                self.toast(d if len(d) <= 29 else d[:28] + "\u2026", 3.0)
             elif m == "Remap keys":
                 self.km_ui, self.km_i, self.km_wait = True, 0, False
             elif m == "Keys help":
-                self.mode, self.help_i = "help", 0
+                self.set_mode("help")
+                self.help_i = 0
                 self.help_row = self.help_top = 0
             elif m == "Quit":
                 # 0.3.101 / 0.3.124: a quit from the menu asks first while saving or playing
@@ -11515,11 +15095,14 @@ class App:
     # -- esc > Audio settings
     def comp_values(self):
         """(threshold, ratio, attack, release, make-up) in force; None when off"""
-        p = self.cfg.get("comp", "Off")
+        p = _cfg_str(self.cfg, "comp", "Off")
+        if p not in (*COMP_PRESETS, "Custom"):
+            p = "Off"
         if p != "Custom":
             return COMP_PRESETS[p]
         v = self.cfg.get("comp_set")
-        ok = isinstance(v, list) and len(v) == 5 and all(isinstance(x, (int, float)) for x in v)
+        ok = (isinstance(v, list) and len(v) == 5 and
+              all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in v))
         return tuple(v) if ok else COMP_PRESETS["Club"]
 
     def comp_apply(self):
@@ -11558,7 +15141,7 @@ class App:
             self.am_ui, self.am_step = "edit", 0
         elif k == "n":
             if len(ps) >= AM_PRESETS:
-                self.toast(f"{AM_PRESETS} presets is the most", 2.0)
+                self.toast(f"{AM_PRESETS} presets is the most", 2.0, kind="refuse")
                 return
             base = ps[i]["name"][:AM_NAME - 5] + " copy"
             ps.append({"name": am_unique(base, [p["name"] for p in ps]),
@@ -11570,7 +15153,7 @@ class App:
         elif k == "d":
             now = time.monotonic()
             if len(ps) == 1:
-                self.toast("The last preset stays", 2.0)
+                self.toast("The last preset stays", 2.0, kind="refuse")
             elif self.am_del[0] == i and now - self.am_del[1] < 2.0:
                 act = self.cfg["automix_i"]
                 del ps[i]
@@ -11581,7 +15164,7 @@ class App:
                 self.save_cfg()
             else:
                 self.am_del = (i, now)
-                self.toast("D again: delete this preset", 2.0)
+                self.toast("D again: delete this preset", 2.0, kind="refuse")
         elif k in ("esc", "tab", "backspace"):
             self.am_ui = None
 
@@ -11599,20 +15182,20 @@ class App:
             st[j][0] = min(AM_BARS, max(1, st[j][0] + (-1 if k in ("left", "z") else 1)))
         elif k in ("backspace", "0"):
             if j == len(st) - 1:
-                self.toast("The last step ends at 100%", 2.0)
+                self.toast("The last step ends at 100%", 2.0, kind="refuse")
                 return
             d = 1 if "leftshift" in self.down or "rightshift" in self.down else 5
             v = st[j][1] + (d if k == "backspace" else -d)
             st[j][1] = min(st[j + 1][1], max(st[j - 1][1] if j else 0, v))     # never backwards
         elif k == "n":
             if len(st) >= AM_STEPS:
-                self.toast(f"{AM_STEPS} steps is the most", 2.0)
+                self.toast(f"{AM_STEPS} steps is the most", 2.0, kind="refuse")
                 return
             st.insert(j + 1, list(st[j]))
             self.am_step = j + 1
         elif k == "d":
             if len(st) == 1:
-                self.toast("One step is the least", 2.0)
+                self.toast("One step is the least", 2.0, kind="refuse")
                 return
             del st[j]
             st[-1][1] = 100
@@ -11640,12 +15223,12 @@ class App:
             self.draw_am_list(dr, ps, i)
             f1, f2 = "f/x pick  enter use  e edit  esc back", "n new copy  r rename  d twice: delete"
             if self.edit is not None:
-                f1, f2 = "type a name, enter to keep, esc to cancel", ""
+                f1, f2 = "type a name  enter  esc back", ""   # 0.8.83 ux: enter convention
         else:
             name = self.mq_cut("am_head", i, ps[i]["name"], 35)
             dm_text(dr, 58, 3, name, len(name), CUE_COL)
             self.draw_am_edit(dr, st)
-            f1, f2 = "f/x step  z/c bars  del/0 position  esc back", "shift+del/0: 1%  n add step  d delete step"
+            f1, f2 = "f/x step  z/c bars  del/0 position  esc back", "Shift+Del/0: 1%  n add step  d delete step"
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
         dm_text(dr, 4, y + 2, f1, 52, TXT)
@@ -11817,7 +15400,7 @@ class App:
         MIX.deck_db[di] = round(v * 10) / 10
         self.cfg["gains"][di] = round(v * 10) / 10
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
-        self.toast(f"Deck {self.decks[di].name} gain {MIX.deck_db[di]:+.1f} dB", 1.0)
+        self.toast(f"Deck {self.decks[di].name} gain {MIX.deck_db[di]:+.1f} dB")
 
     # -- esc > Bluetooth > BT codec
     def btc_refresh(self, pick=None):
@@ -11858,12 +15441,11 @@ class App:
             self.btc_refresh()
             return
         if any(d.playing for d in self.decks):
-            self.toast("Stop both decks to change the codec", 2.0)
+            self.toast("Stop decks to change codec", kind="refuse")
             return
         _, cur, ch = self.btc
         i = next((n for n, c in enumerate(ch) if c[0] == cur), 0)
-        new = ch[(i + step) % len(ch)]
-        self.toast(f"Codec {new[1]}: the speaker reconnects", 2.5)
+        new = ch[(i + step) % len(ch)]   # 0.8.83 ux: row value shows state; no toast
         self.btc_refresh(new[0])
 
     def btc_value(self):
@@ -11896,7 +15478,8 @@ class App:
             self.cfg["buffer_user"] = True
             self.cfg.pop("buffer_auto", None)
             if not self.eng.set_buffer(BUFFERS[self.cfg["buffer"]]):
-                self.toast("Smaller buffer from the next start", 2.5)
+                self.toast("Smaller buffer after a restart", 2.5)
+                self.ask_restart("buffer")
         self.comp_apply()
         self.save_cfg()
 
@@ -11920,8 +15503,8 @@ class App:
             self.menu_back("HDMI output")
         elif m in HDMI_MODES:
             self.hdmi_mode = m
-            self.save_cfg()
-            self.toast(f"HDMI {m} saved - next launch", 2.5)
+            self.save_cfg()   # 0.8.83 ux: row value shows state; no toast
+            self.ask_restart("hdmi")
 
     # -- esc > Audio outputs (0.3.62): the master and the phones on any output, each with a nickname.
     # PipeWire is only read (pw-dump) and the master moved (pactl move-sink-input); never restarted.
@@ -11938,7 +15521,7 @@ class App:
             return d.get("full", d["label"]) if full else d["label"]
         return (key[3:] if key.startswith("bt:") else key.split(".")[-1])[:None if full else 24]
 
-    def aud_refresh(self, apply=False):
+    def aud_refresh(self, apply=False, quick=False):
         """read the outputs (and apply the choices) in a thread, never in the UI loop"""
         if self.aud_busy:
             return
@@ -11946,6 +15529,15 @@ class App:
 
         def job():
             try:
+                if quick:
+                    # 0.8.49 (fps): the 10 s re-check ran pw-dump (~0.3 s of CPU) and the
+                    # apply's pactl calls every time; the frames slowed. One pactl sink list
+                    # first: the same sinks as last time = nothing to do (a full pass each 60 s)
+                    fp = tuple(sorted(n for _, n, _ in BT.sinks()))
+                    now = time.monotonic()
+                    if fp and fp == self.aud_fp and now - self.aud_full < 60.0:
+                        return
+                    self.aud_fp, self.aud_full = fp, now
                 ds = audio_devices()
                 if ds is not None:
                     self.aud_devs = ds
@@ -12029,7 +15621,7 @@ class App:
     bt_run = None                                        # tests put a fake runner here
     place_off, place_msg_t = frozenset(), -99.0          # 0.3.156: not enforced after a move back
     pin_lock = threading.Lock()
-    scan_busy, reset_busy, fix_busy = False, False, False
+    scan_busy, reset_busy, fix_busy, rm_busy = False, False, False, False   # 0.8.92: rm_busy
 
     def bt_working(self):
         """a menu action, scan or reset that must not overlap an adaptor change"""
@@ -12042,15 +15634,15 @@ class App:
             if not (self.place_busy or self.bt_busy):
                 break
             time.sleep(0.1)
-        for name in list(self.cfg.get("bt_pinned", [])):
+        for name in [x for x in _cfg_list(self.cfg, "bt_pinned") if isinstance(x, str)]:
             bt_place(name, "auto", run, connect=False)
 
     def place_of(self, f):
         """the radio an output was set to (0.8.7), else the preferred adaptor's, else Auto"""
-        v = self.cfg.get("bt_radio", {}).get(f)
+        v = _cfg_dict(self.cfg, "bt_radio").get(f)
         if v in ("adaptor", "builtin"):
             return v
-        key = self.cfg.get("bt_adapter") or ""
+        key = _cfg_str(self.cfg, "bt_adapter", "")
         if key.startswith("usb"):
             return "adaptor"
         if key.startswith("internal"):
@@ -12096,7 +15688,8 @@ class App:
         run = self.bt_run or subprocess.run
         if want != "auto":                              # remembered, so it can be released later
             with self.pin_lock:
-                self.cfg["bt_pinned"] = sorted(set(self.cfg.get("bt_pinned", [])) | {key[3:]})
+                self.cfg["bt_pinned"] = sorted(set(x for x in _cfg_list(self.cfg, "bt_pinned")
+                                                   if isinstance(x, str)) | {key[3:]})
             self.cfg_dirty = time.monotonic()
         self.place_off = self.place_off - {key[3:]}
         self.place_busy = True
@@ -12134,7 +15727,7 @@ class App:
         name = bt_norm(next((d["name"] for d in self.bt["devs"] if d["mac"] == mac), ""))
         hit = [f for f in ("master", "phones") if self.aud[f] == "bt:" + name and self.place_of(f) != "auto"]
         if hit:
-            rd = dict(self.cfg.get("bt_radio", {}))
+            rd = dict(_cfg_dict(self.cfg, "bt_radio"))
             for f in hit:
                 rd.pop(f, None)
             self.cfg["bt_radio"] = rd
@@ -12148,7 +15741,7 @@ class App:
         if self.bt_born is None:
             self.bt_born = now
         job = self.bt["job"]
-        if (not (names or self.cfg.get("bt_pinned")) or self.eng.test or self.bt_busy or self.place_busy
+        if (not (names or _cfg_list(self.cfg, "bt_pinned")) or self.eng.test or self.bt_busy or self.place_busy
                 or self.bt_working() or now - self.bt_born < self.bt_next
                 or self.radio["busy"] or (job and not job["done"])):
             return
@@ -12156,7 +15749,7 @@ class App:
 
         wants = [] if self.cfg.get(*RADIOS["Bluetooth while DJ"]) else self.place_wants()
         pins = [n for n, _ in wants]
-        old = [n for n in self.cfg.get("bt_pinned", []) if n not in pins]
+        old = [n for n in _cfg_list(self.cfg, "bt_pinned") if isinstance(n, str) and n not in pins]
 
         def work():
             try:
@@ -12165,9 +15758,9 @@ class App:
                         self.place_put(name, want, subprocess.run, connect=False)
                 freed = {n for n in old if bt_place(n, "auto", connect=False)[0]}
                 with self.pin_lock:                    # merged: the menu may have added one meanwhile
-                    cur = set(self.cfg.get("bt_pinned", []))
+                    cur = set(x for x in _cfg_list(self.cfg, "bt_pinned") if isinstance(x, str))
                     new = sorted((cur - (freed - {n for n, _ in self.place_wants()})) | set(pins))
-                    if new != self.cfg.get("bt_pinned", []):
+                    if new != _cfg_list(self.cfg, "bt_pinned"):
                         self.cfg["bt_pinned"] = new
                         self.cfg_dirty = time.monotonic()
                 if bt_reconnect(sorted(names), held=_Held(self),
@@ -12194,7 +15787,8 @@ class App:
                 return
             self.usb_seen = t
             with open(f, errors="replace") as h:     # a drive label can be in any bytes
-                self.toast(h.readline().strip()[:60], 4.0)
+                t = h.readline().strip()
+                self.toast(t if len(t) <= 29 else t[:28] + "\u2026", 4.0)
         except (OSError, ValueError):
             self.usb_seen = 0
 
@@ -12230,7 +15824,7 @@ class App:
         chosen = self.aud["master"] != "auto" or self.aud["phones"] != "auto"
         age = 3 if self.mode == "menu" and self.menu is AUDMENU else 10 if chosen else 0
         if age and now - self.aud_t > age:
-            self.aud_refresh(chosen)
+            self.aud_refresh(chosen, quick=age == 10)
 
     def aud_menu_key(self, m, k):
         step = -1 if k in ("left", "z") else 1
@@ -12268,7 +15862,7 @@ class App:
                 cur = self.place_of(f)
                 want = (PLACE_CHOICES[(PLACE_CHOICES.index(cur) + step) % len(PLACE_CHOICES)]
                         if cur in PLACE_CHOICES else PLACE_CHOICES[0 if step > 0 else 1])
-                self.cfg["bt_radio"] = dict(self.cfg.get("bt_radio", {}), **{f: want})
+                self.cfg["bt_radio"] = dict(_cfg_dict(self.cfg, "bt_radio"), **{f: want})
                 self.save_cfg()
                 self.aud_msg = ""
                 if self.aud[f].startswith("bt:"):
@@ -12345,6 +15939,7 @@ class App:
             try:
                 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, bufsize=1)
+                pin3_child(p)                      # 0.8.73 (CZDJ_PIN=3): not on the UI's core
                 break
             except FileNotFoundError:
                 p = None
@@ -12815,6 +16410,7 @@ class App:
         except OSError as e:
             sc["err"], sc["done"] = str(e), True
             return
+        pin3_child(sc["proc"])                     # 0.8.73 (CZDJ_PIN=3): the scan off the UI's core
 
         def read():
             for ln in sc["proc"].stdout:
@@ -13004,9 +16600,13 @@ class App:
             try:
                 os.rename(src, dst)
             except OSError as exc:
-                self.toast("Rename failed: " + str(exc)[:32], 3.0)
+                log_async(print, "rename: " + str(exc), file=sys.stderr, flush=True)
+                self.toast("Rename: " + err_text(exc), 3.0)
                 return False
-        tracks = self.cfg.setdefault("tracks", {})
+        # 0.8.89 store: tracks is an object
+        tracks = _cfg_dict(self.cfg, "tracks")
+        if self.cfg.get("tracks") is not tracks:
+            self.cfg["tracks"] = tracks
         last = self.cfg.get("last_tracks")
         for src, dst, ok in keyed:
             nk = A.key_of(dst)                      # size/mtime survive os.rename: move cache and cues
@@ -13031,10 +16631,10 @@ class App:
                 last = self.cfg["last_tracks"]
         self.cfg_dirty = time.monotonic()
         self.save_cfg()
-        if self.popup is not None and self.popup[0] == "ok" and self.popup[1] == base:
-            self.popup = ("ok", new, self.popup[2], self.popup[3])
+        # 0.8.83 ux: dead MIX SAVED popup rename branch removed
         self.list_dir()
-        self.toast("Renamed to " + new, 2.5)
+        t = "Renamed to " + new
+        self.toast(t if len(t) <= 29 else t[:28] + "\u2026", 2.5)
         return True
 
     def edit_key(self, k):
@@ -13109,7 +16709,7 @@ class App:
         MIX.mvol = min(1.0, max(0.0, MIX.mvol + sign * (0.05 if dt is None else 0.25 * dt)))
         if dt is None:
             MIX.mvol = round(MIX.mvol * 20) / 20
-        self.toast(self.mvol_text(), 0.8)
+        self.toast(self.mvol_text())
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
     def btv_refresh(self):
@@ -13183,7 +16783,7 @@ class App:
         MIX.pvol = min(1.0, max(0.0, MIX.pvol + sign * (0.05 if dt is None else 0.25 * dt)))
         if dt is None:
             MIX.pvol = round(MIX.pvol * 20) / 20
-        self.toast(f"Phones volume {round(MIX.pvol * 100)}%", 0.8)
+        self.toast(f"Phones volume {round(MIX.pvol * 100)}%")
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
     def phones_vol(self, step, wrap=False):
@@ -13194,11 +16794,11 @@ class App:
     def toggle_cue_deck(self, di):
         d = self.decks[di]
         d.pfl = not d.pfl
-        self.toast("Phones: " + self.cue_label(), 1.0)
+        self.toast("Phones: " + self.cue_label())
 
     def toggle_cue_mst(self):
         MIX.cue_mst = int(not MIX.cue_mst)
-        self.toast("Phones: " + self.cue_label(), 1.0)
+        self.toast("Phones: " + self.cue_label())
 
     def menu_value(self, m, full=False):
         """full (0.3.133): names are not shortened, for the selected row that scrolls them"""
@@ -13230,11 +16830,17 @@ class App:
                     "Devices": f"{len(b['devs'])} found",
                     "Trust/Pair": short, "Connect": mac, "Disconnect": mac,
                     "Forget": mac}.get(m, "")
+        if m == "Beat lights":
+            return beat_mode(self.cfg)
+        if m == "Update check":
+            return "Off" if self.cfg.get("upd_off", False) else "On"
         if m == "Pop ups":
-            return "On" if self.cfg.get("popups", False) else "Off"
+            return self.popup_state()
         if self.menu is GROUPS["Pop up types"]:
             if m == "All":
-                return "On" if self.cfg.get("popups", False) else "Off"
+                return self.popup_state()
+            if m == "warnings":
+                return "On"
             return "On" if self.popup_on.get(m, False) else "Off"
         if m in AUDIO_ITEMS:
             return self.audio_value(m)
@@ -13252,7 +16858,7 @@ class App:
                 v = self.place_of(f)
                 if v == "auto":
                     return "-"
-                return PLACE_LABELS[v] + ("" if self.cfg.get("bt_radio", {}).get(f) in PLACE_CHOICES
+                return PLACE_LABELS[v] + ("" if _cfg_dict(self.cfg, "bt_radio").get(f) in PLACE_CHOICES
                                          else " (pref)")
             if m == "Rename":
                 devs = self.aud_devs                # one read: the refresh thread replaces the list
@@ -13291,7 +16897,9 @@ class App:
         if m == "Record end":
             return REC_ENDS[self.rec_end_i]
         if m == "End recording":
-            return "cancel wait" if self.rec_arm is not None else ""
+            if self.rec_arm is not None:
+                return "cancel wait"
+            return "" if self.recording_any() else "Not recording"
         if m == "Start recording":
             if self.vid.active:
                 elapsed = self.rec.status()[1]
@@ -13299,15 +16907,17 @@ class App:
             if self.vid.saving:
                 return f"SAVING {self.vid.save_percent()}%"
             rec, elapsed, mib, _dropped = self.rec.status()
-            return (f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} {mib:.1f}M"
-                    if rec else REC_KINDS[self.rec_kind_i])
+            return (f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} {mib:.1f} MB"
+                    if rec else "Ready")
         if m == "Record start":
             return REC_STARTS[self.rec_start_i]
+        if m == "Record format":
+            return REC_FORMATS[self.rec_fmt_i]
         if m == "Recording":
             return REC_STARTS[self.rec_start_i]
         if m == "Record mix":
             rec, elapsed, mib, _dropped = self.rec.status()
-            return (f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} {mib:.1f}M"
+            return (f"REC {int(elapsed) // 60:02d}:{int(elapsed) % 60:02d} {mib:.1f} MB"
                     if rec else "OFF")
         if m == "Record video":
             if self.vid.active:
@@ -13318,7 +16928,7 @@ class App:
             return "running\u2026" if self.fix_busy else ""
         if m == "Reset devices":
             return ""
-        if m == "RB cue source":
+        if m == "Rekordbox cue source":
             return RB_CUE_LABELS[self.rb_mode]
         if m == "Dropouts":
             return str(self.drops.total)
@@ -13329,8 +16939,8 @@ class App:
             pct = int(j.bulk_progress()[2] * 100)
             if j.bulk_cur:
                 return f"All {pct}%  Track {int(j.prog * 100)}%"
-            return f"All {pct}% - {j.bulk_why()}"
-        if m == "RB cue priority":
+            return f"All {pct}%: {j.bulk_why()}"   # 0.8.83 ux: colon separator
+        if m == "Rekordbox cue priority":
             return RB_PRIORITY_LABELS[self.rb_priority]
         if m == "Split cue" and self.eng.phones is not None:
             return "USB phones"
@@ -13343,7 +16953,7 @@ class App:
         if m == "Controller sound":
             return CL_SOUND_LABELS[self.ctl.sound()]
         if m == "Controller device":
-            return self.cfg.get("ctl_card") or "Auto"
+            return _cfg_str(self.cfg, "ctl_card", "") or "Auto"
         if m in ("Set up controller", "Test controller", "Edit mapping"):
             if self.ctl.fd < 0:
                 return "none"
@@ -13368,19 +16978,21 @@ class App:
                 cur = 0
             return "now" if m == self.menu[cur % len(self.menu)] else ""
         if m in COLOUR_ITEMS:
-            try:
-                i = int(self.cfg.get(COLOUR_ITEMS[m], 0))
-            except (TypeError, ValueError):
-                i = 0
-            return COLOUR_CHOICES[i % len(COLOUR_CHOICES)][0]
+            i = _cfg_int(self.cfg, COLOUR_ITEMS[m], 0, 0, len(COLOUR_CHOICES) - 1)   # 0.8.89 store
+            return COLOUR_CHOICES[i][0]
         return {"Split cue": SPLIT_LABELS[self.eng.split_eff],
                 "Quantize": "On" if self.quant else "Off",
                 "Tempo range": f"\u00b1{RANGES[self.range_i]}%",
                 "Pitch step": f"{PITCH_STEPS[self.pstep_i]:g}%",
-                "Waveform zoom": f"{ZOOMS[self.zoom]} px/s",
+                "Waveform zoom": f"Zoom {self.zoom + 1}/{len(ZOOMS)}",   # 0.8.83 ux: plain zoom label
                 "View": VIEWS[self.view],
                 "Colours": SCHEMES[self.view][self.cols[self.view]][0],
-                "Waveform colours": WAVE_PALS[self.wpal][0]}.get(m, "")
+                "Waveform colours": WAVE_PALS[self.wpal][0],
+                "Playhead": f"{self.ph_pos}%"}.get(m, "")   # 0.8.84 ph
+
+    def menu_value_dim(self, m):
+        """menu rows whose value is a disabled state, drawn dim"""
+        return m == "End recording" and not self.recording_any()
 
     # -- drawing
     WY = (12, 40)          # zoomed waveforms (0.3.80: 30 px, together above both track overviews)
@@ -13456,11 +17068,8 @@ class App:
 
     def set_colours(self):
         def pick(key):
-            try:
-                i = int(self.cfg.get(key, 0))
-            except (TypeError, ValueError):
-                i = 0
-            return COLOUR_CHOICES[i % len(COLOUR_CHOICES)][1]
+            i = _cfg_int(self.cfg, key, 0, 0, len(COLOUR_CHOICES) - 1)   # 0.8.89 store
+            return COLOUR_CHOICES[i][1]
         set_look(self.look, SCHEMES[self.view][self.cols[self.view]],
                  extra={"artist": pick("artist_c"), "track": pick("track_c"), "cdj": pick("cdj_c")})
 
@@ -13474,6 +17083,7 @@ class App:
 
     def make_bg_plain(self):
         self.dz = None                                 # 0.3.71: everything must be redrawn
+        self.dm_epoch += 1                             # 0.8.64: a new background: no memo outlives it
         self.WH = 26                                   # 0.3.94: Classic too, for a taller bottom section
         self.comp = {}
         self.bg_labels, self.hisp = [], []
@@ -13491,6 +17101,7 @@ class App:
         Skin.warm_ms = (time.monotonic() - t0) * 1000
         self.peaks = [0.0, 0.0]
         self.mpeaks = [0.0, 0.0]                       # 0.3.76: master left, right
+        self.mbars = ({}, {})                          # 0.8.63: channel / master LED strips, made once a state
         self.peak_t = time.monotonic()
         self.set_wave_cols()
         if CYBER:
@@ -13607,8 +17218,7 @@ class App:
                 y = self.TPY0 + round(i * (self.TPY1 - self.TPY0) / 8)
                 w = 3 if i in (0, 4, 8) else 2
                 dr.line((px - 4, y, px - 4 + w, y), fill=(140, 140, 155) if i == 4 else (60, 60, 72))
-            ym = (self.TPY0 + self.TPY1) // 2
-            dr.rectangle((px + 2, ym - 1, px + 4, ym + 1), fill=PLAY_COL)   # the 0% LED
+            # 0.8.48: no green 0% LED: the scale's 0 tick already marks it
             fx = tx(di, self.TFX, 1)                              # channel fader slot + scale
             dr.rectangle((fx - 1, self.TFY0 - 3, fx, self.TFY1 + 3), fill=(0, 0, 0))
             for i in range(11):
@@ -13820,10 +17430,46 @@ class App:
 
     def wave(self, fr, d, y0, x0=0, w=W, h=None):
         """0.3.67: x0 / w let Twin CDJ draw the same CDJ wave in each 160 px half;
-        the Classic call keeps its defaults and is unchanged. 0.8.0: h gives Twin CDJ Wide its shorter lane."""
+        the Classic call keeps its defaults and is unchanged. 0.8.0: h gives Twin CDJ Wide its shorter lane.
+        0.8.64: a still lane is drawn again only when one of its own inputs changes (a playing lane's beat
+        glow changes every frame: no memo there could hit, and making one would cost)."""
+        h = self.WH if h is None else h
+        if DRAWMEMO and self.dm_tok is not None and not d.playing and not d.nudge:
+            self.dm_pix("wave%d" % d.idx, (x0, y0, x0 + w, y0 + h), self.wave_key(d, y0, x0, w, h),
+                        lambda: self._wave(fr, d, y0, x0, w, h), fr)
+            return
+        self._wave(fr, d, y0, x0, w, h)
+
+    def ph_x(self, w):
+        # 0.8.84 ph: playhead pixel column for a lane w wide; 50% stays exactly w // 2
+        return max(4, min(w - 5, w * self.ph_pos // 100))
+
+    def wave_key(self, d, y0, x0, w, h):
+        """0.8.64: everything wave()'s pixels depend on: the scroll, loop, cue, grid, beat glow and look"""
+        cols = self.wcol if h == self.WH else self.wcol_wide
+        if not d.loaded:
+            return ("empty", d.idx, y0, x0, w, h, id(cols))
+        pps = ZOOMS[self.zoom]
+        arr = d.zw[self.zoom]
+        hd = d.heard()
+        c0 = int(round(hd / SR * pps)) - self.ph_x(w)   # 0.8.84 ph: playhead column
+        la = lb = 0
+        if d.loop:
+            x1 = int(d.loop[0] / SR * pps) - c0
+            x2 = int(d.loop[1] / SR * pps) - c0
+            x1, x2 = max(0, x1), min(w, x2)
+            if x2 > x1:
+                la, lb = x1, x2
+        b = d.beat(hd)
+        glow = 0.22 + (0.5 * (1 - (b - math.floor(b))) ** 3 if d.playing else 0.0)
+        return (id(arr), len(arr), y0, x0, w, h, c0, la, lb, tuple(d.loop) if d.loop else None,
+                int(d.cue / SR * pps) - c0, glow, d.bpm, d.grid0, d.idx, id(cols))
+
+    def _wave(self, fr, d, y0, x0=0, w=W, h=None):
         h = self.WH if h is None else h
         if CDRAW and self._c_wave(fr, d, y0, x0, w, h):     # 0.8.20: the wide lane too (h != WH)
             return
+
         wb, wc = (self.wave_bgs, self.wcol) if h == self.WH else (self.wave_bgs_wide, self.wcol_wide)
         reg = fr[y0:y0 + h, x0:x0 + w]
         reg[:] = wb[d.idx][:, x0:x0 + w]
@@ -13832,7 +17478,7 @@ class App:
         pps = ZOOMS[self.zoom]
         arr = d.zw[self.zoom]
         t = d.heard() / SR
-        c0 = int(round(t * pps)) - w // 2
+        c0 = int(round(t * pps)) - self.ph_x(w)   # 0.8.84 ph: playhead column
         seg = np.zeros((w, 4), np.uint8)
         a, b = max(0, c0), min(len(arr), c0 + w)
         if b > a:
@@ -13846,7 +17492,7 @@ class App:
         np.copyto(reg, lc, where=(yy <= hl[None, :] + 0.4)[..., None])
         np.copyto(reg, mc, where=(yy <= hm[None, :])[..., None])
         np.copyto(reg, hc, where=(yy <= hh[None, :])[..., None])
-        cx = w // 2
+        cx = self.ph_x(w)                                     # 0.8.84 ph: playhead column
         played = reg[:, :cx]                                  # 0.3.38: the part already heard is dimmed (CDJ)
         played -= played >> 2
         played -= played >> 3
@@ -13870,10 +17516,11 @@ class App:
                     bar = kk % 4 == 0
                     c = (255, 60, 60) if bar else (210, 210, 220)
                     ln = 5 if bar else 3
+                    xs = slice(x, min(w, x + 2)) if bar else x   # 0.8.74: bar lines 2 px (less flicker on the panel)
                     if bar:
-                        reg[:, x] = (reg[:, x] * 0.5 + 60).astype(np.uint8)
-                    reg[:ln, x] = c
-                    reg[h - ln:, x] = c
+                        reg[:, xs] = (reg[:, xs] * 0.5 + 60).astype(np.uint8)
+                    reg[:ln, xs] = c
+                    reg[h - ln:, xs] = c
         if d.loop:                                       # 0.3.140: solid edges, where they are in sight
             x1 = max(0, int(d.loop[0] / SR * pps) - c0)
             x2 = min(w, int(d.loop[1] / SR * pps) - c0)
@@ -13899,6 +17546,9 @@ class App:
         reg[h - 1, cx - 4:cx + 4] = (255, 255, 255)
         reg[h - 2, cx - 3:cx + 3] = (255, 255, 255)
 
+    _wpc = [None, None]          # 0.8.63: per deck: cmix_wave_x's pointers and the arrays they point into
+    _opc = [None, None]          # 0.8.63: the same for cmix_ovx
+
     def _c_wave(self, fr, d, y0, x0=0, w=W, h=None):
         """0.3.75: wave() in C (cmix_wave_x); False when these arrays are not what it takes.
         h is the lane's height: WH (Classic, Twin) or WWH (Twin Wide)."""
@@ -13913,12 +17563,29 @@ class App:
         if not d.loaded:
             fr[y0:y0 + h, x0:x0 + w] = bgs[d.idx][:, x0:x0 + w]
             return True
+        if self.ph_pos != 50 and not hasattr(CMIX, "cmix_wave_x2"):   # 0.8.84 ph: an old lib: Python draws it
+            return False
         arr = d.zw[self.zoom]
-        pf, pb, pa = _ptr(fr), _ptr(bgs[d.idx]), _ptr(arr)
-        if pf is None or pb is None or pa is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4:
+        i = d.idx
+        pf = _ptr(fr)
+        c = self._wpc[i]                        # a load, a zoom or a resize makes a new array: new pointers
+        if c is not None and c[0] is arr and c[1] is bgs and c[2] is cols:
+            pb, pa, plc, pmc, phc = c[3:8]
+            narr = c[8] if len(c) > 8 else len(arr)
+        else:
+            if arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4:
+                return False
+            pb, pa = _ptr(bgs[i]), _ptr(arr)
+            if pb is None or pa is None:
+                return False
+            plc, pmc, phc = _ptr(cols[0]), _ptr(cols[1]), _ptr(cols[2])
+            narr = len(arr)
+            c = self._wpc[i] = (arr, bgs, cols, pb, pa, plc, pmc, phc, narr)
+        if pf is None:
             return False
         pps = ZOOMS[self.zoom]
-        c0 = int(round(d.heard() / SR * pps)) - w // 2
+        hd = d.heard() if self._jw else None   # w73c: one reading serves c0 and beat() below
+        c0 = int(round((hd if hd is not None else d.heard()) / SR * pps)) - self.ph_x(w)   # 0.8.84 ph: playhead column
         la = lb = 0
         if d.loop:
             x1 = int(d.loop[0] / SR * pps) - c0
@@ -13927,21 +17594,36 @@ class App:
             if x2 > x1:
                 la, lb = x1, x2
         spb = 60.0 / d.bpm
-        k0 = math.ceil((c0 / pps - d.grid0) / spb)
-        k1 = math.floor(((c0 + w) / pps - d.grid0) / spb)
+        grid0 = d.grid0
+        k0 = math.ceil((c0 / pps - grid0) / spb)
+        k1 = math.floor(((c0 + w) / pps - grid0) / spb)
         cue_x = int(d.cue / SR * pps) - c0
-        b = d.beat(d.heard())
+        b = d.beat(hd if hd is not None else d.heard())
         glow = 0.22 + (0.5 * (1 - (b - math.floor(b))) ** 3 if d.playing else 0.0)
-        lc, mc, hc = cols
-        CMIX.cmix_wave_x(pf, W, H, x0, w, y0, h, pb, pa, len(arr), c0, _ptr(lc), _ptr(mc), _ptr(hc),
-                         la, lb, k0, k1, spb, d.grid0, pps, cue_x, glow)
+        if self.ph_pos != 50:                   # 0.8.84 ph
+            CMIX.cmix_wave_x2(pf, W, H, x0, w, y0, h, pb, pa, narr, c0, plc, pmc, phc,
+                              la, lb, k0, k1, spb, grid0, pps, cue_x, glow, self.ph_x(w))
+        else:
+            CMIX.cmix_wave_x(pf, W, H, x0, w, y0, h, pb, pa, narr, c0, plc, pmc, phc,
+                             la, lb, k0, k1, spb, grid0, pps, cue_x, glow)
         return True
 
     def _c_overview(self, fr, d, y0, x0, w, img, dim):
         """0.3.75: overview() of a loaded deck in C (cmix_ovx); False when these arrays are not what it takes"""
-        pf, pi, pd = _ptr(fr), _ptr(img), _ptr(dim)
-        if pf is None or pi is None or pd is None or img.shape != (8, w, 3) or dim.shape != (8, w, 3) \
-                or img.dtype != np.uint8 or dim.dtype != np.uint8:
+        i = d.idx
+        pf = _ptr(fr)
+        c = self._opc[i]                        # the deck's look and its strips: new ones, new pointers
+        if c is not None and c[0] is img and c[1] is dim and c[2] == w:
+            pi, pd = c[3:]
+        else:
+            if img.shape != (8, w, 3) or dim.shape != (8, w, 3) \
+                    or img.dtype != np.uint8 or dim.dtype != np.uint8:
+                return False
+            pi, pd = _ptr(img), _ptr(dim)
+            if pi is None or pd is None:
+                return False
+            c = self._opc[i] = (img, dim, w, pi, pd)
+        if pf is None:
             return False
         x = int(d.heard() / max(1, d.n) * w)
         la = lb = 0
@@ -13960,12 +17642,34 @@ class App:
                 reg[5:8, x:x + 2] = HOT_COLS[j]
 
     def overview(self, fr, d, y0, x0=0, w=W):
-        """0.3.67: x0 / w give Twin CDJ a half-width strip; Classic uses the full 320 px as before."""
+        """0.3.67: x0 / w give Twin CDJ a half-width strip; Classic uses the full 320 px as before.
+        0.8.64: drawn again only when the strip's own inputs change (the playhead moves one pixel at a time)"""
+        if DRAWMEMO and self.dm_tok is not None:
+            self.dm_pix("ov%d" % d.idx, (x0, y0, x0 + w, y0 + 8), self.overview_key(d, y0, x0, w),
+                        lambda: self._overview(fr, d, y0, x0, w), fr)
+            return
+        self._overview(fr, d, y0, x0, w)
+
+    def overview_key(self, d, y0, x0, w):
+        """0.8.64: everything overview()'s pixels depend on: playhead, loop, cue, hot marks and the flash"""
+        if not d.loaded:
+            return ("empty", d.idx, y0, x0, w)
+        h = d.heard()
+        la = lb = 0
+        if d.loop:
+            la, lb = int(d.loop[0] / d.n * w), int(d.loop[1] / d.n * w) + 1
+        left = (d.n - h) / SR
+        flash = 1 if (d.playing and left < 30 and int(time.monotonic() * 3) % 2) else 0
+        return (int(h / max(1, d.n) * w), la, lb, int(d.cue / d.n * w), flash, tuple(d.hot),
+                id(d.ov[0]), id(d.ov[1]), y0, x0, w, d.idx)
+
+    def _overview(self, fr, d, y0, x0=0, w=W):
         h = 8
         reg = fr[y0:y0 + h, x0:x0 + w]
         if not d.loaded:
             reg[:] = WAVE_BG
             return
+
         if w == W:
             img, dim = d.ov[0], d.ov[1]
         else:
@@ -14041,11 +17745,39 @@ class App:
     def meter_draw(self, fr, i, n, pk):
         lit, dim = Skin.meter(self.DMN) if i < 2 else Skin.master_meter(self.MMN)
         x0, y0, x1, y1 = self.meter_rect(i)
-        fr[y0:y1, x0:x1] = dim
-        if n:
-            fr[y1 - n:y1, x0:x1] = lit[y1 - y0 - n:]
-        if pk >= 3:
-            fr[y1 - pk:y1 - pk + 2, x0:x1] = lit[y1 - y0 - pk:y1 - y0 - pk + 2]
+        fr[y0:y1, x0:x1] = self.led_bar(i >= 2, lit, dim, n, pk)
+
+    def led_bar(self, master, lit, dim, n, pk):
+        """0.8.63: an LED strip's pixels (the dim strip, the n lit rows and the 2-row peak dot) made once a
+        (lit, peak) state: the three slice writes become one, most of them cache hits"""
+        d = self.mbars[1 if master else 0]
+        k = (n, pk)
+        if CTLFAST:                                  # w77: the memo is only good for the lit / dim it was made
+            v = d.get(k)                             # from (a new look makes new arrays), and it holds them
+            if v is not None and v[0] is lit and v[1] is dim:
+                return v[2]
+            h = dim.shape[0]
+            a = dim.copy()
+            if n:
+                a[h - n:] = lit[h - n:]
+            if pk >= 3:
+                a[h - pk:h - pk + 2] = lit[h - pk:h - pk + 2]
+            if len(d) > 400:
+                d.clear()
+            d[k] = (lit, dim, a)
+            return a
+        a = d.get(k)
+        if a is None:
+            h = dim.shape[0]
+            a = dim.copy()
+            if n:
+                a[h - n:] = lit[h - n:]
+            if pk >= 3:
+                a[h - pk:h - pk + 2] = lit[h - pk:h - pk + 2]
+            if len(d) > 400:
+                d.clear()
+            d[k] = a
+        return a
 
     def mixer(self, fr, meters=None):
         """DJM-style: HI / MID / LOW / filter knobs, channel faders, LED meters, crossfader"""
@@ -14060,22 +17792,22 @@ class App:
             kx = self.KX[di]
             q = int(round(MIX.deck_db[di] / GAIN_MAX * 20))
             on = lw == "gain"
-            self.put_hi(fr, kx, self.GY, Skin.knob(max(-20, min(20, q)), GAIN_C, hot if on else RING_OFF, False, on))
+            self.put_hi(fr, kx, self.GY, Skin.knob(max(-20, min(20, q)), GAIN_C, CUE_COL if on else RING_OFF, False, on))
             for row, band in enumerate((2, 1, 0)):                 # d.eq / d.kill: 0 low, 1 mid, 2 high
                 q = int(round((d.eq[band] - 0.5) * 40))
                 col = tuple(int(v) for v in (HIGH_C, MID_C, LOW_C)[row])
                 on = lw == "eq" and li == band
-                ring = hot if on else oc if what == "eq" and wi == band else RING_OFF
+                ring = CUE_COL if on else oc if what == "eq" and wi == band else RING_OFF
                 y = self.KY[row]
                 self.put_hi(fr, kx, y, Skin.knob(max(-20, min(20, q)), col, ring, bool(d.kill[band]), on))
             q = max(-20, min(20, int(round(d.filt * 20))))
             y = self.KY[3]
             on = lw == "filt"
             self.put_hi(fr, kx, y, Skin.knob(q, FILT_NEG if q < 0 else FILT_POS,
-                                             hot if on else oc if what == "filt" else RING_OFF, False, on))
+                                             CUE_COL if on else oc if what == "filt" else RING_OFF, False, on))
             c = self.FX[di]                                         # channel fader
             if what == "vol" or lw == "vol":
-                vc = hot if lw == "vol" else oc
+                vc = CUE_COL if lw == "vol" else oc
                 fr[self.FY0 - 3:self.FY1 + 4, c - 9] = vc
                 fr[self.FY0 - 3:self.FY1 + 4, c + 8] = vc
             fy = int(round(self.FY1 - min(1.0, max(0.0, d.vol)) * (self.FY1 - self.FY0)))
@@ -14089,7 +17821,7 @@ class App:
         ac = self.active()                                          # 0.3.66: the master level knob
         on = bool(ac and ac[1] == "mvol")
         self.put_hi(fr, 144, self.MY, Skin.knob(int(round(MIX.mvol * 40 - 20)), MVOL_C,
-                                                   MVOL_LIT if on else RING_OFF, False, on, uni=True))
+                                                   CUE_COL if on else RING_OFF, False, on, uni=True))
         # crossfader
         y = self.XFY
         span = self.XF1 - self.XF0
@@ -14171,6 +17903,7 @@ class App:
         return st, lv, col, ca, lt
 
     jst = [None, None]        # 0.3.75: _low_key's jog state, for the jog() call that follows it
+    _hot_col = [None, None]   # deck -> (its colour, the fader's lit colour made from it)
 
     def _jog_quick(self, d):
         """0.3.75: jog_state() without numpy: (step, 4 ring levels as bytes, (colours, bytes), cue angle, label)"""
@@ -14190,13 +17923,50 @@ class App:
 
     jog_c, jparm = False, (None, None)       # 0.3.108: this frame's jogs are the C thread's / their places
     jog_p = False                            # 0.3.110: the same for the built-in panel
-    pj_st, pj_bg = None, None
+    pj_st, pj_bg, pj_pc = None, None, None
     jog_v = (0.0, 0.0)                       # the nudge keys' spin, degrees a second
+
+    _pf = None                               # w77 (CZDJ_PREPFAST): this frame's answers, made at the top of draw_mix
+
+    def dialog_up(self):
+        """0.8.49: a dialog box (40, 40)-(W - 41, 128) is drawn (draw_popup, draw_fxpick, draw_quit_ask)"""
+        m = self._pf
+        if m is not None:                        # w77: this frame's answer, asked once
+            r = m[0]
+            if r is None:
+                r = m[0] = bool(self.popup is not None or self.quit_ask is not None or
+                                self.fxpick is not None or
+                                (self.edit is not None and self.edit[0] == "MixName"))
+            return r
+        return bool(self.popup is not None or self.quit_ask is not None or self.fxpick is not None or
+                    (self.edit is not None and self.edit[0] == "MixName"))
+
+    def c_mask(self):
+        """0.8.49: the C threads can keep out of a dialog's box (Scroller.mask): they need not stop for it"""
+        m = self._pf
+        if m is not None:
+            r = m[1]
+            if r is None:
+                sc = getattr(self.screen, "scroll", None)
+                pm = getattr(self.screen, "motion", None)
+                r = m[1] = all(o is None or o.can_mask for o in (sc, pm)) and \
+                    (sc is not None or pm is not None)
+            return r
+        sc = getattr(self.screen, "scroll", None)
+        pm = getattr(self.screen, "motion", None)
+        return all(o is None or o.can_mask for o in (sc, pm)) and (sc is not None or pm is not None)
 
     def jog_covered(self):
         """something can lie over the jogs or the titles"""
-        return bool(self.popup is not None or self.quit_ask is not None or self.fxpick is not None or self.rec_arm is not None or
-                    self.vid.saving or (self.edit is not None and self.edit[0] == "MixName"))
+        # 0.8.44: not the video save banner: it is rows 0-11 only (deck A's title and wave lane, see scroll_lanes)
+        # 0.8.48: not the REC arm banner (rows 0-23); 0.8.49: not a dialog when the C threads keep out of it
+        m = self._pf
+        if m is not None:
+            r = m[2]
+            if r is None:
+                r = m[2] = self.dialog_up() and not self.c_mask()
+            return r
+        return self.dialog_up() and not self.c_mask()
 
     def jog_free(self):
         """0.3.108: the C thread may draw the HDMI jogs: a mix screen with nothing that can cover them
@@ -14212,8 +17982,27 @@ class App:
         return bool(HIRES and CDRAW and sc is not None and sc.clocks and SEG_DM and
                     self.mode == "mix" and not self.jog_covered())
 
+    def pclock_lane(self):
+        """CZDJ_C_PCLOCK: the built-in panel's four clock fields are the panel thread's (hd_pclock_set), so
+        twin_text queues no strips for them. Gated on clock_free too: the same 'show and d.loaded' rule
+        scroll_clocks arms the lane with."""
+        sc = getattr(self.screen, "scroll", None)
+        return bool(C_PCLOCK and sc is not None and getattr(sc, "pclocks", False))
+
     def panel_motion(self):
         """0.3.110: (the Scroller that can write the built-in panel or None, the panel is still its own)"""
+        m = self._pf
+        if m is not None:
+            r = m[3]
+            if r is None:
+                sc = getattr(self.screen, "scroll", None)
+                if sc is not None:
+                    r = (sc, sc.panel is not None and sc.panel is getattr(self.screen, "panel", None))
+                else:
+                    pm = getattr(self.screen, "motion", None)
+                    r = (pm, pm is not None)
+                m[3] = r
+            return r
         sc = getattr(self.screen, "scroll", None)
         if sc is not None:
             return sc, sc.panel is not None and sc.panel is getattr(self.screen, "panel", None)
@@ -14240,26 +18029,56 @@ class App:
             idle = [np.ascontiguousarray(Skin.jog(i)) for i in range(Skin.JOG_N)]
             sp = Skin.jog_sparse_c()
             st = self.pj_st = (lit0, [_ptr(a) for a in lit], [_ptr(a) for a in idle], sp, (lit, idle, sp))
-            self.pj_bg = {}
+            self.pj_bg, self.pj_pc = {}, {}
         base = self.bg if bg is None else bg
         c = self.pj_bg.get(d.idx)
         if c is None or c[0] is not base or c[1] != (jx, jy):
             crop = np.array(base[jy:jy + n, jx:jx + n], np.uint8, order="C")
             c = self.pj_bg[d.idx] = (base, (jx, jy), crop)
-        hi, hv = Skin.jog_hub_px(*hubk)
-        hic = Skin.jog_hub_px_c(*hubk)
-        c0, c1 = _jog_col(DECK_COL[d.idx], False)[0], _jog_col(DECK_COL[d.idx], True)[0]
-        g32, ga32, a32, c32, r32, t32 = st[3]
-        loaded, run, lp = bool(d.loaded), d.playing or d.preview, d.loop
-        t0 = d.vis_t if d.vis is not None else time.monotonic()
+        # 0.8.48: the pointer list (and Scroller.pjog's C array of it) only changes with the look, place or hub
         k = d.idx
-        ints = (jx, jy, n, int(loaded), int(bool(d.playing)), len(g32), len(c32), len(hi))
+        pk = (hubk, tuple(DECK_COL[k]))
+        pc = self.pj_pc.get(k)
+        if pc is not None and pc[0] is st[0] and pc[1] is c[2] and pc[2] == pk:
+            ptrs, keep, nh = pc[3:]
+        else:
+            hi, hv = Skin.jog_hub_px(*hubk)
+            hic = Skin.jog_hub_px_c(*hubk)
+            c0, c1 = _jog_col(DECK_COL[k], False)[0], _jog_col(DECK_COL[k], True)[0]
+            g32, ga32, a32, c32, r32, t32 = st[3]
+            ptrs = [C.cast(CMIX.cmix_jog, C.c_void_p).value, _ptr(c[2])] + st[1] + st[2] + \
+                   [_ptr(a) for a in (g32, ga32, a32, c32, r32, t32, hic, hv, c0, c1)]
+            keep, nh = (st[4], c[2], hic, hv, c0, c1), len(hi)
+            self.pj_pc[k] = (st[0], c[2], pk, ptrs, keep, nh)
+        g32, c32 = st[3][0], st[3][3]
+        loaded, run, lp = bool(d.loaded), d.playing or d.preview, d.loop
+        ints = (jx, jy, n, int(loaded), int(bool(d.playing)), len(g32), len(c32), nh)
+        if _MO is not None:                     # w78 (CZDJ_C_MOTION): the numbers are in the shared block
+            return ints, None, ptrs, (jx, jy, jx + n, jy + n), keep
+        t0 = d.vis_t if d.vis is not None else time.monotonic()
         dbl = (d.heard() / SR if loaded else 0.0, d.rate_now if loaded and run else 0.0, t0,
                lp[0] / SR if lp else 0.0, lp[1] / SR if lp else 0.0, d.grid0, d.bpm / 60.0,
                d.cue / SR if loaded else 0.0, self.jog_a[k], self.jog_v[k], self.jog_t)
-        ptrs = [C.cast(CMIX.cmix_jog, C.c_void_p).value, _ptr(c[2])] + st[1] + st[2] + \
-               [_ptr(a) for a in (g32, ga32, a32, c32, r32, t32, hic, hv, c0, c1)]
-        return ints, dbl, ptrs, (jx, jy, jx + n, jy + n), (st[4], c[2], hic, hv, c0, c1)
+        return ints, dbl, ptrs, (jx, jy, jx + n, jy + n), keep
+
+    def _pjog_skip(self, d, p, o):
+        """PREPLITE: True when pjog_args would return the same fixed args as o (checked before it runs)"""
+        st = self.pj_st
+        if st is None:
+            return False
+        jx, jy, hub, bg, hubk = p
+        base = self.bg if bg is None else bg
+        c = self.pj_bg.get(d.idx)
+        if c is None or c[0] is not base or c[1] != (jx, jy):
+            return False
+        k = d.idx
+        pc = self.pj_pc.get(k)
+        if pc is None or pc[0] is not st[0] or pc[1] is not c[2] or \
+                pc[2][0] != hubk or pc[2][1] != DECK_COL[k]:
+            return False
+        ints = (jx, jy, Skin.JOG, int(bool(d.loaded)), int(bool(d.playing)),
+                len(st[3][0]), len(st[3][3]), pc[5])
+        return o[0] is pc[4] and o[1] == ints
 
     def scroll_jogs(self):
         """0.3.108: after a frame is drawn: give the jog thread the jogs it left out, or take them back"""
@@ -14270,14 +18089,51 @@ class App:
             p = parm[d.idx]
             if sc is not None and sc.jogs:
                 if p is None or not self.jog_c:
+                    if SCRSKIP:
+                        self._sk[3][d.idx] = None  # handed back: the next hand-over must be sent
                     sc.jog(d.idx)
                 else:
-                    sc.jog(d.idx, *JogHi.cargs(self, d, *p[:4]))
+                    o = self._sk[3][d.idx] if SCRSKIP else None
+                    a = None
+                    if PREPLITE and _MO is not None and o is not None:
+                        pr = JogHi.cprobe(self, d, *p[:4])
+                        if pr is not None and o[0] is pr[0] and o[1] == pr[1]:
+                            pass                       # w79: checked before cargs
+                        else:
+                            a = JogHi.cargs(self, d, *p[:4])
+                            self._sk[3][d.idx] = (a[5], a[0], a[1])
+                    else:
+                        a = JogHi.cargs(self, d, *p[:4])
+                        if SCRSKIP:
+                            # w78: with the motion block bound, a[1] (the numbers) is None: the fixed args say it
+                            if o is not None and o[0] is a[5] and o[1] == a[0] and (_MO is not None or o[2] == a[1]):
+                                a = None               # w76: the same jog, the same numbers
+                            else:
+                                self._sk[3][d.idx] = (a[5], a[0], a[1])
+                    if a is not None:
+                        sc.jog(d.idx, *a)
             if pm is not None and pm.pjogs:
                 if p is None or not self.jog_p or not ok:
+                    if SCRSKIP:
+                        self._skp[d.idx] = None
                     pm.pjog(d.idx)
                 else:
-                    pm.pjog(d.idx, *self.pjog_args(d, *p))
+                    o = self._skp[d.idx] if SCRSKIP else None
+                    a = None
+                    if PREPLITE and _MO is not None and o is not None and self._pjog_skip(d, p, o):
+                        pass                           # w79: checked before pjog_args
+                    else:
+                        a = self.pjog_args(d, *p)
+                        if SCRSKIP:
+                            if o is not None and o[0] is a[4] and o[1] == a[0] and (_MO is not None or o[2] == a[1]):
+                                a = None               # w76: the same panel jog, the same numbers
+                            else:
+                                self._skp[d.idx] = (a[4], a[0], a[1])
+                    if a is not None:
+                        pm.pjog(d.idx, *a)
+
+    _ptclr = None                                # w76: (the C panel it is for, [that line is already clear])
+    _ptsk = [None, None, None, None]             # w79 (CZDJ_PREPLITE): per line (strip, x, y, w, t0) last sent
 
     def panel_titles(self):
         """0.3.110: the long Twin CDJ title / artist lines on the panel, scrolled by single pixels"""
@@ -14285,15 +18141,26 @@ class App:
         if pm is None or not pm.ptitles:
             return
         show = False                                    # 0.8.2: Wide has no scroll strips
+        c = self._ptclr
+        if c is None or c[0] is not pm:
+            c = self._ptclr = (pm, [False] * 4)         # w76: nothing under this C line yet
+            self._ptsk = [None, None, None, None]
+        clr = c[1]
+        if self._pf is not None and not show and PTCLR and (clr[0] and clr[1] and clr[2] and clr[3]):
+            return                                      # w77: nothing shown and every line is already clear
         marq = getattr(self, "marq", None)
         for d in self.decks:
             names, t0 = marq[d.idx] if marq else (None, 0.0)
             use = show and names and d.loaded and not d.status and \
-                names == (d.title.upper(), (d.artist or "").upper())
+                names == deck_names(d)[0]
             for j in range(2):
                 k = d.idx * 2 + j
                 if not use or len(names[j]) <= 23:
-                    pm.ptext(k)
+                    if not (PTCLR and clr[k]):          # w76: cleared already, and nothing has shown since
+                        pm.ptext(k)
+                        clr[k] = True
+                    if PREPLITE:
+                        self._ptsk[k] = None
                     continue
                 key = ("lo", names[j], ARTIST_C if j else HDR_C)
                 strip = self.scroll_names.get(key)
@@ -14301,27 +18168,84 @@ class App:
                     if len(self.scroll_names) >= 16:
                         self.scroll_names = {}
                     strip = self.scroll_names[key] = title_strip_lo(*key[1:])
-                pm.ptext(k, strip, d.idx * self.TH + 17, j * 9, 23 * 6 - 1, t0)
+                if PREPLITE:
+                    x, y, w = d.idx * self.TH + 17, j * 9, 23 * 6 - 1
+                    pk = (strip, x, y, w, t0)
+                    if self._ptsk[k] != pk:
+                        self._ptsk[k] = pk
+                        pm.ptext(k, strip, x, y, w, t0)
+                else:
+                    pm.ptext(k, strip, d.idx * self.TH + 17, j * 9, 23 * 6 - 1, t0)
+                clr[k] = False
+
+    _jpc = [None, None]          # 0.8.63: per deck: cmix_jog's pointers and the arrays they point into
+    _jw = os.environ.get("CZDJ_C_JOGWAVE", "1") == "1"   # w73c: _c_jog/_c_wave skip per-call Skin lookups on a cache hit
+    _hubm = [None, None]         # w77: per deck (look, hubk, the hub image), see _hub
+    _joctx = None                # w77: this draw pass's (Scroller, panel motion, it is its own), see jog_owned
+    _tw_ta = None                # w77: this draw pass's (target, active) of each deck, see twin_controls
+    _tmemo = [None, None]        # w77: per deck (tempo, range, the tempo cap's row)
+
+    def _hub(self, i, hubk):
+        """w77 (CZDJ_CTLFAST): deck i's hub image, memoised per deck: two compares instead of
+        Skin.jog_hub's 5-tuple key and dict look-up"""
+        e = self._hubm[i]
+        g = Skin.gen
+        if e is not None and e[0] == g and e[1] == hubk:
+            return e[2]
+        e = self._hubm[i] = (g, hubk, Skin.jog_hub(hubk[0], hubk[1], hubk[2]))
+        return e[2]
 
     def _c_jog(self, fr, d, jx, jy, bg):
         """0.3.75: jog() with CDRAW: the same two C calls, without the numpy around them"""
         n, i = Skin.JOG, d.idx
+        if CTLFAST and self.jog_c and self.jog_p and self.jog_owned(i, jx, jy):
+            # w77: both screens' jog is the C thread's, so the jog state below would be built for nothing
+            # (the label is "" on every path: jog_state / _jog_quick)
+            self.jst[i] = None
+            hubk = ("", d.loop is not None, self.hp_lit(d))
+            self.jparm[i] = (jx, jy, self._hub(i, hubk), bg, hubk)
+            return
         s = self.jst[i] or self._jog_quick(d)
         self.jst[i] = None
         st, lv, (col, cf), ca, lt = s
         loaded, loop, pfl = d.loaded, d.loop is not None, self.hp_lit(d)
-        hi, hv = Skin.jog_hub_px(lt, loop, pfl)
-        g32, ga32, a32, c32, r32, t32 = Skin.jog_sparse_c()
-        CMIX.cmix_jog(_ptr(fr), _ptr(self.bg if bg is None else bg), W, H, jx, jy, n,
+        if self.jog_c and self.jog_p and self.jog_owned(i, jx, jy):
+            # 0.8.47: both screens' jog is the C thread's: the frame's own copy would never be shown
+            self.jparm[i] = (jx, jy, self._hub(i, (lt, loop, pfl)) if CTLFAST else Skin.jog_hub(lt, loop, pfl),
+                             bg, (lt, loop, pfl))
+            return
+        base = self.bg if bg is None else bg
+        pf, pbg = _ptr(fr), _ptr(base)
+        c = self._jpc[i]                             # 0.8.63: the ring's pointers only move with the look
+        if self._jw and c is not None and len(c) > 13 and c[0] is col and c[2] == (lt, loop, pfl) \
+                and c[16] == Skin.JOG:
+            # w73c: the look (and JOG) fix hv, g32, c32 and hi, so their lookups and lens are skipped
+            pg32, pga32, pa32, pc32, pr32, pt32, pcol, phub, phv = c[4:13]
+            ng32, nc32, nhi = c[13], c[14], c[15]
+        else:
+            hi, hv = Skin.jog_hub_px(lt, loop, pfl)
+            g32, ga32, a32, c32, r32, t32 = Skin.jog_sparse_c()
+            if c is not None and c[0] is col and c[1] is hv and c[2] == (lt, loop, pfl) and c[3] is g32:
+                pg32, pga32, pa32, pc32, pr32, pt32, pcol, phub, phv = c[4:13]
+            else:
+                pg32, pga32, pa32 = _ptr(g32), _ptr(ga32), _ptr(a32)
+                pc32, pr32, pt32 = _ptr(c32), _ptr(r32), _ptr(t32)
+                pcol = _ptr(col)
+                phub, phv = _ptr(Skin.jog_hub_px_c(lt, loop, pfl)), _ptr(hv)
+                c = self._jpc[i] = (col, hv, (lt, loop, pfl), g32,
+                                    pg32, pga32, pa32, pc32, pr32, pt32, pcol, phub, phv,
+                                    len(g32), len(c32), len(hi), Skin.JOG)
+            ng32, nc32, nhi = len(g32), len(c32), len(hi)
+        CMIX.cmix_jog(pf, pbg, W, H, jx, jy, n,
                       _ptr(Skin.jog_lit(st)) if loaded else None,
                       None if loaded else _ptr(Skin.jog(st)),
-                      len(g32), _ptr(g32), _ptr(ga32), _ptr(a32), _ptr(col), lv,
-                      len(c32), _ptr(c32), _ptr(r32), _ptr(t32), ca, 1 if loaded else 0,
-                      len(hi), _ptr(Skin.jog_hub_px_c(lt, loop, pfl)), _ptr(hv))
+                      ng32, pg32, pga32, pa32, pcol, lv,
+                      nc32, pc32, pr32, pt32, ca, 1 if loaded else 0,
+                      nhi, phub, phv)
         if self.jog_p and not HIRES:                 # 0.3.110: scroll_jogs() hands it over
             self.jparm[i] = (jx, jy, None, bg, (lt, loop, pfl))
         if HIRES:
-            hub = Skin.jog_hub(lt, loop, pfl)
+            hub = self._hub(i, (lt, loop, pfl)) if CTLFAST else Skin.jog_hub(lt, loop, pfl)
             if self.jog_c or self.jog_p:
                 self.jparm[i] = (jx, jy, hub, bg, (lt, loop, pfl))
             if self.jog_c:                           # 0.3.108: no overlay: scroll_jogs() hands it over
@@ -14333,6 +18257,23 @@ class App:
                                   (jx, jy)))
             else:
                 self.hisp.append((hub, (jx + n // 2 - Skin.hub_w() // 2, jy + n // 2 - Skin.hub_w() // 2)))
+
+    def jog_owned(self, k, jx, jy):
+        """0.8.47: jog k at (jx, jy) is already the C threads' on HDMI and on the panel (scroll_jogs keeps it while
+        jog_c and jog_p hold, which this frame's draw fixed)"""
+        if not RETAIN or not HIRES:
+            return False
+        c = self._joctx                        # w77: this draw pass's look-ups, made once (draw_twin)
+        if c is not None:
+            sc, pm, ok = c
+        else:
+            sc = getattr(self.screen, "scroll", None)
+            pm, ok = self.panel_motion()
+        if sc is None or pm is None or not ok:
+            return False
+        b = (jx, jy, jx + Skin.JOG, jy + Skin.JOG)
+        jk, pk = sc.jkeep[k], pm.pjkeep[k]
+        return jk is not None and pk is not None and jk[0] == b and pk[0] == b
 
     def jog_spin(self):
         """0.3.47: the jog turns while a nudge key is held: slowly for a bend, fast for a search"""
@@ -14408,7 +18349,7 @@ class App:
     def pbutton(self, dr, x, y, w, h, label, on, col, f=F8B):
         """a DJM rubber button: lit = pressed in with a glowing label (0.8.19 "lit window"), off = dark with a
         dim label"""
-        if dr._np is not None and h >= 12:           # 0.8.19: panel canvas: blit a cached sprite of the button
+        if dr._np is not None and dr.ov is None and h >= 12:   # 0.8.19: panel canvas: blit a cached sprite of the button
             px, py = x & 1, y & 1                          # text rounds half to even: keep x / y's parity
             key = (label, on, col, w, h, id(f), CYBER, LIGHT, px, py)
             sp = PBTN_CACHE.get(key)
@@ -14428,6 +18369,30 @@ class App:
             if sp is not False:
                 dr._np[y:y + h, x:x + w] = sp
                 return
+        elif dr.ov is not None and dr.log is None:
+            # 0.8.44 HIRES: the body (one paste) and its label overlays, made once per place and look
+            key = (label, on, col, w, h, id(f), CYBER, LIGHT, x, y)
+            c = PBTN_HI.get(key)
+            if c is None:
+                cur = FastDraw.cur
+                sd = FastDraw(Image.new("RGB", (W, H)))
+                FastDraw.cur = cur
+                self.pbutton_draw(sd, x, y, w, h, label, on, col, f)
+                cb = sd.img.crop((x, y, x + w, y + h))
+                c = (cb, tuple(sd.ov), np.array(cb))
+                if len(PBTN_HI) > 128:
+                    PBTN_HI.clear()
+                PBTN_HI[key] = c
+            if dr.ov:
+                dr._bake((x, y, x + w - 1, y + h - 1), 1)   # as pbutton_draw's first rectangle does
+            if dr._np is not None and 0 <= x and x + w <= W and 0 <= y and y + h <= H:
+                dr._np[y:y + h, x:x + w] = c[2]
+            else:
+                if dr._np is not None:
+                    dr._to_pil()
+                dr.img.paste(c[0], (x, y))
+            dr.ov.extend(c[1])
+            return
         self.pbutton_draw(dr, x, y, w, h, label, on, col, f)
 
     def pbutton_draw(self, dr, x, y, w, h, label, on, col, f=F8B):
@@ -14461,6 +18426,29 @@ class App:
         x0, y0, x1, y1 = x + 1, y + 1, x + w - 2, y + h - 2
         rw, rh = x1 - x0, y1 - y0
         left = frac * 2 * (rw + rh)
+        if C_TRACE and dr._np is not None and getattr(dr, "log", None) is None and len(col) >= 3:
+            L = hd_lib()
+            fn = getattr(L, "hd_trace", None) if L is not None else None
+            if fn is not None:
+                # w73a: the same segments, baked in the same order dr.line would bake them, painted in one
+                # C call (a bake may drop the numpy canvas: then the PIL path paints, as it always did)
+                segs = array.array("i")
+                for (ax, ay, dx, dy, n) in ((x0, y0, 1, 0, rw), (x1, y0, 0, 1, rh), (x1, y1, -1, 0, rw), (x0, y1, 0, -1, rh)):
+                    if left <= 0:
+                        break
+                    k = min(n, left)
+                    s = (ax, ay, round(ax + dx * k), round(ay + dy * k))
+                    if dr.ov:
+                        dr._bake(s, 1)
+                    segs.extend(s)
+                    left -= n
+                if dr._np is not None:
+                    fn(dr._np.ctypes.data, W, H, int(col[0]), int(col[1]), int(col[2]),
+                       len(segs) // 4, segs.buffer_info()[0])
+                    return
+                for i in range(0, len(segs), 4):
+                    dr.line((segs[i], segs[i + 1], segs[i + 2], segs[i + 3]), fill=col)
+                return
         for (ax, ay, dx, dy, n) in ((x0, y0, 1, 0, rw), (x1, y0, 0, 1, rh), (x1, y1, -1, 0, rw), (x0, y1, 0, -1, rh)):
             if left <= 0:
                 break
@@ -14551,7 +18539,7 @@ class App:
         dr.text((3, y - 2), d.name, font=F10B, fill=ACC_TXT)
         ind_r = W - 2
         if di == 1:
-            rt_w = seg_width("-00:00:00", 9)
+            rt_w = seg_width("-00:00.0", 9)
             ind_r = self.draw_indicators_classic(dr, y, W - 2 - rt_w - 2)
         if d.status:
             pg = d.progress if d.status == "COPYING" else \
@@ -14564,7 +18552,7 @@ class App:
             dr.text((14, y - 1), "empty  \u2013  tab: library", font=F9, fill=DIM)
             return
         left = (d.n - d.heard()) / SR               # 0.3.36: the BPM moved to the tempo LCD, next to the pitch
-        rt = f"-{mmssf(left)}"
+        rt = f"-{rem_time(left)}"
         x2 = W - 2 - seg_width(rt, 9)
         if clock:                              # 0.8.7: the time left is CDJ display, not the track name
             clock_text(dr, x2, y, rt, SEG_RED if left < 30 else SEG_ON)
@@ -14607,7 +18595,7 @@ class App:
         pps = ZOOMS[self.zoom]
         arr = d.zw[self.zoom]
         t = d.heard() / SR
-        c0 = int(round(t * pps)) - W // 2
+        c0 = int(round(t * pps)) - self.ph_x(W)   # 0.8.84 ph: playhead column
         seg = np.zeros((W, 4), np.uint8)
         a, b = max(0, c0), min(len(arr), c0 + W)
         if b > a:
@@ -14626,7 +18614,7 @@ class App:
         cmix.cmix_wave(fr.ctypes.data, W, H, y0, h, self.wave_bgs[d.idx].ctypes.data, seg.ctypes.data,
                        self.wcol[0][:, 0, :].ctypes.data, self.wcol[1][:, 0, :].ctypes.data,
                        self.wcol[2][:, 0, :].ctypes.data,
-                       la, lb, k0, k1, spb, d.grid0, c0, pps, cue_x, W // 2, float(bph), 1 if d.playing else 0)
+                       la, lb, k0, k1, spb, d.grid0, c0, pps, cue_x, self.ph_x(W), float(bph), 1 if d.playing else 0)   # 0.8.84 ph: playhead column
 
     cover_last = None
 
@@ -14644,7 +18632,7 @@ class App:
             self.mpeaks[i] = max(0.0, min(1.0, v), self.mpeaks[i] - 0.5 * dt)
         img = Image.new("RGB", (W, H))
         dr = FastDraw(img)
-        self.cover_last = None
+        self.keep_frame("cover_last", None)
         if DIRTY and HIRES and hd_lib() is not None and self.mode != "synth":
             dr.log = []
         if self.mode == "synth":
@@ -14653,7 +18641,7 @@ class App:
             self.draw_menu(dr)
         else:
             self.draw_help(dr)
-        self.draw_toast(dr)
+        # 0.8.83 ux: toast is drawn once after the overlay pass (overlay_frame)
         if dr.log is None:
             return dr.frame()
         sig, last = (self.look, self.mode, dr.log), self.cover_last
@@ -14662,18 +18650,108 @@ class App:
             FastDraw.dirty = DirtyFrame(last[1], last[2], last[3], [])
             return last[1]
         fr = dr.frame()
-        self.cover_last = (sig, fr, dr.basearr, dr.ov)
+        self.keep_frame("cover_last", (sig, fr, dr.basearr, dr.ov))
         return fr
 
+    def only_banner(self):
+        """0.8.49: the save banner is the only thing overlay_frame would add. 0.8.73: no banner, a pop up"""
+        return False and (self.vid.saving and self.popup is None and self.quit_ask is None and self.fxpick is None
+                and self.rec_arm is None and not (self.edit is not None and self.edit[0] == "MixName"))
+
+    def wants_overlay(self):
+        """a banner or dialog overlay_frame draws over the screen"""
+        return (self.popup is not None or self.quit_ask is not None or self.fxpick is not None
+                or self.rec_arm is not None or (self.edit is not None and self.edit[0] == "MixName"))
+
+    # -- 0.8.64 CZDJ_DRAW_MEMO: a widget is drawn again only when its own key changes; else its pixels, its
+    #    high-resolution overlays, its panel-only strips and the sprites it queued come back exactly as they
+    #    were (the base buffer keeps them). A memo holds the rect it covers, so nothing here may overlap a
+    #    region another widget writes: the widgets picked are disjoint. Everything is dropped when the look,
+    #    the size, the mode or another screen changes (dm_token), so no memo outlives its pixels.
+    dm = None                       # name -> (key, pixels, dr.ov entries, panel_only strips, self.hisp entries)
+    dm_at = None                    # the token dm's entries were made for
+    dm_tok = None                   # this frame's token, None while not on the memoised path
+    dm_epoch = 0                    # bumped by a full redraw of another screen
+
+    def dm_token(self, wide):
+        """what a memoised widget's pixels depend on besides its own key: the look, the size, the screen"""
+        return (id(self.bg_wide if wide else self.bg_twin), W, H, HIRES, SCALE, FastDraw.lcd, Skin.gen,
+                self.mode, bool(wide), self.dm_epoch)
+
+    def dm_pix(self, name, rect, key, draw, fr, dr=None):
+        """0.8.64: draw() runs when key changed; else the widget's rect is put back from its pixels and the
+        overlays / strips / sprites it queued then. Only widgets that a frame draws before anything queues
+        an overlay over their rect are memosied here (the header rows and the lanes: a shape drawn under a
+        waiting overlay bakes it, and a replay cannot), and the frame starts from the background every time,
+        so a widget never keeps a pixel some other widget has changed. Nothing is kept when a shape left the
+        numpy canvas (a PIL fallback: its pixels are the image's, not the frame's) or when drawing replaced
+        dr.ov (a bake)."""
+        ok = DRAWMEMO and self.dm_tok is not None and (dr is None or dr._np is fr)
+        e = self.dm.get(name) if ok and self.dm else None
+        if e is not None and e[0] == key:
+            x0, y0, x1, y1 = rect
+            fr[y0:y1, x0:x1] = e[1]
+            if dr is not None and dr.ov is not None:
+                if e[2]:
+                    dr.ov.extend(e[2])
+                if e[3]:
+                    dr.panel_only.extend(e[3])
+            if e[4]:
+                self.hisp.extend(e[4])
+            return
+        if not ok:
+            draw()
+            return
+        ov0 = dr.ov if dr is not None else None
+        n_ov = len(ov0) if ov0 is not None else 0
+        n_po = len(dr.panel_only) if dr is not None else 0
+        n_hp = len(self.hisp)
+        draw()
+        if dr is not None and (dr._np is not fr or dr.ov is not ov0):
+            return                                    # a bake rebuilt the overlay list: nothing exact to keep
+        x0, y0, x1, y1 = rect
+        if self.dm is None or len(self.dm) > 96:
+            self.dm = {}
+        self.dm[name] = (key, fr[y0:y1, x0:x1].copy(),
+                         tuple(ov0[n_ov:]) if ov0 is not None else (),
+                         tuple(dr.panel_only[n_po:]) if dr is not None else (),
+                         tuple(self.hisp[n_hp:]))
+
+    def keep_frame(self, name, tup):
+        """0.8.73 (w4): a screen's cached frame (cover_last / lib_last) or None. The buffers it holds stay
+        with the cache — the pool must not draw into them — and the ones it lets go go back to the pool."""
+        old = getattr(self, name, None)
+        if old is not None:
+            _POOL.release(old[1:3])
+        setattr(self, name, tup)
+        if tup is not None:
+            _POOL.hold(tup[1:3])
+
+    def pf_reset(self):
+        """w77 (CZDJ_PREPFAST): the per-frame answers are asked again (a new frame, or keys handled since)"""
+        m = self._pf
+        if m is None:
+            self._pf = [None, None, None, None, [None, None], [None, None], None, None]
+        else:
+            m[0] = m[1] = m[2] = m[3] = None
+            m[4][0] = m[4][1] = m[5][0] = m[5][1] = None
+
     def draw_mix(self):
+        if PREPFAST:                              # w77: a new frame: the prep's answers are asked again
+            self.pf_reset()
         self.mq_begin()
+        for d in self.decks:                      # 0.8.63: one reading of the engine's deck fields a frame
+            d.frame_reset()
         self.jog_c, self.jog_p, self.jparm = self.jog_free(), self.pjog_free(), [None, None]
-        self.lib_last = None
+        self.keep_frame("lib_last", None)
         if CDRAW and (self.mode in ("help", "synth") or (self.mode == "menu" and not self.bt["ui"] and self.scan is None)):
+            self.dm_epoch += 1                        # 0.8.64: another screen: its memos are its own
             return self.draw_cover()
-        self.cover_last = None
+        self.keep_frame("cover_last", None)
         # 0.8.2: the only mix screen is Twin CDJ Wide (full-width waveforms)
         self.dz = None
+        if TWAB:
+            return TwAB.run(self, lambda: self.draw_twin(True))
         return self.draw_twin(True)
 
     def rec_label(self):
@@ -14688,8 +18766,35 @@ class App:
         return f"{e // 60:02d}:{e % 60:02d}"
 
     def title_cells(self, di):
-        """0.8.21: the Wide title line's cells: deck A gives the last 8 to the REC clock while recording"""
+        """0.8.21: the Wide title line's cells: deck A gives the last 8 to the REC clock while recording;
+        0.8.72: deck B gives the end of its line to a pop up"""
+        m = self._pf                              # w77: asked for the header and again for the lane, one answer a frame
+        if m is not None:
+            c = m[4]
+            r = c[di]
+            if r is not None:
+                return r
+            if di == 1:
+                t = self.hdr_toast()
+                r = 50 if t is None else 49 - len(t)
+            else:
+                r = 42 if di == 0 and self.rec_clock() is not None else 50
+            c[di] = r
+            return r
+        if di == 1:
+            t = self.hdr_toast()
+            return 50 if t is None else 49 - len(t)
         return 42 if di == 0 and self.rec_clock() is not None else 50
+
+    HDR_TOAST = 179                      # 0.8.83 ux: max pop up width in px (was 30-cell arithmetic)
+
+    def hdr_toast(self):
+        """0.8.72: the pop up showing now, as deck B's title line ends with it (mix screen only), or None.
+        0.8.80: cut to the pixel width of the dot-matrix cells, with an ellipsis"""
+        if self.mode != "mix" or not self.toast_msg or time.monotonic() >= self.toast_t:
+            return None
+        # 0.8.83 ux: measured via fit_text/font length, not cell-count slicing
+        return fit_text(_DM_FIT, self.toast_msg.upper(), F10B, self.HDR_TOAST)
 
     def draw_rec(self, dr, lab):
         bx = W - 4 - dr.textlength(lab, font=F8B)
@@ -14720,13 +18825,13 @@ class App:
         if not d.loaded:
             return None
         left = (d.n - d.heard()) / SR
-        return len(mmssf(left)), d.title, d.artist, d.c.fx     # 0.3.146: the digits are _clock_key's
+        return len(rem_time(left)), d.title, d.artist, d.c.fx     # 0.3.146: the digits are _clock_key's
 
     def _clock_key(self, d):
         if d.status or not d.loaded:
             return None
         left = (d.n - d.heard()) / SR
-        return f"-{mmssf(left)}", left < 30
+        return f"-{rem_time(left)}", left < 30
 
     def _wave_key(self, d):
         if not d.loaded:
@@ -14734,9 +18839,9 @@ class App:
         pps = ZOOMS[self.zoom]
         arr = d.zw[self.zoom]
         h = d.heard()
-        return (id(arr), len(arr), self.zoom, int(round(h / SR * pps)) - W // 2,
+        return (id(arr), len(arr), self.zoom, int(round(h / SR * pps)) - self.ph_x(W), self.ph_pos,
                 tuple(d.loop) if d.loop else None, d.cue, d.bpm, d.grid0, bool(d.playing),
-                float(d.beat(h)) if d.playing else None), (arr,)
+                float(d.beat(h)) if d.playing else None), (arr,)   # 0.8.84 ph: playhead column and position in key
 
     def _pad_key(self, d):
         a = None
@@ -14775,6 +18880,8 @@ class App:
         return tuple(k)
 
     def draw_mix_dirty(self):
+        for d in self.decks:                      # 0.8.63: one reading of the engine's deck fields a frame
+            d.frame_reset()
         if self.dz is None:                              # first frame, new look / palette, after another screen
             self.dz = {}
             self.dz_cv = self.bg.copy()                  # the frame without overlays
@@ -14964,6 +19071,24 @@ class App:
         FastDraw.dirty = DirtyFrame(pv, cv, self.dz_ov, rects)
         return pv
 
+    def _twin_knobs(self, fr, d, di, kx, hot, oc, what, wi, lw, li):
+        """twin_controls' gain, EQ and filter knobs"""
+        q = int(round(MIX.deck_db[di] / GAIN_MAX * 20))
+        on = lw == "gain"
+        self.put_hi(fr, kx, self.TGY, Skin.knob(max(-20, min(20, q)), GAIN_C, CUE_COL if on else RING_OFF, False, on),
+                    self.bg_twin)
+        for row, band in enumerate((2, 1, 0)):
+            q = int(round((d.eq[band] - 0.5) * 40))
+            col = tuple(int(v) for v in (HIGH_C, MID_C, LOW_C)[row])
+            on = lw == "eq" and li == band
+            ring = CUE_COL if on else oc if what == "eq" and wi == band else RING_OFF
+            self.put_hi(fr, kx, self.TKY[row],
+                        Skin.knob(max(-20, min(20, q)), col, ring, bool(d.kill[band]), on), self.bg_twin)
+        q = max(-20, min(20, int(round(d.filt * 20))))
+        on = lw == "filt"
+        self.put_hi(fr, kx, self.TKY[3], Skin.knob(q, FILT_NEG if q < 0 else FILT_POS,
+                    CUE_COL if on else oc if what == "filt" else RING_OFF, False, on), self.bg_twin)
+
     def twin_controls(self, fr, d, wide=False):
         """0.3.75: one Twin CDJ half: tempo, EQ, faders, meter, jog, CUE/PLAY, hot cues (numpy + Skin).
         0.8.0 wide: the jog sits 4 px lower, clear of the SYNC / LOOP row."""
@@ -14971,9 +19096,21 @@ class App:
         dj = 9 if wide else 0             # 0.8.0 wide: the 52 px jog sits 1 px under the SYNC / LOOP row
         dd = 4 if wide else 0             # and CUE / PLAY stay centred on it
         oc = DECK_COL[di]
-        hot = tuple(min(255, int(v * 0.45 + 255 * 0.55)) for v in oc)
-        what, wi, _ = self.target(di)
-        ac = self.active(di)
+        # the lit colour of the tempo fader and the fader slots: the deck colour, once a look
+        hc = self._hot_col
+        if hc[di] is None or hc[di][0] is not oc:
+            hc[di] = (oc, tuple(min(255, int(v * 0.45 + 255 * 0.55)) for v in oc))
+        hot = hc[di][1]
+        if CTLFAST:                                  # w77: read once a frame for both decks (draw_twin)
+            ta = self._tw_ta
+            if ta is not None:
+                (what, wi, _), ac = ta[di]
+            else:
+                what, wi, _ = self.target(di)
+                ac = self.active(di)
+        else:
+            what, wi, _ = self.target(di)
+            ac = self.active(di)
         lw, li = (ac[1], ac[2]) if ac else (None, None)
 
         def cap(p, x, y, w, h, tint=None):
@@ -14983,33 +19120,46 @@ class App:
                 fr[y:y + h, x:x + w] = Skin.cap(w, h, tint)
         # CDJ tempo fader: down = faster, the cap against the selected tempo range
         px = tdx(di, self.TPX)
-        r = RANGES[self.range_i]
-        fy = int(round(self.TPY1 - (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
-        fy = min(max(fy, self.TPY0), self.TPY1)     # the range was narrowed under a larger tempo
+        if CTLFAST:                                  # w77: the cap's row moves only with tempo or range
+            ri = self.range_i
+            tm = self._tmemo[di]
+            if tm is not None and tm[0] == d.tempo and tm[1] == ri:
+                fy = tm[2]
+            else:
+                r = RANGES[ri]
+                fy = int(round(self.TPY1 - (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
+                fy = min(max(fy, self.TPY0), self.TPY1)     # the range was narrowed under a larger tempo
+                self._tmemo[di] = (d.tempo, ri, fy)
+        else:
+            r = RANGES[self.range_i]
+            fy = int(round(self.TPY1 - (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
+            fy = min(max(fy, self.TPY0), self.TPY1)     # the range was narrowed under a larger tempo
         if lw == "tempo":
-            fr[self.TPY0:self.TPY1 + 1, px] = hot
+            fr[self.TPY0:self.TPY1 + 1, px] = CUE_COL
         cap(None, px - 5, fy - 3, 11, 7)
         # EQ column: HI / MID / LOW / FILTER, with the same lit-ring logic as mixer()
         kx = tx(di, self.TKX, 13)
-        q = int(round(MIX.deck_db[di] / GAIN_MAX * 20))
-        on = lw == "gain"
-        self.put_hi(fr, kx, self.TGY, Skin.knob(max(-20, min(20, q)), GAIN_C, hot if on else RING_OFF, False, on),
-                    self.bg_twin)
-        for row, band in enumerate((2, 1, 0)):
-            q = int(round((d.eq[band] - 0.5) * 40))
-            col = tuple(int(v) for v in (HIGH_C, MID_C, LOW_C)[row])
-            on = lw == "eq" and li == band
-            ring = hot if on else oc if what == "eq" and wi == band else RING_OFF
-            self.put_hi(fr, kx, self.TKY[row],
-                        Skin.knob(max(-20, min(20, q)), col, ring, bool(d.kill[band]), on), self.bg_twin)
-        q = max(-20, min(20, int(round(d.filt * 20))))
-        on = lw == "filt"
-        self.put_hi(fr, kx, self.TKY[3], Skin.knob(q, FILT_NEG if q < 0 else FILT_POS,
-                    hot if on else oc if what == "filt" else RING_OFF, False, on), self.bg_twin)
+        # 0.8.47 HIRES: the ten knobs only change with a value, the selection or the look: replay them
+        eq, kl = d.eq, d.kill
+        if CTLFAST:                                  # w77: the fields that move first, so the compare finds them early
+            mk = (MIX.deck_db[di], eq[0], eq[1], eq[2], kl[0], kl[1], kl[2], d.filt, lw, li, what, wi,
+                  Skin.gen, kx, self.TGY, self.TKY, id(self.bg_twin), oc) if HIRES and RETAIN else None
+        else:
+            mk = (Skin.gen, kx, self.TGY, tuple(self.TKY), id(self.bg_twin), MIX.deck_db[di], eq[0], eq[1], eq[2],
+                  kl[0], kl[1], kl[2], d.filt, lw, li, what, wi, oc) if HIRES and RETAIN else None
+        km = getattr(self, "_knob_memo", None)
+        if km is None:
+            km = self._knob_memo = [None, None]
+        if mk is not None and km[di] is not None and km[di][0] == mk:
+            self.hisp.extend(km[di][1])
+        else:
+            n0 = len(self.hisp)
+            self._twin_knobs(fr, d, di, kx, hot, oc, what, wi, lw, li)
+            km[di] = (mk, self.hisp[n0:]) if mk is not None else None
         # channel fader + LED meter
         fx = tx(di, self.TFX, 1)
         if what == "vol" or lw == "vol":
-            fr[self.TFY0 - 3:self.TFY1 + 4, fx - 1] = hot if lw == "vol" else oc
+            fr[self.TFY0 - 3:self.TFY1 + 4, fx - 1] = CUE_COL if lw == "vol" else oc
         fy = int(round(self.TFY1 - min(1.0, max(0.0, d.vol)) * (self.TFY1 - self.TFY0)))
         cap(None, fx - 6, fy - 3, 13, 7)
         lit, dim = Skin.meter(22)
@@ -15017,18 +19167,15 @@ class App:
         mx, my = tx(di, self.TMEX, 3), 153 - mh
         now, dt = time.monotonic(), self.peak_dt
         n = int(round(min(1.0, d.level) * 22)) * 3
-        fr[my:my + mh, mx:mx + 3] = dim
-        if n:
-            fr[my + mh - n:my + mh, mx:mx + 3] = lit[mh - n:]
         self.peaks[di] = max(min(1.0, d.level), self.peaks[di] - 0.5 * dt)
         pk = int(round(self.peaks[di] * 22)) * 3
-        if pk >= 3:
-            fr[my + mh - pk:my + mh - pk + 2, mx:mx + 3] = lit[mh - pk:mh - pk + 2]
+        fr[my:my + mh, mx:mx + 3] = self.led_bar(0, lit, dim, n, pk)
         # CUE / PLAY and the jog wheel
         blink = int(now * 2.5) % 2 == 0
-        paused_off_cue = d.loaded and not d.playing and abs(d.pos - d.cue) > 256
-        cue = d.loaded and ((not d.playing and not paused_off_cue) or d.preview or (paused_off_cue and blink))
-        play = d.playing or (d.loaded and not d.playing and blink)
+        playing, loaded, pos = d.playing, d.loaded, d.pos      # 0.8.63: one reading, not five
+        paused_off_cue = loaded and not playing and abs(pos - d.cue) > 256
+        cue = loaded and ((not playing and not paused_off_cue) or d.preview or (paused_off_cue and blink))
+        play = playing or (loaded and not playing and blink)
         jx = tdx(di, self.TJX)
         self.jog(fr, d, jx, self.TJY + dj, self.bg_twin)
         # 0.8.0 wide: CUE and PLAY sit symmetrically inside the jog's height (2 px in at each end)
@@ -15055,61 +19202,67 @@ class App:
                     hi[r * S:(r + 1) * S, c * S:(c + 1) * S, 3] = dot
             dr.dm_patch(("tag", ch, tuple(col)), Image.new("RGBA", (5, 7)), hi, (x, y))
 
-    def panel_clock(self, dr, x, y, text, col):
+    def panel_clock(self, dr, x, y, text, col, split=False):
         """0.8.3: one clock field for the built-in panel only (the HDMI clock lane paints its own copy):
-        the same dm_strip the seg_text path pastes, queued for FastDraw.frame() to paste after basearr"""
-        lo = dm_strip(text, len(text), col)[0]
-        dr.panel_only.append(((int(x), int(y)), lo))
+        the same dm_strip the seg_text path pastes, queued for FastDraw.frame() to paste after basearr.
+        0.8.44 split: the last two cells change every frame: two cached strips and the 1 px DM_BG column
+        between them, the same pixels as the one strip (which was made anew every frame)"""
+        if split and len(text) > 2:
+            n = len(text) - 2
+            if C_PCLKSPLIT:                     # w73b: the whole triple replayed (same 3 entries, same order)
+                k = (int(x), int(y), text, col)
+                es = PCLKS.get(k)
+                if es is None:
+                    if len(PCLKS) > 900:
+                        for o in list(PCLKS)[:150]:
+                            del PCLKS[o]
+                    es = PCLKS[k] = (_pc_entry(x, y, text[:n], col), _pc_entry(x + n * 6, y, text[n:], col),
+                                     _pc_gap(("gap", int(x) + n * 6 - 1, int(y))))
+                dr.panel_only.extend(es)
+                return
+            self.panel_clock(dr, x, y, text[:n], col)
+            self.panel_clock(dr, x + n * 6, y, text[n:], col)
+            k = ("gap", int(x) + n * 6 - 1, int(y))
+            e = PCLK.get(k)
+            if e is None:
+                g = DM_LO.get("gapcol")
+                if g is None:
+                    a = np.empty((9, 1, 4), np.uint8)
+                    a[:] = DM_BG + (255,)
+                    g = DM_LO["gapcol"] = (Image.fromarray(a, "RGBA"), a, a.ctypes.data)
+                e = PCLK[k] = _pstrip(k[1], k[2], g[0], g[1], g[2])
+            dr.panel_only.append(e)
+            return
+        # 0.8.47: the finished entry, memoised by place, text and colour (one look-up for the strip and its row)
+        dr.panel_only.append(_pc_entry(x, y, text, col))
 
     def twin_text(self, dr, wide=False):
         """0.3.75: the twin LCD strips, badge, beat counter, pad labels and SYNC"""
         if not hasattr(self, "marq"):
             self.marq = [(None, 0.0), (None, 0.0)]
+            self.hdr_runs = [None, None]
+            self.hdr_nm = [None, None]       # the header row's key, while the title fits its cells
+        fd = self.fd
         clk = self.clock_free()          # 0.8.3: the clock lane draws the LCD on HDMI: the digits go to the panel only
+        pclk = clk and self.pclock_lane()    # CZDJ_C_PCLOCK: the panel thread draws those digits too
         for d in self.decks:
             di, x0, x1 = d.idx, d.idx * self.TH, d.idx * self.TH + self.TH - 1
             col = DECK_COL[di]
             now = time.monotonic()
             if wide:                                 # 0.8.0: one header line across the full width
                 hy = self.WHY[di]
-                # 0.8.2: one fixed tag for both decks, so the titles start on the same x
-                dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
-                dm_text(dr, 4, hy + 1, "AB"[di], 1, ACC_TXT, clear=True)
-                tx0 = 17
-                rc = self.rec_clock() if di == 0 else None
-                if rc is not None:                   # 0.8.21: the red dot and the time end deck A's title row
-                    rx = tx0 + 42 * 6 + 3
-                    dm_text(dr, rx, hy + 1, "\u25cf", 1, (235, 40, 40))
-                    # 0.8.31: one strip, its gaps in the header's colour (was one call per cell)
-                    dm_text(dr, rx + 9, hy + 1, rc, len(rc), HDR_RED, gap=PANEL)
-                cells = 42 if rc is not None else 50
-                if d.status:
-                    pg = (d.progress if d.status == "COPYING" else
-                          (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
-                    dr.text((tx0, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
-                    dr.rectangle((tx0, hy + 6, tx0 + int(pg * 120), hy + 7), fill=CUE_COL)
-                elif not d.loaded:
-                    dr.text((tx0, hy + 1), "empty  -  tab: library", font=F8, fill=DIM)
+                if hy + 9 <= 12 and self.only_banner():         # 0.8.49: the save banner (rows 0-11) hides it
+                    if self._st_on and not self._st_play:
+                        self._st_rec["hdr%d" % di] = None       # w76 s4: drawn nothing, nothing to keep
+                elif self._st_play:                             # w76 s4: the row, as it drew it
+                    self._st_put(dr, "hdr%d" % di)
                 else:
-                    names = (d.title.upper(), (d.artist or "").upper())
-                    if self.marq[di][0] != names:
-                        self.marq[di] = (names, now)
-                    art, tit = names[1], names[0]          # artist first, then the track
-                    line = (art + "  -  " + tit) if art else tit
-                    # 0.8.2: 50 cells fill the lane; only a longer line scrolls (then the 60 fps
-                    # scroller owns it, with the artist strip in pink)
-                    if len(line) <= cells or getattr(self.screen, "scroll", None) is None:
-                        win, off = marquee_win(line, cells, now - self.marq[di][1])
-                        loop = len(line) + len(MARQ_GAP)
-                        ac = ARTIST_C if LIGHT else ART_PINK
-                        i0 = 0                       # 0.8.31: one strip per run of one colour (was one per cell)
-                        while i0 < len(win):
-                            c = ac if (off + i0) % loop < len(art) else HDR_C
-                            i1 = i0 + 1
-                            while i1 < len(win) and (ac if (off + i1) % loop < len(art) else HDR_C) == c:
-                                i1 += 1
-                            dm_text(dr, tx0 + i0 * 6, hy + 1, win[i0:i1], i1 - i0, c, gap=PANEL)
-                            i0 = i1
+                    m = self._st_mark(dr) if self._st_on else None
+                    self.wide_header(dr, d, di, hy, col, now)
+                    if m is not None:
+                        hn = "hdr%d" % di
+                        self._st_take(dr, m, hn, (0, hy, W, hy + 9),
+                                      self.dm is not None and self.dm.get(hn, (None,))[0] == self._st_hk[di])
             else:
                 dr.rectangle((x0 + 3, 1, x0 + 13, 16), fill=col)
                 dr.text((x0 + 6, 3), "AB"[di], font=F10B, fill=ACC_TXT)
@@ -15121,11 +19274,13 @@ class App:
                 elif not d.loaded:
                     dr.text((x0 + 17, 4), "empty  -  tab: library", font=F9, fill=DIM)
                 else:
-                    names = (d.title.upper(), (d.artist or "").upper())
+                    names = deck_names(d)[0]
                     if self.marq[di][0] != names:
                         self.marq[di] = (names, now)
                     for y, t, c in ((0, names[0], HDR_C), (9, names[1], ARTIST_C)):
                         dm_text(dr, x0 + 17, y, marquee(t, 23, now - self.marq[di][1]), 23, c)
+            if fd is not None:
+                fd.sub("tt_head")
             # the bar / beat counter: under the Twin wave, on the Wide overview strip
             b = d.beat(d.heard()) if d.loaded else -1.0
             beat = int(b % 4) + 1 if b >= 0 else 0
@@ -15137,68 +19292,379 @@ class App:
             if d.loaded and d.c.fx and not wide:     # 0.3.135
                 self.fx_badge(dr, di, x0 + 87, 54)
             lb = d.loop_beats
-            lt = f"LOOP {lb:g}" if lb >= 1 else f"LOOP 1/{round(1 / lb)}"
-            lw = dr.textlength(lt, font=F8)
+            ll = getattr(d, "_looplab", None)        # the LOOP label only changes with its size
+            if ll is None or ll[0] != lb:
+                ll = d._looplab = (lb, f"LOOP {lb:g}" if lb >= 1 else f"LOOP 1/{round(1 / lb)}")
+            lt = ll[1]
+            if not wide:                             # Wide has no room for the text: no need to measure it
+                lw = dr.textlength(lt, font=F8)
             fx = tx(di, self.TFX, 1)               # 0.3.132: above the channel faders
-            if di == 0:
-                tag = self.ind_tag
-                tw = dr.textlength(tag, font=F7B)
-                dr.text((max(105, int(fx - tw / 2)), 71), tag, font=F7B,
-                        fill=BT_C if tag == "BT" else IND_C)
+            if fd is not None:
+                fd.sub("tt_beat")
+            if self._st_play:                        # w76 s4: the tag section, as it was drawn
+                self._st_put(dr, "ind%d" % di)
             else:
-                label, on = self.ind_net()
-                self.draw_ind_net(dr, int(fx - dr.textlength(label, font=F7B) / 2), 71, label, on, F7B)
+                m = self._st_mark(dr) if self._st_on else None
+                box, stored = None, False
+                if di == 0:
+                    tag = self.ind_tag
+                    tw = dr.textlength(tag, font=F7B)
+                    tfill = BT_C if tag == "BT" else IND_C
+                    tx0 = max(105, int(fx - tw / 2))
+                    if C_INDTAG and _sect_ok(dr):
+                        tb = (tx0, 71, tx0 + int(tw) + 2, 82)
+                        tk = ("indtag", di, tag, tfill, FastDraw.lcd)
+                        if not sect_hit(dr, tk, tb):
+                            tst = sect_begin(dr)
+                            dr.text((tx0, 71), tag, font=F7B, fill=tfill)
+                            sect_end(dr, tst, tk, tb)
+                        box, stored = tb, tk in SECT_HI
+                    else:
+                        dr.text((tx0, 71), tag, font=F7B, fill=tfill)
+                else:
+                    label, on = self.ind_net()
+                    lx = int(fx - dr.textlength(label, font=F7B) / 2)
+                    if C_INDTAG and _sect_ok(dr):
+                        tb = (lx, 71, lx + int(dr.textlength(label, font=F7B)) + 2, 82)
+                        tk = ("indnet", di, label, bool(on), HP_ADJ if on else IND_OFF_C, FastDraw.lcd)
+                        if not sect_hit(dr, tk, tb):
+                            tst = sect_begin(dr)
+                            self.draw_ind_net(dr, lx, 71, label, on, F7B)
+                            sect_end(dr, tst, tk, tb)
+                        box, stored = tb, tk in SECT_HI
+                    else:
+                        self.draw_ind_net(dr, lx, 71, label, on, F7B)
+                if m is not None:
+                    self._st_take(dr, m, "ind%d" % di, box, stored)
+            if fd is not None:
+                fd.sub("tt_ind")
             if wide:                                  # 0.8.0: LOOP is a button opposite SYNC
-                lab = lt.replace(" ", "")             # "LOOP32" / "LOOP1/8": the button fits any size
-                bw = max(30, int(dr.textlength(lab, font=F7B)) + 6)
-                bx = 101 + di * 216 - bw
-                self.pbutton(dr, bx, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
-                lp = d.loop if d.loaded else None
-                if lp and lp[1] > lp[0]:                # 0.8.22: the frame fills once per loop pass
-                    fr = (d.heard() - lp[0]) / (lp[1] - lp[0])
-                    # 0.8.24: just after LOOP the heard position is still before the loop start: empty, not a full frame
-                    self.loop_trace(dr, bx, 88, bw, 13, fr % 1.0 if fr > 0 else 0.0, LOOP_COL)
+                if self._st_play:                     # w76 s4: the button, as it was drawn (no loop tracing then)
+                    self._st_put(dr, "loop%d" % di)
+                else:
+                    m = self._st_mark(dr) if self._st_on else None
+                    lbox, lstored = None, False
+                    lab = lt                          # 0.8.41: "LOOP 1/8" (a 7 px space is about 2 px); the button fits any size
+                    bw = LOOP_BW.get(lab)
+                    if bw is None:                    # 0.8.47: the label's width, measured once a label
+                        bw = LOOP_BW[lab] = max(30, int(dr.textlength(lab, font=F7B)) + 6)
+                    bx = 101 + di * 216 - bw
+                    lp = d.loop if d.loaded else None
+                    # 0.8.66: the button is one paste and a bake a frame, though only its label or light changes:
+                    # one box per key. A loop's trace moves every frame, so that case is drawn as it always was.
+                    lb = lsy_box(di)
+                    lk = None if (lp and lp[1] > lp[0]) or bx < lb[0] else \
+                        ("loop", di, lab, bool(d.loop), LOOP_COL, CYBER, LIGHT, FastDraw.lcd, self.dm_epoch)
+                    if lk is None or not sect_hit(dr, lk, lb):
+                        lst = sect_begin(dr) if lk is not None else None
+                        self.pbutton(dr, bx, 88, bw, 13, lab, bool(d.loop), LOOP_COL, F7B)
+                        sect_end(dr, lst, lk, lb)
+                    if lp and lp[1] > lp[0]:            # 0.8.22: the frame fills once per loop pass
+                        fr = (d.heard() - lp[0]) / (lp[1] - lp[0])
+                        # 0.8.24: just after LOOP the heard position is still before the loop start: empty, not a full frame.
+                        # 0.8.55: but once the loop has wrapped, heard() (pos less the ~0.1 s output delay) falls before
+                        # the start at every wrap: that is the end of the last pass, still being heard. Wrap it into the
+                        # loop, or a 1-beat loop showed an empty frame for a fifth of each lap and never reached the end.
+                        now = time.monotonic()
+                        ls = getattr(d, "_lsince", None)
+                        if ls is None or ls[0] != lp:
+                            ls = d._lsince = (lp, now)
+                        wrapped = now - ls[1] > LAT / OSR + 0.02
+                        fr = fr % 1.0 if fr > 0 or wrapped else 0.0
+                        # 0.8.54: one full lap per loop pass. 0.8.57: below a beat a pass is only a few screen frames,
+                        # too fast to trace: the whole frame flashes at each pass start and fades over the pass
+                        L = lp[1] - lp[0]
+                        if d.bpm > 0 and L < 0.95 * d.beatlen():
+                            v = 0.3 + 0.7 * (1.0 - fr) ** 2
+                            self.loop_trace(dr, bx, 88, bw, 13, 1.0, tuple(int(c * v) for c in LOOP_COL))
+                        else:
+                            self.loop_trace(dr, bx, 88, bw, 13, fr, LOOP_COL)
+                    else:
+                        lbox, lstored = lb, lk is not None and lk in SECT_HI
+                    if m is not None:
+                        self._st_take(dr, m, "loop%d" % di, lbox, lstored)
             else:
                 dr.text((x0 + 157 - lw, 54), lt, font=F8,
                     fill=(LOOP_TXT if LIGHT else LOOP_COL) if d.loop else DIM)
+            if fd is not None:
+                fd.sub("tt_loop")
             if d.loaded:
                 x = tdx(di, 3)
                 # 0.3.144: top row pitch (left) and time left (right), BPM below
-                pt = f"{d.tempo:+.2f}" if abs(d.tempo) > 0.005 else " 0.00"
-                if abs(d.tempo) < 9.995:       # two digits: no room for the % beside a long time
-                    pt += "%"
-                # 0.8.2: put the pitch's decimal point exactly under the BPM's
-                bpm_s = f"{d.eff_bpm():.2f}"
-                px0 = x + 3 + seg_width(bpm_s.split(".")[0], 9) - seg_width(pt.split(".")[0], 9)
-                left = (d.n - d.heard()) / SR
-                rt = f"-{mmssf(left)}"
-                el = mmssf(d.heard() / SR)             # 0.8.2: elapsed, counting up under the remaining
-                if clk:
-                    # 0.8.3: the C clock lane paints these boxes on HDMI at 60 fps (same strings, same
-                    # places): the strips only reach the panel frame, never the overlays or basearr.
-                    # The remaining time keeps clock_text's two-strip split (head + ff), so the column
-                    # between them stays the baked ghost dot, exactly as the pasted overlays paint it
-                    self.panel_clock(dr, px0, 66, pt, SEG_ON)
-                    rx, rhead = x + 95 - seg_width(rt, 9), rt[:-2]
-                    rc = SEG_RED if left < 30 else SEG_ON
-                    self.panel_clock(dr, rx, 66, rhead, rc)
-                    self.panel_clock(dr, rx + len(rhead) * 6, 66, rt[-2:], rc)
-                    self.panel_clock(dr, x + 3, 75, bpm_s, col)
-                    self.panel_clock(dr, x + 95 - seg_width(el, 9), 75, el, (70, 80, 100))
+                # the pitch and the BPM only move with the fader, a nudge or the tempo range: made once a change
+                tp, eb = d.tempo, d.eff_bpm()
+                tn = getattr(d, "_tnum", None)
+                if tn is None or tn[0] != tp or tn[1] != eb or tn[2] != x:
+                    pt = f"{tp:+.2f}" if abs(tp) > 0.005 else " 0.00"
+                    if abs(tp) < 9.995:            # two digits: no room for the % beside a long time
+                        pt += "%"
+                    # 0.8.2: put the pitch's decimal point exactly under the BPM's
+                    bpm_s = f"{eb:.2f}"
+                    pal = bpm_s.split(".")
+                    tn = d._tnum = (tp, eb, x, pt, bpm_s,
+                                    x + 3 + seg_width(pal[0], 9) - seg_width(pt.split(".")[0], 9))
+                pt, bpm_s = tn[3], tn[4]
+                if pclk:
+                    # CZDJ_C_PCLOCK: the panel thread formats and stamps these four fields itself
+                    # (hd_pclock_set): no strings to make and no strips to queue for this frame
+                    pass
                 else:
-                    seg_text(dr, px0, 66, pt, 9, SEG_ON)
-                    clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
-                    seg_text(dr, x + 3, 75, f"{d.eff_bpm():.2f}", 9, col)
-                    seg_text(dr, x + 95 - seg_width(el, 9), 75, el, 9, (70, 80, 100))
-            for j in range(4):                       # 0.8.1: the pads use pbutton's rubber look
-                hx, hw = twin_pad(di, j)
-                c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
-                on = d.loaded and d.hot[j] is not None
-                self.pbutton(dr, hx, 155, hw, 12, "ABCD"[j], on, c, F8B)
+                    left = (d.n - d.heard()) / SR
+                    rt = f"-{rem_time(left)}"
+                    el = mmssf(d.heard() / SR)         # 0.8.2: elapsed, counting up under the remaining
+                    if clk:
+                        # 0.8.3: the C clock lane paints these boxes on HDMI at 60 fps (same strings, same
+                        # places): the strips only reach the panel frame, never the overlays or basearr.
+                        # The remaining time keeps clock_text's two-strip split (head + ff), so the column
+                        # between them stays the baked ghost dot, exactly as the pasted overlays paint it
+                        self.panel_clock(dr, tn[5], 66, pt, SEG_ON)
+                        rx, rhead = x + 95 - seg_width(rt, 9), rt[:-2]
+                        rc = SEG_RED if left < 30 else SEG_ON
+                        self.panel_clock(dr, rx, 66, rhead, rc)
+                        self.panel_clock(dr, rx + len(rhead) * 6, 66, rt[-2:], rc)
+                        self.panel_clock(dr, x + 3, 75, bpm_s, col)
+                        self.panel_clock(dr, x + 95 - seg_width(el, 9), 75, el, (70, 80, 100), split=True)
+                    else:
+                        seg_text(dr, tn[5], 66, pt, 9, SEG_ON)
+                        clock_text(dr, x + 95 - seg_width(rt, 9), 66, rt, SEG_RED if left < 30 else SEG_ON)
+                        seg_text(dr, x + 3, 75, bpm_s, 9, col)
+                        if C_CLKHEAD:   # the ff changes every frame: a full strip is rebuilt for it, the head is not
+                            clock_text(dr, x + 95 - seg_width(el, 9), 75, el, (70, 80, 100))
+                        else:
+                            seg_text(dr, x + 95 - seg_width(el, 9), 75, el, 9, (70, 80, 100))
+            if fd is not None:
+                fd.sub("tt_clock")
+            if self._st_play:                        # w76 s4: the pad row, as it drew it
+                self._st_put(dr, "pads%d" % di)
+            else:
+                m = self._st_mark(dr) if self._st_on else None
+                hi = dr.ov is not None and dr.log is None and dr._np is not None
+                # 0.8.49 HIRES: the whole pad row as one box (one bake, one copy) when it was drawn before
+                pbox = pad_box(di)
+                # the row's keys only change when a hot cue is set or cleared (or the look does)
+                pn = getattr(d, "_padk", None)
+                on4 = tuple(bool(d.loaded and d.hot[j] is not None) for j in range(4))
+                if pn is None or pn[0] != on4 or pn[1] is not CYBER or pn[2] is not LIGHT \
+                        or pn[3] is not CUE_COL or pn[4] is not PLAY_COL or pn[5] is not FastDraw.lcd:
+                    pn = d._padk = (on4, CYBER, LIGHT, CUE_COL, PLAY_COL, FastDraw.lcd,
+                                    ("pads", di, on4, CYBER, LIGHT, CUE_COL, PLAY_COL, FastDraw.lcd),
+                                    (di, on4, CYBER, LIGHT, CUE_COL, PLAY_COL))
+                sk, pk = pn[6], (pn[7] if hi else None)
+                if sect_hit(dr, sk, pbox):
+                    hi = None
+                sst = sect_begin(dr) if hi else None
+                pr = PADS_HI.get(pk) if hi else None
+                if hi is None:
+                    pass
+                elif pr is not None:
+                    # 0.8.47 HIRES: the row's four pads as pbutton's HIRES path pastes them, one look-up a row
+                    for hx, hw, arr, ovs, cb in pr:
+                        if dr.ov:
+                            dr._bake((hx, 155, hx + hw - 1, 166), 1)
+                        if dr._np is not None:
+                            dr._np[155:167, hx:hx + hw] = arr
+                        else:                        # a bake fell back to PIL
+                            dr.img.paste(cb, (hx, 155))
+                        dr.ov.extend(ovs)
+                else:
+                    row = []
+                    for j in range(4):               # 0.8.1: the pads use pbutton's rubber look
+                        hx, hw = twin_pad(di, j)
+                        c = (CUE_COL, PLAY_COL, (255, 150, 30), (200, 80, 255))[j]
+                        on = d.loaded and d.hot[j] is not None
+                        self.pbutton(dr, hx, 155, hw, 12, "ABCD"[j], on, c, F8B)
+                        e = PBTN_HI.get(("ABCD"[j], on, c, hw, 12, id(F8B), CYBER, LIGHT, hx, 155)) if hi else None
+                        if e is not None and dr._np is not None:
+                            row.append((hx, hw, e[2], e[1], e[0]))
+                    if len(row) == 4:
+                        if len(PADS_HI) > 64:
+                            PADS_HI.clear()
+                        PADS_HI[pk] = tuple(row)
+                sect_end(dr, sst, sk, pbox)
+                if m is not None:
+                    self._st_take(dr, m, "pads%d" % di, pbox, sk in SECT_HI)
+            if fd is not None:
+                fd.sub("tt_pads")
             if wide:                                 # 0.8.0: SYNC stays clear of the tempo fader
-                self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
+                if self._st_play:                    # w76 s4: the button, as it drew it
+                    self._st_put(dr, "sync%d" % di)
+                else:
+                    m = self._st_mark(dr) if self._st_on else None
+                    # 0.8.66: SYNC is another paste a frame: one box per key, its state from sync_state
+                    sy = self.sync_state(d)
+                    sb = lsy_box(di, True)
+                    sk = ("sync", di, sy, CYBER, LIGHT, FastDraw.lcd, self.dm_epoch)
+                    if not sect_hit(dr, sk, sb):
+                        sst = sect_begin(dr)
+                        self.pbutton(dr, sb[0], 88, 30, 13, sy[0], sy[1], sy[2], F7B)
+                        sect_end(dr, sst, sk, sb)
+                    if m is not None:
+                        self._st_take(dr, m, "sync%d" % di, sb, sk in SECT_HI)
             else:
                 self.sync_button(dr, d, tdx(di, 15), 88, 30, 13, F7B)
+            if fd is not None:
+                fd.sub("tt_sync")
+
+    def wide_header(self, dr, d, di, hy, col, now):
+        """0.8.0 Wide: a deck's header row (badge, title or status, deck A's REC clock).
+        0.8.49: drawn once per key: the same key pastes the last pixels and overlays back.
+        0.8.64: the row is a widget of its own: with its key the memos skip the order it is put in here"""
+        key, rc = self.wide_header_key(d, di, hy, now)
+        box = (0, hy, W, hy + 9)
+        if DRAWMEMO and self.dm_tok is not None and dr._np is not None:
+            # 0.8.64: the header row is the first thing a frame puts in its rows: nothing can wait over it
+            self.dm_pix("hdr%d" % di, box, key,
+                        lambda: self._wide_header(dr, d, di, hy, col, now, key, rc), dr._np, dr)
+            return
+        self._wide_header(dr, d, di, hy, col, now, key, rc)
+
+    def wide_header_key(self, d, di, hy, now):
+        """what a deck's header row shows: the 0.8.49 box key, and dm_pix's (with the look it is drawn in)"""
+        rc = self.rec_clock() if di == 0 else self.hdr_toast()   # 0.8.72: B's pop up in A's clock place
+        if d.status:
+            pg = (d.progress if d.status == "COPYING" else
+                  (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
+            hk = (d.status, int(pg * 100), int(pg * 120))
+        elif not d.loaded:
+            hk = 0
+        else:
+            names, line = deck_names(d)
+            if self.marq[di][0] != names:
+                self.marq[di] = (names, now)
+            cells = self.title_cells(di)
+            # a line that fits its cells never moves, and a scrolling one is the scroller's: either way
+            # the key (and the window) is the same every frame, so it is made once, not 60 times a second
+            if len(line) <= cells:
+                hm = self.hdr_nm[di]
+                if hm is None or hm[0] is not names or hm[1] != cells:
+                    hm = self.hdr_nm[di] = (names, cells,
+                                            (line, len(names[1])) + tuple(marquee_win(line, cells, 0)))
+                hk = hm[2]
+            elif getattr(self.screen, "scroll", None) is not None:
+                hm = self.hdr_nm[di]
+                if hm is None or hm[0] is not names or hm[1] != cells:
+                    hm = self.hdr_nm[di] = (names, cells, (line,))
+                hk = hm[2]
+            else:
+                hk = (line, len(names[1])) + tuple(marquee_win(line, cells, now - self.marq[di][1]))
+        return ("hdr", di, hy, rc, hk, DECK_COL[di], FastDraw.lcd, CYBER, LIGHT, DM_CLEAR, ARTIST_C,
+                HDR_C, ART_PINK), rc
+
+    def _wide_header(self, dr, d, di, hy, col, now, key, rc):
+        box = (0, hy, W, hy + 9)
+        if sect_hit(dr, key, box):
+            return
+        st = sect_begin(dr)
+        self.wide_header_draw(dr, d, di, hy, col, now, rc)
+        sect_end(dr, st, key, box)
+
+    def wide_header_draw(self, dr, d, di, hy, col, now, rc):
+        # 0.8.2: one fixed tag for both decks, so the titles start on the same x
+        dr.rectangle((1, hy + 1, 11, hy + 8), fill=col)
+        dm_text(dr, 4, hy + 1, "AB"[di], 1, ACC_TXT, clear=True)
+        tx0 = 17
+        if rc is not None and di == 0:       # 0.8.21: the red dot and the time end deck A's title row
+            rx = tx0 + 42 * 6 + 3
+            dm_text(dr, rx, hy + 1, "\u25cf", 1, (235, 40, 40))
+            # 0.8.31: one strip, its gaps in the header's colour (was one call per cell)
+            dm_text(dr, rx + 9, hy + 1, rc, len(rc), HDR_RED, gap=PANEL)
+        elif rc is not None:                 # 0.8.72: a pop up ends deck B's title row
+            dm_text(dr, tx0 + (50 - len(rc)) * 6, hy + 1, rc, len(rc), CUE_COL, gap=PANEL)
+        cells = self.title_cells(di)
+        if d.status:
+            pg = (d.progress if d.status == "COPYING" else
+                  (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
+            dr.text((tx0, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
+            dr.rectangle((tx0, hy + 6, tx0 + int(pg * 120), hy + 7), fill=CUE_COL)
+        elif not d.loaded:
+            dr.text((tx0, hy + 1), "empty  -  tab: library", font=F8, fill=DIM)
+        else:
+            names = (d.title.upper(), (d.artist or "").upper())
+            if self.marq[di][0] != names:
+                self.marq[di] = (names, now)
+            art, tit = names[1], names[0]          # artist first, then the track
+            line = (art + "  -  " + tit) if art else tit
+            # 0.8.2: 50 cells fill the lane; only a longer line scrolls (then the 60 fps
+            # scroller owns it, with the artist strip in pink)
+            if len(line) <= cells or getattr(self.screen, "scroll", None) is None:
+                win, off = marquee_win(line, cells, now - self.marq[di][1])
+                ac = ARTIST_C if LIGHT else ART_PINK
+                hk = (win, off, len(line), len(art), ac, HDR_C)
+                hc = self.hdr_runs[di]
+                if hc is None or hc[0] != hk:  # 0.8.45: the runs only change when the window moves
+                    loop = len(line) + len(MARQ_GAP)
+                    runs, i0 = [], 0         # 0.8.31: one strip per run of one colour (was one per cell)
+                    while i0 < len(win):
+                        c = ac if (off + i0) % loop < len(art) else HDR_C
+                        i1 = i0 + 1
+                        while i1 < len(win) and (ac if (off + i1) % loop < len(art) else HDR_C) == c:
+                            i1 += 1
+                        runs.append((i0 * 6, win[i0:i1], i1 - i0, c))
+                        i0 = i1
+                    hc = self.hdr_runs[di] = (hk, runs)
+                for rx0, rs, rn, c in hc[1]:
+                    dm_text(dr, tx0 + rx0, hy + 1, rs, rn, c, gap=PANEL)
+
+    # w76 s4 CZDJ_STATIC: in Wide, a static section (both header rows, the tags, LOOP, the pad rows, SYNC)
+    # whose inputs did not change from the frame before replays the pixels, overlays and strips it drew then
+    # instead of drawing them again: no key, no sect_hit, no _bake, no text. The records are dropped as a
+    # whole when one section could not be kept (a bake rebuilt the overlay list, the canvas left numpy, the
+    # section drew live), and nothing replays while an overlay queued before the sections crosses a kept box
+    # (the draw would have baked it, a replay cannot).
+    _st_on = False                  # this frame may replay the static sections
+    _st_play = False                # replaying them
+    _st_key = None                  # the inputs they depend on, in the recorded frame
+    _st_rec = None                  # name -> (box, pixels, overlays, strips, sprites); None/missing: not kept
+    _st_bad = False                 # a section could not be kept this frame
+    _st_hk = None                   # the Wide header rows' keys, from K
+
+    def _st_mark(self, dr):
+        """where the overlay, strip and sprite lists and the bake count stand before a section draws"""
+        return (dr.ov, len(dr.ov), len(dr.panel_only), len(self.hisp), FastDraw.bakes, dr._np)
+
+    def _st_take(self, dr, m, name, box, stored):
+        """keep what a section just drew, when it can be put back exactly as it is"""
+        if not stored or box is None or dr.ov is not m[0] or dr._np is not m[5] or FastDraw.bakes != m[4]:
+            self._st_bad = True
+            return
+        x0, y0, x1, y1 = box
+        self._st_rec[name] = (box, dr._np[y0:y1, x0:x1].copy(), tuple(dr.ov[m[1]:]),
+                              tuple(dr.panel_only[m[2]:]), tuple(self.hisp[m[3]:]))
+
+    def _st_put(self, dr, name):
+        """a kept section goes back in: its pixels, then the overlays, strips and sprites it queued"""
+        e = self._st_rec.get(name)
+        if e is None:
+            return
+        x0, y0, x1, y1 = e[0]
+        if dr._np is not None:
+            dr._np[y0:y1, x0:x1] = e[1]
+        else:                                    # a bake fell back to PIL
+            dr.img.paste(Image.fromarray(e[1]), (x0, y0))
+        if e[2] and dr.ov is not None:
+            dr.ov.extend(e[2])
+        if e[3]:
+            dr.panel_only.extend(e[3])
+        if e[4]:
+            self.hisp.extend(e[4])
+
+    def _st_clear(self, ovs):
+        """no overlay waiting before the static sections crosses a kept box (a replay cannot bake one)"""
+        boxes = [e[0] for e in self._st_rec.values() if e is not None]
+        for o in ovs:
+            b = o[0]
+            try:
+                v = _ST_HIT.get(b)
+            except TypeError:                    # a box that cannot be a key: tested every time
+                if any(b[0] < q[2] and q[0] < b[2] and b[1] < q[3] and q[1] < b[3] for q in boxes):
+                    return False
+                continue
+            if v is None:
+                v = any(b[0] < q[2] and q[0] < b[2] and b[1] < q[3] and q[1] < b[3] for q in boxes)
+                _ST_HIT[b] = v
+            if v:
+                return False
+        return True
 
     def ind_net(self):
         """0.3.139: one word: LAN while a cable is up, else WIFI (dim when not connected)"""
@@ -15211,12 +19677,34 @@ class App:
     def draw_twin(self, wide=False):
         """0.3.67: the Twin CDJ mix screen: two mirrored 160 px decks around the divider.
         0.8.0 wide: the same control row, but both waveform lanes span the whole 320 px."""
-        fr = (self.bg_wide if wide else self.bg_twin).copy()
+        fd = self.fd
+        if fd is not None:
+            fd.sub0()
+        bg = self.bg_wide if wide else self.bg_twin
+        fr = _POOL.get("bg", bg)                 # 0.8.73 (w4): the same copy, into a kept buffer
+        np.copyto(fr, bg)
         self.hisp = []
+        if DRAWMEMO:                                 # 0.8.64: a new look, size, mode or screen: start the memos over
+            tok = self.dm_token(wide)
+            if tok != self.dm_at:
+                self.dm, self.dm_at = {}, tok
+            self.dm_tok = tok
+        else:
+            self.dm_tok = None
+        ws = self._wskip = [False, False]
+        if fd is not None:
+            fd.sub("bg")
         for d in self.decks:
             if wide:
                 self.overview(fr, d, self.WOY[d.idx], 0, W)
-                self.wave(fr, d, self.WWY[d.idx], 0, W, self.WWH)
+                if fd is not None:
+                    fd.sub("ov")
+                if self.lane_owned(d.idx):           # 0.8.47: the C threads draw it on both screens
+                    ws[d.idx] = True
+                else:
+                    self.wave(fr, d, self.WWY[d.idx], 0, W, self.WWH)
+                if fd is not None:
+                    fd.sub("wave")
             else:
                 x0 = d.idx * self.TH
                 ox, ow = (0, self.TH - 2) if d.idx == 0 else (self.TH + 1, self.TH - 1)    # the gap hides nothing
@@ -15225,10 +19713,23 @@ class App:
         if not wide:
             fr[self.TWY:self.TWY + self.WH, self.TH - 2:self.TH + 1] = 0    # 0.3.79: dark gap between the two
         self.jog_spin()
+        if fd is not None:
+            fd.sub("jogspin")
         now = time.monotonic()                  # 0.3.75: one dt for both meters (deck B's was ~0)
         self.peak_dt, self.peak_t = min(0.2, now - self.peak_t), now
-        for d in self.decks:
-            self.twin_controls(fr, d, wide)
+        if CTLFAST:                             # w77: once a frame for both decks: the held / active control,
+            self._tw_ta = ((self.target(0), self.active(0)),   # and the jog ownership look-ups
+                           (self.target(1), self.active(1)))
+            pm, ok = self.panel_motion()
+            self._joctx = (getattr(self.screen, "scroll", None), pm, ok)
+        try:
+            for d in self.decks:
+                self.twin_controls(fr, d, wide)
+                if fd is not None:
+                    fd.sub("ctl%d" % d.idx)
+        finally:
+            if CTLFAST:
+                self._joctx, self._tw_ta = None, None
         # crossfader (the same auto-mix path / blinking cap as the Classic mixer)
         y, span = self.TXFY, self.TXF1 - self.TXF0
         kx = self.TXF0 + int(round(self.eng.xf * span))
@@ -15249,28 +19750,88 @@ class App:
         my = 153 - mh
         for i, (x, v) in enumerate(((155, MIX.mlevel_l), (161, MIX.mlevel_r))):
             v = max(0.0, min(1.0, v))
-            fr[my:153, x:x + 4] = dim
-            n = int(round(v * 20)) * 3
-            if n:
-                fr[153 - n:153, x:x + 4] = lit[mh - n:]
             self.mpeaks[i] = max(v, self.mpeaks[i] - 0.5 * self.peak_dt)
             pk = int(round(self.mpeaks[i] * 20)) * 3
-            if pk >= 3:
-                fr[153 - pk:155 - pk, x:x + 4] = lit[mh - pk:mh - pk + 2]
+            fr[my:153, x:x + 4] = self.led_bar(1, lit, dim, int(round(v * 20)) * 3, pk)
         ac = self.active()
         on = bool(ac and ac[1] == "mvol")
         self.put_hi(fr, 154, 67, Skin.knob(int(round(MIX.mvol * 40 - 20)), MVOL_C,
-                                                    MVOL_LIT if on else RING_OFF, False, on, uni=True),
+                                                    CUE_COL if on else RING_OFF, False, on, uni=True),
                     self.bg_twin)
         self.put_hi(fr, 155, 81, Skin.mst_phones(2 if ac and ac[1] == "pvol" else bool(MIX.cue_mst)), self.bg_twin)
-        dr = FastDraw(fr) if NPANEL else FastDraw(Image.fromarray(fr))   # 0.7.8: the numpy canvas
-        for p, xy in self.hisp:                          # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
-            if type(p) is tuple:
-                dr.live(p[:-1], p[-1], xy)
+        if fd is not None:
+            fd.sub("xf_meters")
+        if NPANEL:
+            dr = FastDraw(fr)                            # 0.7.8: the numpy canvas
+        elif RETAIN and NHI:
+            dr = FastDraw(fr, hi=True)                   # 0.8.47: HIRES on the numpy canvas too
+        else:
+            dr = FastDraw(Image.fromarray(fr))
+        if RETAIN and dr.ov is not None:                 # 0.8.47: sprite()'s cache hit inline
+            ovc, ova = dr.ovc, dr.ov.append
+            for p, xy in self.hisp:
+                if type(p) is tuple:
+                    dr.live(p[:-1], p[-1], xy)
+                else:
+                    e = ovc.get(("s", id(p), xy))
+                    if e:
+                        ova(e)
+                    elif e is None:
+                        dr.sprite(p, xy)
+        else:
+            for p, xy in self.hisp:                      # 0.3.61 HIRES: CUE, PLAY, knobs, caps, the jogs
+                if type(p) is tuple:
+                    dr.live(p[:-1], p[-1], xy)
+                else:
+                    dr.sprite(p, xy)
+        n_spr = len(dr.ov) if dr.ov is not None else 0      # w76 s4: the sprites' overlays, before the sections
+        if fd is not None:
+            fd.sub("sprites")
+        tl = self.twin_labels
+        lm = getattr(self, "_tl_memo", None)
+        if RETAIN and lm is not None and lm[0] is tl and lm[1] == FastDraw.lcd and dr.ov is not None:
+            dr.ov.extend(lm[2])                          # 0.8.47: the same labels: the same overlays
+        else:
+            ov0 = dr.ov
+            n0 = len(ov0) if ov0 is not None else -1
+            for xy, t, f, c in tl:                       # 0.3.67 HIRES: fader / EQ labels
+                dr.text(xy, t, font=f, fill=c)
+            # (text() only adds overlays in HIRES: kept when nothing else happened to the list)
+            self._tl_memo = (tl, FastDraw.lcd, tuple(dr.ov[n0:])) if ov0 is not None and dr.ov is ov0 else None
+        if fd is not None:
+            fd.sub("labels")
+        # w76 s4: the static sections replay when nothing they are drawn from changed (see _st_take)
+        self._st_on = STATIC and wide and _sect_ok(dr) and self.dm_tok is not None and self.clock_free()
+        if self._st_on:
+            if not hasattr(self, "marq"):               # wide_header_key below needs it (twin_text makes it too)
+                self.marq = [(None, 0.0), (None, 0.0)]
+                self.hdr_runs = [None, None]
+                self.hdr_nm = [None, None]
+            st_now = time.monotonic()
+            k = [self.dm_tok, CYBER, LIGHT, CUE_COL, PLAY_COL, LOOP_COL, SYNC_COL, IND_C, BT_C, HP_ADJ,
+                 IND_OFF_C, DECK_COL[0], DECK_COL[1], id(self.twin_labels), self.only_banner(),
+                 self.ind_tag, self.ind_net()]
+            hk = []
+            for d in self.decks:
+                hkey = self.wide_header_key(d, d.idx, self.WHY[d.idx], st_now)[0]   # it also moves self.marq
+                hk.append(hkey)
+                k.append(hkey)
+                k.append(d.loop_beats)
+                k.append(bool(d.loop))
+                k.append(bool(d.loaded and d.loop and d.loop[1] > d.loop[0]))       # a loop is tracing
+                k.append(tuple(bool(d.loaded and d.hot[j] is not None) for j in range(4)))
+                k.append(self.sync_state(d))
+            k = tuple(k)
+            self._st_hk = hk
+            if k == getattr(self, "_st_key", None) and self._st_rec is not None and self._st_clear(dr.ov[:n_spr]):
+                self._st_play = True
             else:
-                dr.sprite(p, xy)
-        for xy, t, f, c in self.twin_labels:             # 0.3.67 HIRES: fader / EQ labels
-            dr.text(xy, t, font=f, fill=c)
+                self._st_play = False
+                self._st_key = k
+                self._st_rec = {}
+                self._st_bad = False
+        else:
+            self._st_play = False
         self.twin_text(dr, wide)                 # 0.8.21: REC (mix or video) is shown at the end of A's title row
         if self.mode == "menu" and self.bt["ui"]:
             self.draw_bt_list(dr, self.bt["ui"] == "scan")
@@ -15280,16 +19841,55 @@ class App:
             self.draw_synth(dr)
         elif self.mode == "help":
             self.draw_help(dr)
-        self.draw_toast(dr)
+        if fd is not None:
+            fd.sub("text")
+        if self.only_banner():                # 0.8.49: drawn here, not in a second pass (~8 ms a frame on the board)
+            pct = self.vid.save_percent()
+            bk, bb = ("banner", pct, FastDraw.lcd), (0, 0, W, 12)
+            if not sect_hit(dr, bk, bb):        # the same percent: last frame's pixels and overlays
+                st = sect_begin(dr)
+                self.draw_save_banner(dr, pct)
+                sect_end(dr, st, bk, bb)
+            self.banner_in = True
+        elif self.wants_overlay():            # 0.8.49: a dialog too: overlay_frame's calls, on this canvas
+            if dr.panel_only and self.dialog_up():
+                dr.panel_only = po_clip(dr.panel_only, (40, 40, W - 40, 129))
+            self.overlay_draw(dr)
+            self.banner_in = True
+        if self.mode != "mix":                # 0.8.72: on the mix screen deck B's title line shows it
+            self.draw_toast(dr)               # 0.8.80: after a dialog, so it still shows over it
+        if self._st_on:                               # w76 s4: the records live one frame past their key
+            if not self._st_play:
+                if self._st_bad:
+                    self._st_rec = None
+                else:
+                    _ST_HIT.clear()                   # the boxes moved: the overlay tests start over
+        self.dm_tok = None                            # 0.8.64: the memos are this frame's only
+        if fd is not None:
+            fd.sub("banner")
+            r = dr.frame()
+            fd.sub("frame")
+            return r
         return dr.frame()
 
     def draw_ask(self, dr):
         """0.3.97 the confirm dialog over the menu"""
         dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
-        fix = getattr(self, "ask_what", "reset") == "fix"
-        rows = ((46, "FIX BT AUDIO?" if fix else "RESET DEVICES?", SEL_TXT),
-                (63, "BlueALSA off, radios unblocked." if fix else "Bluetooth restarts: sound drops.", TXT),
-                (79, "WirePlumber restarts: sound drops." if fix else "The speaker is connected again.", TXT))
+        what = getattr(self, "ask_what", "reset")
+        fix = what == "fix"
+        if what.startswith("restart"):
+            why = {"restart_hdmi": f"HDMI: {self.hdmi_mode}",
+                   "restart_btbuf": "BT buffer: restart speaker too",
+                   "restart_buffer": "Smaller buffer from the next start"}.get(what, "")
+            rows = ((46, "Restart now?", SEL_TXT), (63, why, TXT))
+        elif what == "remove":   # 0.8.89 store
+            rows = ((46, "REMOVE SOUND SETTINGS?", SEL_TXT),
+                    (63, "Removes ZeroJ's sound settings.", TXT),
+                    (79, "They come back next time ZeroJ starts.", TXT))
+        else:
+            rows = ((46, "FIX BT AUDIO?" if fix else "RESET DEVICES?", SEL_TXT),
+                    (63, "Audio service reset, radios unblocked." if fix else "Bluetooth restarts: sound drops.", TXT),   # 0.8.83 ux: no jargon
+                    (79, "WirePlumber restarts: sound drops." if fix else "The speaker is connected again.", TXT))
         for y, t, c in rows:
             dr.text(((W - dr.textlength(t, font=F9B)) / 2, y), t, font=F9B, fill=c)
         for i, t in enumerate(("NO", "YES")):
@@ -15300,66 +19900,70 @@ class App:
             dr.text((bx + 25 - dr.textlength(t, font=F10B) / 2, 101), t, font=F10B,
                     fill=SEL_TXT if on else DIM)
 
-    def draw_pw(self, dr):
-        """0.8.13: the masked sudo password dialog over the menu"""
-        p = self.pw
-        dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
-        for y, t, c in ((46, "ADMIN PASSWORD", SEL_TXT),
-                        (63, "For BlueALSA, the Bluetooth audio service.", TXT),
-                        (79, "It goes only to sudo's input, never saved.", TXT)):
-            dr.text(((W - dr.textlength(t, font=F9B)) / 2, y), t, font=F9B, fill=c)
-        dr.rectangle((58, 94, W - 59, 114), fill=BG, outline=CUE_COL)
-        s = "*" * len(p["buf"]) + ("_" if int(time.monotonic() * 2) % 2 else " ")
-        dr.text((64, 97), s[-30:], font=F10B, fill=SEL_TXT)
-        msg = p["msg"] or ("checking\u2026" if p["busy"] else "enter: stop it   esc: skip")
-        dr.text(((W - dr.textlength(msg, font=F9)) / 2, 118), msg, font=F9,
-                fill=BAD_C if p["msg"] else DIM)
-
-    def draw_save_banner(self, dr):
+    def draw_save_banner(self, dr, pct=None):
         """0.3.101: a thin top strip: visible, but it leaves the decks and controls alone"""
-        pct = self.vid.save_percent()
+        if pct is None:
+            pct = self.vid.save_percent()
+        fd = self.fd
+        if fd is not None:
+            fd.sub("banner")
         dr.rectangle((0, 0, W - 1, 11), fill=(10, 14, 24), outline=(255, 180, 40))
+        if fd is not None:
+            fd.sub("bn_rect")
         dr.text((4, 0), f"SAVE {pct:3d}%  DO NOT CLOSE THE APP", font=F9B, fill=(255, 220, 120))
+        if fd is not None:
+            fd.sub("bn_text")
         dr.rectangle((W - 62, 4, W - 4, 7), fill=(45, 45, 55))
         dr.rectangle((W - 62, 4, W - 62 + int(58 * pct / 100.0), 7), fill=(255, 180, 40))
+        if fd is not None:
+            fd.sub("bn_bar")
 
     def draw_popup(self, dr):
-        """0.3.113: dot matrix, like the menu"""
+        """proportional dialogs, with the same footer style as the quit dialog"""
         dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
 
-        def lcd(y, t, col):                          # centred, cut with ... at 38 cells
-            if len(t) > 38:
-                t = t[:37] + "…"
+        def line(y, t, f, col):
             if t:
-                dm_text(dr, (W - len(t) * 6 + 1) // 2, y, t, len(t), col)
+                t = fit_text(dr, t, f, 236)
+                dr.text(((W - dr.textlength(t, font=f)) / 2, y), t, font=f, fill=col)
 
-        if self.popup is not None and self.popup[0] == "ok":
-            lcd(47, "MIX SAVED", GOOD_C)
-            lcd(64, self.popup[1], TXT)
-            lcd(80, "Length " + self.popup[2], DIM)
-            foot = "enter / esc close   n rename"
-        elif self.popup is not None and self.popup[0] == "usb":
+        if self.popup is not None and self.popup[0] == "usb":   # 0.8.83 ux: dead MIX SAVED branch removed
             for y, t, f, c in ((45, "USB NOT ALLOWED", F12B, (255, 180, 40)),
                                (63, "In a terminal, as administrator:", F10, DIM),
                                (79, "sudo mount -o ro %s /mnt" % self.popup[1], F10B, (255, 255, 255)),
                                (96, "Then open the drive again.", F10, DIM)):
-                t = fit_text(dr, t, f, 236)
-                dr.text(((W - dr.textlength(t, font=f)) / 2, y), t, font=f, fill=c)
-            foot = "enter / esc close"
+                line(y, t, f, c)
+            foot = "enter  esc back"   # 0.8.83 ux: enter convention
+        elif self.popup is not None and self.popup[0] == "btfix":   # 0.8.89 store: terminal hint, no password
+            for y, t, f, c in ((45, "FIX BT AUDIO", F12B, (255, 180, 40)),
+                               (61, "In a terminal, in lower case:", F10, DIM),
+                               (75, "sudo systemctl stop", F10B, (255, 255, 255)),
+                               (87, "bluealsa bluealsa-aplay", F10B, (255, 255, 255)),
+                               (101, "Then try Fix BT audio again.", F10, DIM)):
+                line(y, t, f, c)
+            foot = "enter  esc back"
+        elif self.popup is not None and self.popup[0] == "sound":   # 0.8.89 store
+            line(46, "Sound settings removed.", F10B, SEL_TXT)
+            line(64, "They come back next time", F10, TXT)
+            line(80, "ZeroJ starts.", F10, TXT)
+            foot = "enter  esc back"
         else:
             head = self.popup[1] if self.popup is not None else "SAVE FAILED"
             kept = self.popup[2] if self.popup is not None and len(self.popup) > 2 else "files kept"
-            lcd(47, "SAVE FAILED", BAD_C)
-            lcd(64, head, TXT)
-            lcd(80, kept, DIM)
-            foot = "enter / esc close"
+            line(45, "SAVE FAILED", F12B, BAD_C)
+            line(64, head, F10, TXT)
+            line(80, kept, F10, DIM)
+            foot = "enter  esc back"   # 0.8.83 ux: enter convention
         if self.edit is not None and self.edit[0] == "MixName":
             t = self.edit[1]
             cursor = "_" if int(time.monotonic() * 2) % 2 else " "
             dr.rectangle((43, 96, W - 44, 110), fill=(0, 0, 0), outline=CUE_COL)
-            dm_text(dr, 46, 99, t[-37:] + cursor, 38, (255, 255, 255))
-            foot = "type, enter to keep, esc to cancel"
-        lcd(115, foot, DIM)
+            t = t + cursor
+            while len(t) > 1 and dr.textlength(t, font=F10B) > 230:
+                t = t[1:]
+            dr.text((46, 97), t, font=F10B, fill=(255, 255, 255))
+            foot = "type  enter  esc back"   # 0.8.83 ux: enter convention
+        line(112, foot, F9, DIM)
 
     def draw_fxpick(self, dr):
         """0.3.188: the effect list for an FX button, five lines, the choice in the middle"""
@@ -15367,23 +19971,26 @@ class App:
         n = len(FX_NAMES) - 1
         dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
 
-        def lcd(y, t, col):
-            t = t[:38]
-            dm_text(dr, (W - len(t) * 6 + 1) // 2, y, t, len(t), col)
+        def line(y, t, f, col):
+            t = fit_text(dr, t, f, 236)
+            dr.text(((W - dr.textlength(t, font=f)) / 2, y), t, font=f, fill=col)
 
-        lcd(45, f"FX BUTTON {j + 1}  DECK {self.decks[di].name}", WARN_C)
+        line(45, f"FX BUTTON {j + 1}  DECK {self.decks[di].name}", F12B, WARN_C)
         for r in range(-2, 3):
             e = (v - 1 + r) % n + 1
             t = f"{e:2d} {FX_NAMES[e]}"
-            lcd(59 + (r + 2) * 11, f"> {t} <" if r == 0 else t, TXT if r == 0 else DIM)
-        lcd(116, "BROWSE turn  FX1 pick  FX2 back", DIM)
+            line(58 + (r + 2) * 10, f"> {t} <" if r == 0 else t, F9B if r == 0 else F9,
+                 TXT if r == 0 else DIM)
+        foot = ("browse turn  FX1 pick  FX2 back" if getattr(self, "in_src", "key") == "ctl"
+                else "up/down pick  enter  esc back")   # 0.8.83 ux: enter convention
+        line(112, foot, F9, DIM)
 
     def draw_quit_ask(self, dr):
         dr.rectangle((40, 40, W - 41, 128), fill=POP_BG, outline=CUE_COL)
-        head, why = ("QUIT WHILE SAVING?", "The mix is still being written.") if self.vid.saving else             ("QUIT WHILE PLAYING?", "Music will stop.")
+        head, why = ("QUIT WHILE SAVING?", "Saving goes on after it closes.") if self.vid.saving else             ("QUIT WHILE PLAYING?", "Music will stop.")
         for y, t, f, c in ((44, head, F12B, WARN_C),
                            (62, why, F10, TXT),
-                           (79, "Enter / esc keeps the app open.", F9, DIM)):
+                           (79, "y quit  n stay  enter pick  esc stay", F9, DIM)):
             dr.text(((W - dr.textlength(t, font=f)) / 2, y), t, font=f, fill=c)
         for i, t in enumerate(("KEEP OPEN", "QUIT ANYWAY")):
             bx = 51 + i * 112
@@ -15411,22 +20018,31 @@ class App:
         dr.text((W - 5 - tw, 0), "--:--", font=F12B, fill=HDR_RED)
         if int(time.monotonic() * 2) % 2:
             dr.ellipse((W - 15 - tw, 4, W - 9 - tw, 10), fill=(235, 40, 40))
-        dr.text((4, 12), "press Record again to cancel · starts at real start", font=F9, fill=DIM)
+        start = "starts when a deck plays" if a["mode"] == 1 else "starts automatically"
+        dr.text((4, 12), f"Shift+R: cancel  {start}", font=F9, fill=DIM)
 
     def overlay_frame(self, fr):
         """one post-draw pass, so panel and HDMI see the same banner / dialog in every view"""
         prev, dd = FastDraw.cur, FastDraw.dirty
+        po = []
         if HIRES and prev is not None and prev.fr is fr:
             base, ov = np.array(prev.basearr, copy=True), list(prev.ov)
+            po = list(prev.panel_only)
         elif HIRES and dd is not None and dd.fr is fr:
             base, ov = np.array(dd.base, copy=True), list(dd.ov)
+            po = list(getattr(dd, "panel_only", ()))
         else:
             base, ov = np.array(fr, copy=True), []
         dr = FastDraw(Image.fromarray(base))            # 0.7.8: the overlays keep the PIL canvas
         dr.ov = ov if HIRES else None
+        dr.panel_only = po                  # 0.8.45: the panel's clock strips (the save banner keeps the C clock lane)
         FastDraw.cur, FastDraw.dirty = dr, None
-        if self.vid.saving:
-            self.draw_save_banner(dr)
+        self.overlay_draw(dr)
+        if self.mode != "mix":                    # 0.8.80: a pop up still shows over a dialog
+            self.draw_toast(dr)
+        return dr.frame()
+
+    def overlay_draw(self, dr):
         if self.rec_arm is not None and self.quit_ask is None:
             self.draw_rec_arm(dr)
         if self.quit_ask is not None:
@@ -15435,7 +20051,6 @@ class App:
             self.draw_fxpick(dr)
         elif self.popup is not None or (self.edit is not None and self.edit[0] == "MixName"):
             self.draw_popup(dr)
-        return dr.frame()
 
     def draw_video_dot(self, dr):
         """0.3.97: while filming, a small red square between the titles; the lanes keep their scroller"""
@@ -15443,7 +20058,7 @@ class App:
 
     def draw_toast(self, dr):
         if self.toast_msg and time.monotonic() < self.toast_t:
-            msg = self.toast_msg if len(self.toast_msg) <= 50 else self.toast_msg[:49] + "…"
+            msg = fit_text(dr, self.toast_msg, F10B, W - 18)     # 0.8.80: fits the screen with its border
             tw = dr.textlength(msg, font=F10B)
             x = (W - tw) / 2
             dr.rounded_rectangle((x - 8, 44, x + tw + 8, 62), 4, fill=TOAST_BG, outline=CUE_COL)
@@ -15483,8 +20098,6 @@ class App:
         self.draw_menu_page(dr)
         if self.ask is not None:
             self.draw_ask(dr)
-        if self.pw is not None:
-            self.draw_pw(dr)
 
     def draw_menu_page(self, dr):
         if self.cl is not None:
@@ -15512,8 +20125,7 @@ class App:
         def lcd(x, y, t, col, cols=None, right=False):
             """t on a dot-matrix strip of cols cells (default: as long as t), cut with ... when longer"""
             cols = cols or len(t)
-            if len(t) > cols:
-                t = t[:cols - 1] + "…"
+            t = fit_text(dr, t, F10B, cols * 6 - 1)   # 0.8.83 ux: measured pixel fit, not cell slicing
             if cols:
                 dm_text(dr, x, y, t.rjust(cols) if right else t, cols, col)
 
@@ -15552,7 +20164,7 @@ class App:
             value = self.menu_value(m, full=white) or ""
             if white:
                 value = self.mq_cut("value", (id(self.menu), i), value, 25)
-            lcd(160, y + 3, value, CUE_COL, 25, right=True)
+            lcd(160, y + 3, value, DIM if self.menu_value_dim(m) else CUE_COL, 25, right=True)
             if m == "Analyse all" and self.jobs.bulk_on:
                 self.bar(dr, 4, y + 13, 155, 3, self.jobs.bulk_progress()[2])
         if top > 0:
@@ -15563,13 +20175,13 @@ class App:
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
         if net:
-            s1 = "type, enter to keep, esc to cancel" if self.edit is not None else                 self.net_msg or ("enter: type the name   \u2190 \u2192: find shares"
+            s1 = "type  enter  esc back" if self.edit is not None else                 self.net_msg or ("enter: type the name   \u2190 \u2192: find shares"   # 0.8.83 ux: enter convention
                                  if self.menu[self.menu_i] == "Share" else "Find NAS, then user, password and share")
             c1 = TXT if self.net_msg and self.edit is None else DIM
             s2 = "Off: no copy kept, just audio cache" if self.net.get("mode") == "ram" else                 "Copies kept in the library: From NAS"
         elif aud:
             if self.edit is not None:
-                s1, c1 = "type a nickname (empty: default)  enter / esc", DIM
+                s1, c1 = "type a nickname (empty: default)  enter  esc back", DIM   # 0.8.83 ux: enter convention
             else:
                 s1 = self.aud_msg or ("Outputs: " + ", ".join(self.aud_name(d["key"]) for d in self.aud_devs)
                                       if self.aud_devs else "Reading the outputs\u2026")
@@ -15579,7 +20191,7 @@ class App:
                 s2 = "z/c: Internal/USB (saved)  enter: move the speaker"
         elif colours:
             s1, c1 = "Every colour at once: f/x scrolls", TXT
-            s2 = "enter applies it once  esc cancels"
+            s2 = "enter applies it once  esc back"
         elif sound:
             i = self.menu[self.menu_i]
             if i == "Safe buffer":
@@ -15588,13 +20200,16 @@ class App:
             elif i == "Speaker":
                 s1 = SPEAKER_HINTS[self.cfg["speaker"]]
                 s2 = "on the master: recordings and cued master too"
+            elif i == "Equaliser":
+                s1 = "20-band equaliser on the master"
+                s2 = "enter: open the equaliser"
             else:
                 s1 = f"compressor on the master: reducing {abs(MIX.comp_gr):.1f} dB"
                 s2 = "z/c change; changing a value makes it Custom"
             c1 = DIM
         elif hdmi:
-            s1, c1 = f"current: {self.hdmi_mode}  -  applies on next launch", CUE_COL
-            s2 = ("MIRROR  -  " if HAS_MIRROR else "") + "NATIVE 1080 sharp  -  OFF panel only"
+            s1, c1 = f"Current: {self.hdmi_mode}: applies after restart", CUE_COL
+            s2 = (("MIRROR same on both; " if HAS_MIRROR else "") + "NATIVE 1080 sharp; OFF panel")
         elif btmenu:
             b, st = self.bt, self.bt["status"]
             conn = st.get("name") or st.get("mac") or "no speaker"
@@ -15614,31 +20229,17 @@ class App:
             return
         else:
             s1 = None
-            s2 = "f/x select  z/c change  enter  esc"
-            if self.menu[self.menu_i] == "Analyse all":
-                s2 = ("enter: stop" if self.jobs.bulk_on else "enter: all tracks on card") + \
-                     " - waits while decks play"
-            if self.menu[self.menu_i] == "Remap keys":
-                s2 = "enter: choose which key does what on the mixer"
-            if self.menu[self.menu_i] == "Controller sound":
-                s2 = "Auto: switch when plugged in  Manual: choose"
-            if self.menu[self.menu_i] == "Set up controller":
-                s2 = "enter: learn each control, one by one"
-            if self.menu[self.menu_i] == "Test controller":
-                s2 = "enter: see what each control sends"
-            if self.menu[self.menu_i] == "Edit mapping":
-                s2 = "enter: learn one again, clear, invert"
-            if self.menu[self.menu_i] == "Auto mix":
-                s2 = "enter: the presets that space uses"
-            if self.menu[self.menu_i] in ("Internal BT", "USB BT"):
+            m = self.menu[self.menu_i]
+            s2 = MENU_HELP.get(m, "f/x select  z/c change  enter  esc back")
+            if m == "Analyse all" and self.jobs.bulk_on:
+                s2 = "enter: stop"
+            if m in ("Internal BT", "USB BT"):
                 s1, c1 = self.radio_label(), TXT
-                s2 = self.radio["msg"] or "enter: use it  z/c: on/off  * preferred"
-            if self.menu[self.menu_i] == "Fix BT audio":
+                s2 = self.radio["msg"] or s2
+            if m == "Fix BT audio":
                 s1, c1 = "No Bluetooth sound? One repair:", TXT
-                s2 = "BlueALSA off, radios unblocked, WirePlumber restarted"
-            if self.menu[self.menu_i] == "Reset devices":
-                s1, c1 = "Needed to switch to BT USB while the app is running", TXT
-                s2 = "enter: reset (asks first)"
+            if m == "Reset devices":
+                s1, c1 = "Restarts Bluetooth; sound stops briefly", TXT
         if s1 is not None:
             lcd(4, y + 2, s1, c1, 52)
         c2 = TXT if btmenu and (self.bt["msg"] or self.bt["status"].get("note")) else DIM
@@ -15722,8 +20323,8 @@ class App:
               b["status"].get("note") or (f"{len(b['devs'])} devices: enter to use one" if scanning else
                                            "pick a speaker, then Connect")
         dr.text((x0 + 10, yy), fit(msg, F9, w - 20), font=F9, fill=TXT)
-        dr.text((x0 + 10, yy + 12), "f/x pick  enter use  c/z con/disc  p prefer",
-                font=F9, fill=DIM)
+        dr.text((x0 + 10, yy + 12), "f/x pick  enter use  c/z conn/disc  p prefer  esc back",
+                font=F9, fill=DIM)   # 0.8.83 ux: esc back
 
     def draw_help(self, dr):
         """0.3.104: the settings menu's look: header, 8 rows of 16 px with a selection, footer; dot matrix"""
@@ -15759,7 +20360,7 @@ class App:
             dr.polygon(((W - 9, yb - 6), (W - 5, yb - 2), (W - 1, yb - 6)), fill=DIM)
         y = H - 24
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
-        lcd(4, y + 2, "F/X select  Z/C page  ESC back", TXT, 52)
+        lcd(4, y + 2, "f/x select  z/c page  esc back", TXT, 52)
         lcd(4, y + 13, "Pairs like Q / P are deck A / deck B", DIM, 52)
 
     def draw_lib(self):
@@ -15768,7 +20369,9 @@ class App:
         img = Image.new("RGB", (W, H), BG)
         dr = FastDraw(img)
         dr.lcd = True                              # 0.3.114: LCD strips, as in the menu
-        self.dz = self.cover_last = None
+        self.dz = None
+        self.keep_frame("cover_last", None)
+        self.dm_epoch += 1                         # 0.8.64: a full screen of its own: no memo outlives it
         if DIRTY and HIRES and hd_lib() is not None:
             dr.log = []
         rb_on = self.in_rb()
@@ -15800,12 +20403,20 @@ class App:
             dr.text((26, 0), "LIBRARY", font=F12B, fill=GOOD_C)
         else:
             dr.text((4, 0), "LIBRARY", font=F12B, fill=DECK_COL[0])
-        relx = 74 if rb_on else 52
-        rel = self.mq_fit("head", 0, dr, rel, F10, W - relx - 76)
-        dr.text((relx, 1), rel, font=F10, fill=DIM)
         st = (MODES[self.browse_mode] if self.browse_mode else
               "BPM \u2191" if self.sort_bpm else "A-Z")
-        dr.text((W - 4 - dr.textlength(st, font=F10), 1), st, font=F10, fill=DIM)
+        stw = dr.textlength(st, font=F10)
+        last_x = W - 4 - stw
+        if self.jobs.bulk_on:
+            done, total, whole, _cur = self.jobs.bulk_progress()
+            cnt = f"All {int(whole * 100)}% {done}/{total}" if total else f"All {int(whole * 100)}%"
+            cx = last_x - 8 - dr.textlength(cnt, font=F9)
+            dr.text((cx, 2), cnt, font=F9, fill=CUE_COL)
+            last_x = cx
+        relx = 74 if rb_on else 52
+        rel = self.mq_fit("head", 0, dr, rel, F10, last_x - 4 - relx)
+        dr.text((relx, 1), rel, font=F10, fill=DIM)
+        dr.text((W - 4 - stw, 1), st, font=F10, fill=DIM)
         rows, rh, y0 = 8, 16, 16
         n = len(self.entries)
         if self.sel < self.top:
@@ -15819,14 +20430,15 @@ class App:
             if self.net_err:
                 dr.text((10, 65), "esc > Network to check the settings", font=F11, fill=DIM)
         elif self.net_path is None and self.at_top() and not self.browse_mode and \
-                n <= 5 and all(e[1] in ("net", "usb") for e in self.entries):
+                n <= 6 and all(e[1] in ("net", "usb", "rec") for e in self.entries):   # 0.8.89 store: Recordings row too
             y = y0 + n * rh + 6                   # under the NAS / USB rows
             dr.text((10, y), "No music on this device yet.", font=F14B, fill=TXT)
             home = os.path.expanduser("~")
             where = "~" + MUSIC[len(home):] if MUSIC.startswith(home + os.sep) else MUSIC
             for j, t in enumerate(("Copy mp3 / flac / wav / m4a files to",
                                    where, "or plug in a USB drive, or set up a NAS.",
-                                   "Speaker: esc > Bluetooth > Bluetooth audio")):
+                                   "Speaker: esc > Bluetooth > Bluetooth audio",
+                                   "Quick start: esc > Keys > Keys help")):   # 0.8.90 store
                 if y + 20 + j * 13 < H - 36:
                     dr.text((10, y + 19 + j * 13), fit(t, F11, W - 20), font=F11,
                             fill=TXT if t == where else DIM)
@@ -15941,22 +20553,22 @@ class App:
         self.deck_line(dr, y)
         hcol = DIM
         if self.rec_view:
-            hint = "z/c load audio  n rename  esc up"
+            hint = "z/c load audio  n rename  esc back"
         elif self.card_copy is not None:
             hint, hcol = self.copy_status(), CUE_COL
         elif self.tags:
-            hint, hcol = f"{len(self.tags)} ticked  s copy to card  shift+space clear", CUE_COL
+            hint, hcol = f"{len(self.tags)} ticked  s copy to card  Shift+Space clear  esc back", CUE_COL
         elif self.net_path is not None or U.root_of(self.dir, mounts):
-            hint = "space tick  r/v page  z/c load  b view  tab mix"
+            hint = "space tick enter z/c load b view a analyse s copy Shift+B esc back tab r/v"   # 0.8.83 ux: fits 312 px
         else:
-            hint = "z/c load r/v page ok open b view a analyse tab mix"
+            hint = "z/c load enter esc back b view a analyse s copy Shift+B tab mix r/v page"   # 0.8.83 ux: fits 312 px
         c = self.card_copy
         if c is not None and c.total:
             dr.rectangle((0, y + 22, int((W - 1) * min(1.0, c.bytes / c.total)), y + 23), fill=CUE_COL)
             if dr.log is not None:
                 dr.log.append(("copybar", int((W - 1) * c.bytes / c.total)))
-        dr.text((4, y + 12), hint[:52], font=F9, fill=hcol)
-        self.draw_toast(dr)
+        dr.text((4, y + 12), fit_text(dr, hint, F9, W - 8), font=F9, fill=hcol)
+        # 0.8.83 ux: toast is drawn once after the overlay pass (overlay_frame)
         if dr.log is None:
             return dr.frame()
         sig, last = (self.look, BG, dr.log), self.lib_last
@@ -15965,7 +20577,7 @@ class App:
             FastDraw.dirty = DirtyFrame(last[1], last[2], last[3], [])
             return last[1]
         fr = dr.frame()
-        self.lib_last = (sig, fr, dr.basearr, dr.ov)
+        self.keep_frame("lib_last", (sig, fr, dr.basearr, dr.ov))
         return fr
 
     lib_last = None
@@ -15975,20 +20587,64 @@ class App:
     clock_keys = [None, None]           # 0.8.3: what the clock lane was last given per deck
     clock_assets_cache = None           # (look, scale, colour) -> (LCD background, glyph tiles), RGB565
 
-    def scroll_titles(self, sc, show):
+    # w76 (CZDJ_SCRSKIP): per deck, the last hand-over each scroll_* made to czhdmi. czhdmi's hd_text_set /
+    # hd_clock_set / hd_scroll_set / hd_jog_set / hd_pjog_set only store the numbers and pointers they are
+    # given -- the draw ticks recompute the scrolled offset, the lane's position and the glyphs from those
+    # and `now` -- so there is no per-frame duty: a repeat of the identical call changes nothing, and the
+    # call can be left out. Compared by pointer identity (never == on the arrays) plus the numbers (t0
+    # included: sc_pos() reads it). None: C holds nothing for that lane / line (the call must be made).
+    _sk = None                               # [titles, clocks, lanes, jogs] per deck
+    _skp = None                              # the panel jogs, per deck
+
+    def scroll_titles(self, sc, show, top=False):
         """0.8.2: the Wide title line is the scroller's when it overflows its 34 cells, so it moves at
         60 fps; short titles stay with the compositor."""
         marq = getattr(self, "marq", None)
+        sk = self._sk[0]
+        m = self._pf                              # w77: last frame's line per deck (the same track, status,
+        if m is not None:                         # marquee, cells and look: the same line, the same hand-over)
+            ck = m[7]
+            if m[6] is not sc or ck is None or ck[0] != show or ck[1] != top:
+                m[6], m[7], m[5] = sc, (show, top), [None, None]
+            tc = m[5]
         for d in self.decks:
-            names, t0 = marq[d.idx] if marq else (None, 0.0)
-            ok = show and names and d.loaded and not d.status                 and names == (d.title.upper(), (d.artist or "").upper())
             k = d.idx
-            art, tit = (names[1], names[0]) if names else ("", "")
-            line = (art + "  -  " + tit) if art else tit
+            if m is not None:
+                mn = marq[k] if marq else None
+                cells = self.title_cells(k)
+                c = tc[k]
+                if c is not None and c[0] is d.title and c[1] is d.artist and c[2] == d.loaded \
+                        and c[3] is d.status and c[4] is mn and c[5] == cells \
+                        and c[6] == self.WHY[k] and c[7] == self.look and c[9] == id(d.pcm):
+                    r = c[8]
+                    if r is None:
+                        if SCRSKIP:
+                            sk[k] = None
+                        sc.text(k)
+                    else:
+                        strip, nums = r
+                        if SCRSKIP:
+                            o = sk[k]
+                            if o is not None and o[0] is strip and o[1] == nums:
+                                continue
+                            sk[k] = (strip, nums)
+                        sc.text(k, strip, *nums)
+                    continue
+            names, t0 = marq[d.idx] if marq else (None, 0.0)
+            dn, line = deck_names(d)
+            ok = show and not (top and d.idx == 0) and names and d.loaded and not d.status \
+                and names == dn
+            k = d.idx
             cells = self.title_cells(d.idx)            # 0.8.21: shorter on A while recording
             if not ok or len(line) <= cells:
+                if m is not None:
+                    tc[k] = (d.title, d.artist, d.loaded, d.status, mn, cells, self.WHY[k], self.look, None,
+                             id(d.pcm))
+                if SCRSKIP:
+                    sk[k] = None                       # handed back: the next long title must be sent
                 sc.text(k)
                 continue
+            art, tit = dn[1], dn[0]
             key = (art, tit)
             strip = self.scroll_names.get(key)
             if strip is None:
@@ -15997,7 +20653,17 @@ class App:
                 a = title_strip(art, ARTIST_C if LIGHT else ART_PINK)     # artist
                 b = title_strip("  -  " + tit, HDR_C)              # then the track
                 strip = self.scroll_names[key] = np.ascontiguousarray(np.concatenate([a, b], axis=1))
-            sc.text(k, strip, 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (cells * 6 - 1) * SCALE, t0)
+            x, y, w = 17 * SCALE, (self.WHY[d.idx] + 1) * SCALE, (cells * 6 - 1) * SCALE
+            if m is not None:
+                tc[k] = (d.title, d.artist, d.loaded, d.status, mn, cells, self.WHY[k], self.look,
+                         (strip, (x, y, w, t0)), id(d.pcm))
+            if SCRSKIP:
+                nums = (x, y, w, t0)
+                o = sk[k]
+                if o is not None and o[0] is strip and o[1] == nums:
+                    continue                           # w76: the same line, at the same t0
+                sk[k] = (strip, nums)
+            sc.text(k, strip, x, y, w, t0)
 
     def clock_assets(self, di):
         """0.8.3: the clock lane's pixels for a deck, cached by (deck, look, scale, colour): the LCD rows
@@ -16029,49 +20695,202 @@ class App:
         e = ca[key] = (bg, np.ascontiguousarray(t))
         return e
 
+    def clock_assets_lo(self, di):
+        """CZDJ_C_PCLOCK: clock_assets at scale 1 for the built-in panel (its frame's base is bg_wide too):
+        the 18 x 100 LCD cells of the Wide background and the 6 x 9 cells of "0123456789+-.:% " for the
+        four readout colours -- the panel's dm_strip pixels exactly (the 5 x 7 dots, 1 px of DM_BG at the
+        right and top/bottom of each cell), contiguous uint16 RGB565 for C to stamp."""
+        key = (di, id(self.bg_wide), 1, tuple(DECK_COL[di]), SEG_DM, "lo")
+        ca = self.clock_assets_cache
+        if ca is None:
+            ca = App.clock_assets_cache = {}
+        e = ca.get(key)
+        if e is not None:
+            return e
+        if len(ca) > 8:
+            ca.clear()
+
+        def pack(a):
+            a = a.astype(np.uint16)
+            return ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+
+        chars = "0123456789+-.:% "
+        bg = np.ascontiguousarray(pack(self.bg_wide[66:84, tdx(di, 0):tdx(di, 100)]))
+        t = np.empty((4 * len(chars), 9, 6), np.uint16)
+        cell = np.empty((9, 6, 3), np.uint8)
+        for ci, col in enumerate((SEG_ON, SEG_RED, (70, 80, 100), DECK_COL[di])):
+            for gi, g in enumerate(chars):
+                cell[:] = DM_BG
+                cell[1:8, :5] = _dm_cell(dm_fold(g), col)
+                t[ci * len(chars) + gi] = pack(cell)
+        e = ca[key] = (bg, np.ascontiguousarray(t))
+        return e
+
     def scroll_clocks(self, sc, show):
         """0.8.3: a loaded deck's CDJ clock LCD goes to the clock lane (60 fps) while nothing covers it
         (the frames where twin_text queues the digits for the panel only); else hand the box back.
         fresh (hd_clock_set's v[2]) is sent when the look/colours or the track changed (a new bg/tiles
         identity) and when NativeOut is about to compose the whole frame from scratch (out.first, e.g.
         after its reset()): that pass paints over the lane's box, so C must stamp all of it again.
-        Scroller.clock's first-set path calls out.sync() so no compose is in flight when the box is armed."""
+        Scroller.clock's first-set path calls out.sync() so no compose is in flight when the box is armed.
+        CZDJ_C_PCLOCK: the same rule arms the panel thread's copy of the four fields (Scroller.pclock);
+        handed back, Python's strips reach the panel again."""
         show = show and self.clock_free()
+        sk = self._sk[1]
+        pclk = C_PCLOCK and getattr(sc, "pclocks", False)   # the panel clock lane, if this libczhdmi has one
         for d in self.decks:
             di = d.idx
             if not (show and d.loaded):
                 sc.clock(di)
+                if pclk:
+                    sc.pclock(di)                  # the box goes back to the panel frame
                 self.clock_keys[di] = None
+                if SCRSKIP:
+                    sk[di] = None                      # handed back: the next hand-over must be sent
                 continue
             bg, tiles = self.clock_assets(di)
             key = (id(bg), id(tiles), id(d.pcm))          # look, colours and track: C stamps all over
             fresh = self.clock_keys[di] != key or bool(sc.out.first)
             self.clock_keys[di] = key
+            if sc.motion and not pclk:         # w78 (CZDJ_C_MOTION): the numbers are in the block
+                if fresh:                      # (and the key is cleared on a hand-back: it sends again)
+                    sc.clock(di, (tdx(di, 0), 66, 1), None, bg, tiles, (bg, tiles))
+                continue
             run, lp = d.playing or d.preview, d.loop
             t0 = d.vis_t if d.vis is not None else time.monotonic()
-            sc.clock(di, (tdx(di, 0), 66, int(fresh)),
-                     (d.heard() / SR, d.rate_now if run else 0.0, t0,
-                      lp[0] / SR if lp else 0.0, lp[1] / SR if lp else 0.0,
-                      d.n / SR, d.tempo, d.eff_bpm()), bg, tiles, (bg, tiles))
+            h, rate = d.heard() / SR, d.rate_now if run else 0.0
+            pa, pb = (lp[0] / SR, lp[1] / SR) if lp else (0.0, 0.0)
+            nums = (h, rate, t0, pa, pb, d.n / SR, d.tempo, d.eff_bpm())
+            if pclk:                               # the same eight numbers, formatted in the panel thread
+                sc.pclock(di, tdx(di, 0), 66, nums, self.clock_assets_lo(di))
+                if sc.motion:                      # w78 merge: the panel clock needs its numbers handed over,
+                    if fresh:                      # the HDMI clock still reads them from the motion block
+                        sc.clock(di, (tdx(di, 0), 66, 1), None, bg, tiles, (bg, tiles))
+                    continue
+            if SCRSKIP:
+                o = sk[di]
+                # w76: fresh (a one-shot full re-render) is never skipped. The arrays are held by
+                # identity, so a reused id() can never pass for the same background / glyph tiles.
+                if not fresh and o is not None and o[0] is bg and o[1] is tiles and o[2] == nums:
+                    continue
+                sk[di] = (bg, tiles, nums)
+            if C_CLKFAST and sc.ckeep[di] is not None:
+                # w73b: the lane is already armed (no out.sync() owed): the same arrays, pointers and
+                # keep-alive box Scroller.clock() would pass, without the wrapper call
+                x0 = tdx(di, 0)
+                ints, dbl = _fill(sc.acl[di][0], (x0, 66, int(fresh))), _fill(sc.acl[di][1], nums)
+                sc.L.hd_clock_set(di, SCALE, ints, dbl, _ptr(bg), _ptr(tiles))
+                sc.ckeep[di] = ((x0, 66, x0 + 100, 84), (bg, tiles))
+                continue
+            sc.clock(di, (tdx(di, 0), 66, int(fresh)), nums, bg, tiles, (bg, tiles))
+
+    _wskip = (False, False)                  # 0.8.47: this frame left the lane's wave to the threads
+    lane_args = None                         # 0.8.63: per deck (arr, cols, zoom, bg, lane()'s v, refs)
+
+    def lane_owned(self, k):
+        """0.8.47: wave lane k is the scroller's on HDMI and on the panel since an earlier frame: the frame's own
+        copy of it is never shown (the compositor, the panel flush and the video's framebuffer all skip the box)"""
+        if not RETAIN:
+            return False
+        sc = getattr(self.screen, "scroll", None)
+        if sc is None or not sc.pscroll or sc.panel is None or sc.panel is not getattr(self.screen, "panel", None):
+            return False
+        b = (0, self.WWY[k], W, self.WWY[k] + self.WWH)
+        kp = sc.keep[k]
+        return kp is not None and kp[0] == b and sc.pboxes[k] == b and self.lane_arr(self.decks[k]) is not None
+
+    def lane_arr(self, d):
+        """the zoomed wave scroll_lanes gives deck d's lane, or None: the lane goes back to the frame"""
+        if self.mode != "mix" or self.jog_covered() or not d.loaded:
+            return None                         # a dialog can cover a lane (0.8.49: unless C keeps out of it)
+        if d.idx == 0 and (self.vid.saving or self.rec_arm is not None):  # 0.8.48: REC arm banner rows 0-23 too; 0.8.44: the save banner (rows 0-11) covers deck A's title and wave only
+            return None
+        # 0.8.45: the toast (rows 44-62) covers deck B's wave lane only; hiding every lane left the C clock
+        # boxes empty (clock_free still said the lane owned them)
+        arr = d.zw[self.zoom]
+        if arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4 or not arr.flags.c_contiguous:
+            return None
+        return arr
 
     def scroll_lanes(self):
         """0.8.2: the HDMI scroller draws the two full-width waveform lanes at its own 60 fps, while the
         rest of the NATIVE screen is composed at the app's rate. Only the zoomed waves; 0.8.3 adds the
         clock lane for the two CDJ LCDs (scroll_clocks); the overview strips stay with the app."""
+        for d in self.decks:                      # 0.8.63: the deck fields as they are now (a key can have
+            d.frame_reset()                       # moved them since the draw)
+        mo = _MO
+        if mo is not None:                        # w78 (CZDJ_C_MOTION): one block, once a frame, both decks
+            blk, pub = mo
+            for d in self.decks:
+                k = d.idx
+                run, lp = d.playing or d.preview, d.loop
+                pa, pb = (lp[0] / SR, lp[1] / SR) if lp else (0.0, 0.0)
+                if PREPLITE:
+                    b = k * MO_STRIDE              # w79: fill the bound block in place, no new tuple
+                    blk[b] = d.heard() / SR
+                    blk[b + 1] = d.rate_now if run else 0.0
+                    blk[b + 2] = d.vis_t if d.vis is not None else time.monotonic()
+                    blk[b + 3] = pa
+                    blk[b + 4] = pb
+                    blk[b + 5] = d.grid0
+                    blk[b + 6] = 60.0 / d.bpm if d.bpm else 0.0
+                    blk[b + 7] = d.cue / SR
+                    blk[b + 8] = d.n / SR
+                    blk[b + 9] = d.tempo
+                    blk[b + 10] = d.eff_bpm()
+                    blk[b + 11] = d.bpm / 60.0
+                    blk[b + 12] = self.jog_a[k]
+                    blk[b + 13] = self.jog_v[k]
+                    blk[b + 14] = self.jog_t
+                    blk[b + 15] = float(SCALE) * Skin.JOG / 46
+                else:
+                    blk[k * MO_STRIDE:(k + 1) * MO_STRIDE] = (
+                        d.heard() / SR, d.rate_now if run else 0.0,
+                        d.vis_t if d.vis is not None else time.monotonic(),
+                        pa, pb, d.grid0, 60.0 / d.bpm if d.bpm else 0.0, d.cue / SR, d.n / SR, d.tempo, d.eff_bpm(),
+                        d.bpm / 60.0, self.jog_a[k], self.jog_v[k], self.jog_t,
+                        float(SCALE) * Skin.JOG / 46,
+                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            pub()
+        box = (40, 40, W - 40, 129) if self.mode == "mix" and self.dialog_up() else None
         sc = getattr(self.screen, "scroll", None)
+        pm = getattr(self.screen, "motion", None)
+        if self._pf is not None:                  # w77: the same box as the C holds, nothing left to compose
+            for o in (sc, pm):                    # again: the call changes nothing, leave it out
+                if o is not None and (getattr(o, "mpaint", 1) or getattr(o, "mbox", None) != box):
+                    o.mask(box)                 # 0.8.49: before the jogs and the panel are handed out
+        else:
+            for o in (sc, pm):
+                if o is not None:
+                    o.mask(box)                 # 0.8.49: before the jogs and the panel are handed out
         if sc is None:
             return
         show = self.mode == "mix"
-        if self.popup is not None or self.quit_ask is not None or self.fxpick is not None                 or self.rec_arm is not None or self.vid.saving:
-            show = False                        # a dialog or banner can cover a lane
-        if self.toast_msg and time.monotonic() < self.toast_t:
-            show = False                        # 0.8.2: the toast would be painted over by the 60 fps lanes
-        self.scroll_titles(sc, show)
+        if self.jog_covered():
+            show = False                        # a dialog can cover a lane
+        top = bool(self.vid.saving or self.rec_arm is not None)   # 0.8.48: the REC arm banner too; 0.8.44: the save banner (rows 0-11) covers deck A's title and wave only
+        self.scroll_titles(sc, show, top)
         self.scroll_clocks(sc, show)
+        ws, self._wskip = self._wskip, (False, False)
         for d in self.decks:
-            k, arr = d.idx, d.zw[self.zoom] if show and d.loaded else None
-            if arr is None or arr.dtype != np.uint8 or arr.ndim != 2 or arr.shape[1] != 4                     or not arr.flags.c_contiguous:
-                sc.lane(k)
+            k = d.idx
+            arr = None
+            if C_LANEARR:                          # w73a: lane_args' array passed lane_arr's checks when c was built;
+                la = self.lane_args                # show/top above are this frame's lane_arr gates (nothing between
+                c = la[k] if la else None          # mutates them), so identity of the cache entry is enough
+                if c is not None and show and self.scroll_key is self.wcol_wide and d.loaded \
+                        and not (top and not k) \
+                        and c[1] is self.scroll_rgb and c[2] == self.zoom \
+                        and c[3] is self.wave_bgs_wide[k] and d.zw[self.zoom] is c[0] \
+                        and c[6] == self.ph_pos:    # 0.8.84 ph: playhead position is part of the cache key
+                    arr = c[0]
+            if arr is None:
+                arr = self.lane_arr(d)
+            if arr is None:
+                if not ws[k]:                   # 0.8.47: a frame without the wave keeps the thread's one frame more
+                    if SCRSKIP:
+                        self._sk[2][k] = None   # handed back: the next hand-over must be sent
+                    sc.lane(k)
                 continue
             if self.scroll_key is not self.wcol_wide:
                 self.scroll_key = self.wcol_wide
@@ -16080,35 +20899,311 @@ class App:
                 self.scroll_cue = np.array(CUE_LIGHT, np.uint8)
             t0 = d.vis_t if d.vis is not None else time.monotonic()
             run, lp = d.playing or d.preview, d.loop
-            sc.lane(k, (0, W, W // 2, self.WWY[k], self.WWH, W, len(arr), ZOOMS[self.zoom]),
-                    (d.heard() / SR, d.rate_now if run else 0.0, t0, lp[0] / SR if lp else 0.0,
-                     lp[1] / SR if lp else 0.0, d.grid0, 60.0 / d.bpm, d.cue / SR),
-                    (arr, np.ascontiguousarray(self.wave_bgs_wide[k]), self.scroll_rgb, self.scroll_cue))
+            # 0.8.63: the lane's fixed arguments (place, background, colours) are made once while they stay
+            la = self.lane_args
+            if la is None:
+                la = self.lane_args = [None, None]
+            c = la[k]
+            bg = self.wave_bgs_wide[k]
+            new = c is None or c[0] is not arr or c[1] is not self.scroll_rgb or c[2] != self.zoom \
+                or c[3] is not bg or c[6] != self.ph_pos   # 0.8.84 ph: rebuild when playhead moves
+            if new:
+                v = (0, W, self.ph_x(W), self.WWY[k], self.WWH, W, len(arr), ZOOMS[self.zoom])   # 0.8.84 ph: playhead column
+                b = np.ascontiguousarray(bg)
+                c = la[k] = (arr, self.scroll_rgb, self.zoom, bg, v, (arr, b, self.scroll_rgb, self.scroll_cue), self.ph_pos)
+            if mo is not None:                     # w78: the numbers are in the block; the fixed args, once
+                if new or sc.keep[k] is None:
+                    sc.lane(k, c[4], None, c[5])
+                continue
+            h, rate = d.heard() / SR, d.rate_now if run else 0.0
+            pa, pb = (lp[0] / SR, lp[1] / SR) if lp else (0.0, 0.0)
+            nums = (h, rate, t0, pa, pb, d.grid0, 60.0 / d.bpm, d.cue / SR)
+            if SCRSKIP:
+                o = self._sk[2][k]
+                if o is not None and o[0] is c[5] and o[1] == nums:
+                    continue                           # w76: the same lane, the same numbers
+                self._sk[2][k] = (c[5], nums)
+            sc.lane(k, c[4], nums, c[5])
 
     # -- main loop
     def moving(self):
         """0.3.75: something on the screen moves: draw at FPS, else at IDLE_FPS"""
         return (self.mode == "mix" and bool(self.down or self.auto or
                                            any(d.playing or d.preview for d in self.decks))) or \
-               self.rec_arm is not None
+               self.rec_arm is not None or \
+               (KEYFAST and (bool(self.down) or time.monotonic() - self.key_last < 0.6))   # 0.8.82: menus answer at 60
+
+    def perf_window(self, now, period, start):
+        """0.8.40 (CZDJ_STATS): every 10 s one line: frame rate and frame periods of the last 10 s, key ages,
+        and what was going on (decks playing, recording kind)"""
+        w = getattr(self, "_pw", None)
+        if w is None:
+            w = self._pw = {"t": now, "p": [], "k": 0}
+        w["p"].append(period)
+        if now - w["t"] < 10.0:
+            return
+        p = sorted(w["p"])
+        ages = getattr(self.keys, "ages", None) or []
+        ka = sorted(ages[w["k"]:])
+        rec = ("video" if self.vid.active else "audio") if self.rec.active else "-"
+        play = "".join(d.name for d in self.decks if d.playing) or "-"
+        lc = HD_LATE() if HD_LATE else 0
+        late = f"late {lc - w.get('l', lc)}  " if HD_LATE else ""
+        kt = (f"keys {len(ka)} mean {sum(ka) / len(ka) * 1000:.1f} p90 {ka[int(len(ka) * 0.9)] * 1000:.1f} "
+              f"max {ka[-1] * 1000:.1f} ms") if ka else "keys 0"
+        log_async(print, f"[perf] {now - start:6.1f} s  fps {len(p) / max(1e-9, sum(p)):.1f}  period p50 {p[len(p) // 2] * 1000:.1f} "
+              f"p95 {p[int(len(p) * 0.95)] * 1000:.1f} max {p[-1] * 1000:.1f} ms  {kt}  {late}play {play} rec {rec} {self.mode}",
+              file=sys.stderr, flush=True)
+        if self.p2 is not None:                  # 0.8.65 (CZDJ_STATS): the slow-frame split
+            self.p2.line(now, w["t"])
+        self._pw = {"t": now, "p": [], "k": len(ages), "l": lc}
+
+    @staticmethod
+    def ui_boost():
+        """0.8.49 (fps): the drawing thread at nice UI_NICE, so the HDMI / wave workers and other programs
+        on the 4 cores do not push a frame past its 16.7 ms. Directly when allowed, else through rtkit
+        (as the audio thread). A failure leaves it as it was.
+        0.8.73 (CZDJ_UIRT): SCHED_FIFO at that priority instead — below the audio player's PLAYER_RT (the
+        sound never waits for a frame), reset on fork (children start as they always did), and with no
+        permission (no RLIMIT_RTPRIO) one line and the nice path below, as if it were unset"""
+        if sys.platform != "linux":
+            return
+        if UIRT:
+            p = min(UIRT, PLAYER_RT - 1)
+            try:
+                os.sched_setscheduler(0, os.SCHED_FIFO | os.SCHED_RESET_ON_FORK, os.sched_param(p))
+                print("[uirt] fifo %d" % p, file=sys.stderr, flush=True)
+                return
+            except (AttributeError, OSError) as e:
+                print("[uirt] failed: %s" % e, file=sys.stderr, flush=True)
+        n = UI_NICE
+        if not n:
+            return
+        tid = threading.get_native_id()
+        try:                                       # threads and programs started from here later get nice 0
+            os.sched_setscheduler(0, os.SCHED_OTHER | os.SCHED_RESET_ON_FORK, os.sched_param(0))
+        except (AttributeError, OSError):
+            return                                 # (without it the boost would spread to them)
+        try:
+            os.setpriority(os.PRIO_PROCESS, tid, n)
+            return
+        except (AttributeError, OSError):
+            pass
+
+        def job():
+            try:
+                subprocess.run(["busctl", "--system", "--", "call", "org.freedesktop.RealtimeKit1",   # --: "-10" is no option
+                                "/org/freedesktop/RealtimeKit1", "org.freedesktop.RealtimeKit1",
+                                "MakeThreadHighPriorityWithPID", "tti", str(os.getpid()), str(tid), str(n)],
+                               capture_output=True, timeout=10)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        threading.Thread(target=job, daemon=True).start()
+
+    @staticmethod
+    def mem_tune():
+        """0.8.73 (fps): the per-frame temporaries (mix / decode staging buffers, a few MB each) are freed
+        every frame; with glibc's defaults each one goes back via munmap and is faulted in again next time,
+        which on the 352 MB board is a page fault in the frame. Raised M_MMAP_THRESHOLD (32 MiB),
+        M_TRIM_THRESHOLD (64 MiB) and M_TOP_PAD (8 MiB) keep them on the heap for reuse. CZDJ_MALLOPT=off
+        leaves glibc alone. A libc without mallopt (non-glibc PC) is ignored.
+        Off by default since the board A/B (r74): the kept heap pushed the 352 MB board into swap, page-ins
+        per run 17-19k with it vs 3-5k without, save fps no better. CZDJ_MALLOPT=on brings it back"""
+        if os.environ.get("CZDJ_MALLOPT", "off").strip().lower() in ("0", "off", "no", "false"):
+            return
+        try:
+            libc = C.CDLL(None)
+            for _p, _v in ((-3, 32 << 20), (-1, 64 << 20), (-2, 8 << 20)):   # mmap/trim threshold, top pad
+                libc.mallopt(C.c_int(_p), C.c_int(_v))
+        except (OSError, AttributeError, TypeError):
+            pass                                       # non-glibc: malloc does its own thing
+
+    @staticmethod
+    def uirt_demote(tid=0):
+        """0.8.89 store: put the drawing thread (tid 0: the caller) back to SCHED_OTHER; an unprivileged
+        thread cannot clear RESET_ON_FORK, so it is always kept"""
+        if sys.platform != "linux":
+            return
+        try:
+            os.sched_setscheduler(tid, os.SCHED_OTHER | getattr(os, "SCHED_RESET_ON_FORK", 0x40000000),
+                                  os.sched_param(0))
+        except (AttributeError, OSError):
+            pass
+
+    @staticmethod
+    def uirt_stall(ms):
+        """0.8.89 store: CZDJ_UISTALL test switch: busy-spin on the UI thread with no sleep, then report policy"""
+        print("[uirt] stall %d ms" % ms, file=sys.stderr, flush=True)
+        end = time.perf_counter() + ms / 1000.0
+        while time.perf_counter() < end:
+            pass
+        try:
+            pol = os.sched_getscheduler(0) & 0xff
+        except (AttributeError, OSError):
+            pol = -1
+        print("[uirt] stall done, policy %d" % pol, file=sys.stderr, flush=True)
+
+    def uirt_start(self):
+        """0.8.88 (CZDJ_UIRTK): the drawing thread real-time through rtkit, under czmix's guard thread; the
+        loop bumps self.rtg once a frame. Any missing piece (not Linux, old czmix, no rtkit) leaves it as it was.
+        0.8.89 store: the guard must exist (czmix v7+ and its symbols), actually run (v8 alive counter), and
+        any lost guard is caught by the loop or drops the thread itself to normal priority"""
+        self.rtg = None
+        self.rtg_alive = None
+        if not UIRTK or UIRT or sys.platform != "linux" or not uirt_guard_ready(CMIX):
+            return
+        try:
+            hb = C.c_uint32.in_dll(CMIX, "cmix_rtg_hb")
+            armed = C.c_int32.in_dll(CMIX, "cmix_rtg_armed")
+            dem = C.c_int32.in_dll(CMIX, "cmix_rtg_demotes")
+            alive = C.c_uint32.in_dll(CMIX, "cmix_rtg_alive") if uirt_guard_alive(CMIX) else None
+            CMIX.cmix_rtg_start.argtypes, CMIX.cmix_rtg_start.restype = [C.c_int, C.c_int], C.c_int
+            tid = threading.get_native_id()
+            if not CMIX.cmix_rtg_start(tid, 80000):
+                return
+            if rt_rlimit()[0] >= 200000:             # 0.8.89 store: czmix v9 catches SIGXCPU itself
+                signal.signal(signal.SIGXCPU, signal.SIG_IGN)   # the soft limit's warning; the guard acts first
+        except (ValueError, AttributeError, OSError):
+            return
+        self.rtg = hb
+        self.rtg_alive = alive
+
+        def job():
+            time.sleep(4.0)                          # past the first frames (startup runs ~1 s without a frame)
+            n, seen = 0, 0
+            while self.run and n < 20:
+                if alive is not None:                # 0.8.89 store: only request RT while the guard loop ticks
+                    a0 = alive.value
+                    time.sleep(0.05)
+                    if alive.value == a0:
+                        print("[uirt] guard not running", file=sys.stderr, flush=True)
+                        return
+                if armed.value:
+                    time.sleep(1.0)
+                    continue
+                if dem.value != seen:
+                    seen = dem.value
+                    print("[uirt] guard: back to normal priority (%d)" % seen, file=sys.stderr, flush=True)
+                    time.sleep(3.0)
+                    continue
+                try:
+                    import resource
+                    soft, hard = resource.getrlimit(resource.RLIMIT_RTTIME)
+                    if hard == resource.RLIM_INFINITY or hard > 200000:
+                        hard = 200000
+                    soft = hard if soft == resource.RLIM_INFINITY else min(soft, hard)
+                    soft = min(soft, rt_rlimit()[0])     # 0.8.89 store: 150 ms with czmix's SIGXCPU catcher
+                    resource.setrlimit(resource.RLIMIT_RTTIME, (soft, hard))   # rtkit insists on a limit
+                    armed.value = 1                  # guard first, then the request: no unguarded moment
+                    r = subprocess.run(["busctl", "--system", "call", "org.freedesktop.RealtimeKit1",
+                                        "/org/freedesktop/RealtimeKit1", "org.freedesktop.RealtimeKit1",
+                                        "MakeThreadRealtimeWithPID", "ttu", str(os.getpid()), str(tid), str(UIRTK)],
+                                       capture_output=True, timeout=5)
+                except (ImportError, OSError, ValueError, subprocess.SubprocessError) as e:
+                    armed.value = 0
+                    print("[uirt] rtkit failed: %r" % e, file=sys.stderr, flush=True)
+                    return
+                if r.returncode != 0:
+                    armed.value = 0
+                    print("[uirt] rtkit refused: %s" % r.stderr[:100].decode("utf-8", "replace").strip(),
+                          file=sys.stderr, flush=True)
+                    return
+                if not armed.value:                  # the guard fired while rtkit answered: undo the grant
+                    self.uirt_demote(tid)
+                    continue
+                n += 1
+                if n == 1:
+                    print("[uirt] rr %d" % UIRTK, file=sys.stderr, flush=True)
+        threading.Thread(target=job, name="uirt", daemon=True).start()
 
     def main(self):
+        self.ui_boost()
+        self.uirt_start()
+        self.mem_tune()
+        if isinstance(self._net_restore, str) and self.net_ready():
+            self.net_open(self._net_restore, start=True)   # back in the NAS folder left open
+        self._net_restore = None
         if self.aud_moved:
-            self.toast("Speaker+Line Out can't both play: Split cue", 6.0)
+            self.toast("Split cue: pick one output", 6.0)
+        self.beatleds = None                         # 0.8.50: the key LEDs on the beat (CZDJ_LEDS=0: off)
+        if os.environ.get("CZDJ_LEDS", "1") != "0" and os.path.exists(CHIP):
+            try:
+                self.beatleds = BeatLeds(self)
+                self.beatleds.start()
+            except Exception:
+                self.beatleds = None
         last = time.monotonic()
         due = start = last                           # 0.3.75: when this frame was to start
+        vlock = make_vlock(self.screen)              # 0.8.65: CZDJ_VLOCK: the frame on the display's sync
         cpu0 = time.process_time()
         prev, fast = None, False
+        lp, lpc = self.lp, time.perf_counter
+        rtg, rtn = self.rtg, 0                       # 0.8.88: the real-time guard's frame counter
+        rtg_alive = self.rtg_alive                   # 0.8.89 store: the guard loop's alive counter
+        rta = time.monotonic()
+        rtav = rtg_alive.value if rtg_alive is not None else 0
+        stall_done = False                           # 0.8.89 store: CZDJ_UISTALL ran its 20 s stall
+        xct = rta                                    # 0.8.92: SIGXCPU check, once a second
         try:
             while self.run:
                 t0 = time.monotonic()
+                if rtg is not None:
+                    rtn = (rtn + 1) & 0xFFFFFFFF
+                    rtg.value = rtn
+                if rtg_alive is not None and t0 - rta >= 1.0:   # 0.8.89 store: guard still polling?
+                    rta = t0
+                    av = rtg_alive.value
+                    if av == rtav:
+                        self.uirt_demote()
+                        print("[uirt] guard gone, normal priority", file=sys.stderr, flush=True)
+                        rtg_alive = None
+                    else:
+                        rtav = av
+                if _XCPU[0] and t0 - xct >= 1.0:     # 0.8.92: every second, guard or not: the catcher stepped in?
+                    xct = t0
+                    xc = C.c_int32.in_dll(CMIX, "cmix_rtg_xcpu").value
+                    if xc != getattr(self, "_xcpu_seen", 0):
+                        self._xcpu_seen = xc
+                        try:                         # 0.8.91: the kernel raised the soft limit by 1 s; set it back
+                            import resource
+                            resource.setrlimit(resource.RLIMIT_RTTIME, rt_rlimit())
+                        except (OSError, ValueError):
+                            pass
+                        xt = C.c_int32.in_dll(CMIX, "cmix_rtg_xcpu_tid").value
+                        print("[uirt] SIGXCPU %d: thread %d to normal priority (ui %d)" % (
+                            xc, xt, threading.get_native_id()), file=sys.stderr, flush=True)
+                        if getattr(self.eng, "rt", 0) == 2 and hasattr(LIB, "djeng_tid") and xt == LIB.djeng_tid():
+                            def _rtback(eng=self.eng):   # 0.8.92: the audio thread goes back to real-time
+                                time.sleep(2.0)
+                                eng.rtkit()
+                            threading.Thread(target=_rtback, daemon=True, name="rtback").start()
+                if UISTALL > 0:                      # 0.8.89 store: test switch, stalls the UI thread here
+                    if not stall_done and t0 - start >= 20.0:
+                        stall_done = True
+                        self.uirt_stall(UISTALL)
+                    elif getattr(self, "_uistall_rec", False):
+                        self._uistall_rec = False
+                        self.uirt_stall(UISTALL)
+                if lp is not None:
+                    lf0 = lpc()
+                    lt = lf0
                 fd = self.fd
                 if fd is not None:
                     fd.start()                       # the period column is fd's own perf_counter gap
                 if prev is not None:                 # CZDJ_STATS: the frame that just ended
                     self.fps_n[fast] += 1
                     self.fps_s[fast] += t0 - prev
+                    if self.pb is not None:      # 0.8.73 (CZDJ_PROBE): this frame's /proc deltas
+                        self.pb.frame(t0, t0 - prev)
+                    if KEY_STATS:
+                        if self.p2 is not None:      # 0.8.65: split slow from normal frames
+                            self.p2.frame(t0 - prev)     # (before the window's /proc reads)
+                        self.perf_window(t0, t0 - prev, start)
                 prev = t0
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_PERF, (ltn - lt) * 1000.0)
+                    lt = ltn
                 if t0 < due - 0.002:                 # a key woke the loop early: the grid restarts here
                     due = t0
                 if not self.vid.closing:
@@ -16117,29 +21212,46 @@ class App:
                     self.rec_check(t0)               # UI thread only; no audio-thread work
                 if self.rec_end_seen:
                     self.rec_auto_end()              # 0.8.20: a deck played out: auto record end
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_RECORD, (ltn - lt) * 1000.0)
+                    lt = ltn
                 if SMOOTH:
                     for d in self.decks:
                         d.vis_step(t0)
                 if self.video_play is not None and not self.video_play.alive():
                     self.video_stop()                   # the player exited on its own
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_STATE, (ltn - lt) * 1000.0)
+                    lt = ltn
                 if fd is not None:
                     fd.mark("pre")
                 if self.video_play is None:
+                    self.save_toast()
+                    self.banner_in = False
                     fr = self.draw_lib() if self.mode == "lib" else self.draw_mix()
-                    if self.vid.saving or self.popup is not None or self.quit_ask is not None or \
-                            self.fxpick is not None or \
-                            self.rec_arm is not None or \
-                            (self.edit is not None and self.edit[0] == "MixName"):
+                    if not self.banner_in and self.wants_overlay():
                         fr = self.overlay_frame(fr)
                     if fd is not None:
                         fd.mark("draw")
+                    if lp is not None:
+                        ltn = lpc()
+                        lp.add(LP_DRAW, (ltn - lt) * 1000.0)
+                        lt = ltn
                     self.mid_keys()
+                    if PREPFAST and self._pf is not None:
+                        self.pf_reset()             # w77: keys may have changed a dialog or the mask since the draw
                     t1 = time.monotonic()
                     self.scroll_lanes()
                     self.scroll_jogs()
                     self.panel_titles()
                     if fd is not None:
                         fd.mark("prep")
+                    if lp is not None:
+                        ltn = lpc()
+                        lp.add(LP_PREP, (ltn - lt) * 1000.0)
+                        lt = ltn
                     panel = getattr(self.screen, "panel", self.screen)
                     if isinstance(panel, FbScreen):
                         panel.still = self.mode != "mix"
@@ -16147,36 +21259,77 @@ class App:
                     if fd is not None:
                         fd.mark("show")
                     self.mid_keys()
+                    if lp is not None:
+                        ltn = lpc()
+                        if not isinstance(self.screen, HdmiScreen):
+                            lp.add(LP_PANEL, (ltn - lt) * 1000.0)
+                        lt = ltn
                 else:
                     t1 = time.monotonic()
+                if lp is not None and self.video_play is not None:
+                    ltn = lpc()
+                    lp.add(LP_STATE, (ltn - lt) * 1000.0)
+                    lt = ltn
                 self.frame_ms = 0.9 * self.frame_ms + 0.1 * (time.monotonic() - t0) * 1000
                 self.show_ms = 0.9 * self.show_ms + 0.1 * (time.monotonic() - t1) * 1000
+                if self.p2 is not None:              # 0.8.65: the two halves the loop already times
+                    self.p2.phase(t0, t1)
                 fast = self.moving()
                 rate = FPS if fast else IDLE_FPS
                 now = time.monotonic()
                 due = due + 1.0 / rate if rate else now + 0.001    # no cap: only a 1 ms yield
-                if rate and due < now + 0.002:       # late: drop the slot (no catch-up), let others run
-                    due = now + 0.002
+                if vlock is not None:            # 0.8.65: the next slot on the display's sync, else the grid
+                    slot = vlock.slot(now, rate)
+                    if slot is not None:
+                        due = slot
+                if rate and due < now + LATE_YIELD:  # late: drop the slot (no catch-up), let others run
+                    due = now + LATE_YIELD           # 0.8.48: 0.5 ms (was 2 ms: a tenth of every late frame)
                     self.fps_late += 1
                 if fd is not None:
                     fd.mark("keys")                  # everything since show: bookkeeping, ~0
                     poll0 = time.perf_counter()
+                if GCCTL is not None:                # GCCTL: only with time to spare (quiet: nothing plays)
+                    GCCTL.idle(due - time.monotonic(), self.mode, not fast,
+                               not (self.rec.active or self.vid.active or self.vid.saving or
+                                    any(d.playing for d in self.decks)), fast)   # w10: gen-2 only here
+                    now = time.monotonic()           # the collect spent part of the wait
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_PACE, (ltn - lt) * 1000.0)
+                    lt = ltn
                 keyh = 0.0
-                for k, v in self.keys.poll(max(0.001, due - now)):
+                if lp is not None:
+                    lpp = lpc()
+                    lpk = 0.0
+                for k, v in self.keys.poll(max(0.0, due - now)):
                     kh0 = time.perf_counter()
                     self.key(k, v)
                     if fd is not None:
                         keyh += time.perf_counter() - kh0
+                    if lp is not None:
+                        lpk += time.perf_counter() - kh0
                 if fd is not None:
                     fd.mark("keys")                  # the whole poll window (sleep included)
                     fd.add("keyh", keyh * 1000.0)
                     fd.now = time.perf_counter()     # the window above is accounted, not "tail"
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_INPUT, lpk * 1000.0)
+                    lp.add(LP_PACE, (ltn - lpp) * 1000.0 - lpk * 1000.0)
+                    lt = ltn
+                    ltc = lpc()
                 self.ctl.tick(time.monotonic())
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_INPUT, (ltn - ltc) * 1000.0)
+                    lt = ltn
                 now = time.monotonic()
                 self.held(now - last)
                 last = now
                 self.poll_fetch()
                 self.poll_copy()
+                if LISTBG and self._list_res is not None:
+                    self.poll_listdir()          # 0.8.85 load: a folder scan that finished lands here
                 if self.mode == "lib" and self.net_path is None and now - self.usb_t > 2.0 and self.at_top():
                     self.usb_scan()
                 if self._reselect and not self.net_busy:
@@ -16185,9 +21338,18 @@ class App:
                 if self.cfg_dirty and now - self.cfg_dirty > 0.5:
                     if not SAVEIDLE or not fast or now - self.cfg_dirty > 10.0:
                         self.save_cfg()
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_STATE, (ltn - lt) * 1000.0)
+                    lt = ltn
                 if self.eng.phones_msg:
-                    self.toast(self.eng.phones_msg)
+                    t = self.eng.phones_msg
+                    self.toast(t if len(t) <= 29 else t[:28] + "\u2026")
                     self.eng.phones_msg = ""
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_ENGINE, (ltn - lt) * 1000.0)
+                    lt = ltn
                 if fd is not None:
                     fd.mark("tail")
                 if now - self.pf_t > 1.0:
@@ -16200,8 +21362,16 @@ class App:
                         fd.mark("aud")
                     if self.eng.revive():
                         self.toast("Audio restarted", 3.0)
+                        self.gap_until = now + 20.0         # 0.8.89 store: a new stream can stall a few s more
                         self.bt["routed"] = ""              # a new stream: route it again
                         self.aud_due = now + 2.0
+                    if now < getattr(self, "gap_until", 0.0) and self.rec.active and not self.vid.closing:
+                        self.rec.pump()                     # 0.8.89 store: the outage's silence keeps video in step
+                        g = self.rec.fill_gap(0.5, 0.3)
+                        if g:
+                            print(f"[rec] audio gap {g:.1f} s filled with silence", flush=True)
+                            if g > 3.5:                     # 0.8.91: capped per call; keep going until caught up
+                                self.gap_until = max(self.gap_until, now + 5.0)
                     self.eng.poll_phones()
                     self.usb_note()
                     self.vid_tick()
@@ -16220,11 +21390,20 @@ class App:
                                     self.prefetch(d, x, 4)
                     if fd is not None:
                         fd.mark("prefetch")
+                if lp is not None:
+                    ltn = lpc()
+                    lp.add(LP_ENGINE, (ltn - lt) * 1000.0)
+                    lt = ltn
                 if fd is not None:
                     fd.end()
+                if lp is not None:
+                    lp.frame(lf0, lpc(), time.monotonic())
                 if getattr(self.keys, "quit", False):
                     break
         finally:
+            self.uirt_demote()                       # 0.8.89 store: normal priority before cleanup joins threads
+            if getattr(self, "beatleds", None) is not None:
+                self.beatleds.stop()
             try:
                 self.ind_close()
             except Exception:
@@ -16244,6 +21423,7 @@ class App:
                     self.vids.close()               # 0.8.19: the session encoder goes with the app
                 if self.rec.active:
                     self.rec.stop()                  # flush + close WAV on quit / SIGTERM / exception
+                    self.rec_lm_end(True)
             except OSError:
                 pass
             for d in self.decks:
@@ -16269,6 +21449,8 @@ class App:
                 print(f"scroll {sc.stats[0]} frames, {sc.stats[1] / max(1, sc.stats[0]) / 1000:.2f} ms each", flush=True)
                 print(f"jog {sc.jstats[0]} frames, {sc.jstats[1] / max(1, sc.jstats[0]) / 1000:.2f} ms each", flush=True)
                 print(f"panel jog/title {sc.jstats[2]} frames, {sc.jstats[3] / max(1, sc.jstats[2]) / 1000:.3f} ms each", flush=True)
+                if sc.mstats is not None:                 # 0.8.64: the merged draw thread's whole pass
+                    print(f"draw pass max {sc.mstats[6] / 1000:.2f} ms, {sc.mstats[7]} over 16.6 ms", flush=True)
             if os.environ.get("CZDJ_STATS"):
                 ages = sorted(getattr(self.keys, "ages", None) or [0.0])
                 print(f"keys {len(ages)} age mean {sum(ages) / len(ages) * 1000:.1f} ms  p90 "
@@ -16280,12 +21462,19 @@ def crash_log():
     """the launcher drops our stderr: tracebacks (main or any thread) and native faults go to <cache>/crash.log"""
     import faulthandler, traceback
     os.makedirs(CACHE, exist_ok=True)
-    f = open(os.path.join(CACHE, "crash.log"), "a", buffering=1)
+    p = os.path.join(CACHE, "crash.log")
+    try:
+        if os.path.getsize(p) > DropLog.LIMIT:   # 0.8.90: one old copy, like dropouts.log (it grew forever)
+            os.replace(p, p + ".1")
+    except OSError:
+        pass
+    f = open(p, "a", buffering=1)
     f.write(time.strftime("\n== %Y-%m-%d %H:%M:%S start v") + VERSION + "\n")
     faulthandler.enable(f)
 
     def log(kind, t, v, tb):
-        f.write(time.strftime("%H:%M:%S ") + kind + "\n" + "".join(traceback.format_exception(t, v, tb)))
+        log_async(f.write, time.strftime("%H:%M:%S ") + kind + "\n"   # 0.8.65: not on the UI thread
+                  + "".join(traceback.format_exception(t, v, tb)))
     sys.excepthook = lambda t, v, tb: (log("main", t, v, tb), sys.__excepthook__(t, v, tb))
     threading.excepthook = lambda a: log("thread " + str(a.thread.name if a.thread else "?"),
                                          a.exc_type, a.exc_value, a.exc_traceback)
@@ -16381,8 +21570,14 @@ def settle(app, waited=0.0, most=20.0):
 
 
 def main():
-    sys.setswitchinterval(0.002)
+    if PIN3:
+        pin3_start()                               # 0.8.73: the UI alone on its core, the rest off it
+    else:
+        pin_thread_for("ui", 0)                    # 0.8.67: the UI's core: 0, or CZDJ_PIN=2's quietest
+    sys.setswitchinterval(float(os.environ.get("CZDJ_SWITCH") or 0.002))   # 0.8.65: the test knob (6182) was overridden here
     log = crash_log()
+    if PIN == 2:
+        log.write(pin_report() + "\n")
     app = App()
     log.write("jog prewarm %.0f ms\n" % getattr(Skin, "warm_ms", 0))
     app.splash(0.75)
@@ -16409,10 +21604,27 @@ def main():
         time.sleep(1.5)                            # 0.8.30: rest on this version before the mix screen
     if not os.environ.get("CZDJ_SHOT"):
         log.write("settle %.1f s\n" % (settle(app, time.monotonic() - t0)))
+    if GCCTL is not None:
+        GCCTL.settle()                             # GCCTL (w4): startup objects become permanent
     app.main()
     if os.environ.get("CZDJ_MEMDUMP"):
         log.write(mem_report())
+    if getattr(app, "restart", False):
+        log.write(time.strftime("%H:%M:%S restart\n"))
+        log_drain()
+        here = os.path.dirname(os.path.abspath(__file__))
+        launcher = os.path.join(here, "czdj_launch.py")
+        if os.environ.get("CZDJ_HDMI_MODE") is not None and os.path.isfile(launcher):
+            argv = [sys.executable, "-B", launcher] + sys.argv[1:]   # re-apply HDMI mode too
+        else:
+            argv = [sys.executable, "-B"] + sys.argv
+        try:
+            os.execv(sys.executable, argv)
+        except OSError:
+            pass
+        return
     log.write(time.strftime("%H:%M:%S quit\n"))
+    log_drain()                                    # 0.8.65: the queued lines reach crash.log before we go
 
 
 if __name__ == "__main__":

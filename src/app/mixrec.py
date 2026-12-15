@@ -7,6 +7,11 @@ PC-test path (no djeng_start): the Python engine calls Recorder.push(bytes) with
 Neither push() nor pump() writes to disk; full chunks (default 64 KiB) go to a queue that a
 separate writer thread drains. There is no allocation or file I/O in the block-sized path
 beyond one reusable memoryview, and flush/fsync happens only when the file is closed.
+
+0.8.65: the writer thread hands the file to the card every SYNC_STEP bytes as it goes
+(os.sync_file_range, which queues writeback and never waits; os.fdatasync where that does not
+exist), so the fsync at stop has little left to write and the card is not busy for seconds
+right when the mux starts. The bytes written are unchanged.
 """
 
 import ctypes as C
@@ -21,6 +26,8 @@ __all__ = ["Recorder", "free_bytes", "usb_mounted"]
 _STOP = object()          # queue sentinel: everything before it has already been written
 _KEEP = object()          # "no chunk this wakeup" for the writer's timeout
 MIB = 1024 * 1024
+SYNC_STEP = 4 * MIB       # 0.8.65: writeback step (about 22 s of 48 kHz stereo audio)
+_PAGE = 4096
 
 
 def _wav_header(data_bytes, rate):
@@ -133,6 +140,8 @@ class Recorder:
         self._take_frames = max(1, int(take_frames))
         self._max_chunks = max(1, int(max_chunks))
         self._space_check_s = max(0.05, float(space_check_s))
+        self._sync_step = SYNC_STEP                  # 0.8.65: writeback step; 0 disables it
+        self._synced = 0                             # file bytes handed to the card so far
         self._lock = threading.Lock()
         self._queue = queue.Queue()
         self._stage = bytearray(self._chunk_bytes)    # reused forever, no per-block allocation
@@ -141,6 +150,7 @@ class Recorder:
         self._carry_n = 0
         self._py_dropped = 0                          # chunks dropped when the queue backed up
         self._written = 0                             # audio data bytes handed to the file
+        self._fed = 0                                 # 0.8.89 store: bytes fed so far, for fill_gap()
         self._active = False
         self._t0 = 0.0
         self._elapsed = 0.0
@@ -149,6 +159,8 @@ class Recorder:
         self._writer = None
         self._last_message = ""
         self._auto_stopped = False                    # writer hit the disk-space guard
+        self._stopping = False                        # 0.8.42: stop_async's finish is still running
+        self._stopper = None
         self._cbuf = (C.c_int16 * (self._take_frames * 2))()   # reused by every pump()
         self._cbuf_mv = memoryview(self._cbuf).cast("B")
         self._statbuf = (C.c_int64 * 4)()
@@ -199,13 +211,15 @@ class Recorder:
     @property
     def stopped_itself(self):
         """the writer gave up (write error, card full): stop() still has to be called"""
-        return self._auto_stopped and self._writer is not None and not self._active
+        return self._auto_stopped and self._writer is not None and not self._active and not self._stopping
 
     def start(self):
         """Create ~/djmix lazily, open a fresh WAV and start the writer thread."""
         with self._lock:
             if self._active:
                 return (False, "already recording")
+            if self._stopping:
+                return (False, "still saving the last recording")
             if self._writer is not None and self._writer.is_alive():
                 return (False, "writer still active")
             if usb_mounted(self.out_dir):
@@ -223,6 +237,8 @@ class Recorder:
             self._path = path
             self._queue = queue.Queue()       # nothing left over from a writer that stopped itself
             self._written = 0
+            self._fed = 0
+            self._synced = 0
             self._py_dropped = 0
             self._stage_n = self._carry_n = 0
             self._elapsed = 0.0
@@ -242,10 +258,41 @@ class Recorder:
 
     def stop(self):
         """Stop the C tap, drain its ring, finalize the RIFF sizes and fsync; idempotent."""
+        t = self._stopper
+        if self._stopping and t is not None and t is not threading.current_thread():
+            t.join(timeout=10)                        # 0.8.42: quitting: let stop_async's finish end
+            return (True, "saved " + os.path.basename(self._path or ""))
+        w = self._stop_begin()
+        if w is False:
+            return (False, "not recording")
+        return self._stop_finish(w)
+
+    def stop_async(self, done):
+        """0.8.42: as stop(), but the writer's finalize and fsync (100-300 ms on the card) run in a
+        thread; done(ok, msg) is called there. Returns False when not recording."""
+        w = self._stop_begin()
+        if w is False:
+            return False
+
+        def fin():
+            try:
+                r = self._stop_finish(w)
+            finally:
+                self._stopping = False
+            try:
+                done(*r)
+            except Exception:
+                pass
+        self._stopper = threading.Thread(target=fin, daemon=True, name="mixrec-stop")
+        self._stopper.start()
+        return True
+
+    def _stop_begin(self):
         with self._lock:
-            if not self._active and not self._auto_stopped:
-                return (False, "not recording")
+            if self._stopping or (not self._active and not self._auto_stopped):
+                return False
             self._active = False
+            self._stopping = True
             w = self._writer
         if self._end is not None:                     # no more pushes from the audio thread
             try:
@@ -262,6 +309,9 @@ class Recorder:
             self._queue.put_nowait(_STOP)
         except Exception:
             pass
+        return w
+
+    def _stop_finish(self, w):
         if w is not None:
             try:
                 w.join(timeout=10)
@@ -273,6 +323,7 @@ class Recorder:
             self._writer = None
             self._file = None
             self._auto_stopped = False
+            self._stopping = False
         msg = self._last_message or "saved " + os.path.basename(self._path or "")
         return (not msg.startswith(("write failed", "finalize failed")), msg)
 
@@ -304,6 +355,27 @@ class Recorder:
                 self._feed(self._cbuf_mv[:n * 4], force=True)
         except BaseException:
             return
+
+    def fill_gap(self, slack_s=0.5, min_s=0.0, max_s=4.0):
+        """0.8.89 store: after the audio output came back (PipeWire restarted), write the silence the
+        outage left, so the WAV keeps wall time and a screen video stays in step. Returns seconds added"""
+        try:
+            if not self._active or not self._t0:
+                return 0.0
+            want = int((time.perf_counter() - self._t0 - slack_s) * self.rate)
+            gap = want - self._fed // 4
+            if gap <= int(min_s * self.rate):
+                return 0.0
+            gap = min(gap, int(max_s * self.rate))    # 0.8.91: a long outage is caught up a few s per call
+            z = memoryview(bytes(self._chunk_bytes))
+            left = gap * 4
+            while left > 0:
+                k = min(left, self._chunk_bytes)
+                self._feed(z[:k], force=True)
+                left -= k
+            return gap / self.rate
+        except BaseException:
+            return 0.0
 
     def status(self):
         """(recording, elapsed_seconds, MiB_written, dropped_frames)."""
@@ -371,6 +443,7 @@ class Recorder:
         if not (force or self._active):
             return
         n = mv.nbytes
+        self._fed += n
         off = 0
         if self._carry_n:                             # finish a frame split across two blocks
             k = min(4 - self._carry_n, n)
@@ -409,6 +482,28 @@ class Recorder:
             self._active = False
             return False
 
+    def _ease_writeback(self, f):
+        """0.8.65: every SYNC_STEP bytes, ask the kernel to write out what is in the file already (writer thread).
+        sync_file_range only queues the writeback; where it is missing, fdatasync waits, but on this thread, never
+        on the UI. Only our own file, and never a byte more or less than what was written"""
+        end = 44 + self._written                     # 44: the RIFF header, rewritten when the file is closed
+        if self._sync_step <= 0 or end - self._synced < self._sync_step:
+            return
+        sfr, fds = getattr(os, "sync_file_range", None), getattr(os, "fdatasync", None)
+        if sfr is None and fds is None:              # Windows: no partial flush that does not block
+            self._synced = end
+            return
+        start = self._synced & ~(_PAGE - 1)          # page-aligned, as the call wants
+        try:
+            f.flush()                                # the kernel must hold the bytes before it writes them
+            if sfr is not None:
+                sfr(f.fileno(), start, end - start, getattr(os, "SYNC_FILE_RANGE_WRITE", 2))
+            else:
+                fds(f.fileno())
+        except (OSError, ValueError, AttributeError):
+            pass                                     # a filesystem that will not: the final fsync still writes all
+        self._synced = end
+
     def _writer_loop(self):
         f = self._file
         nxt = time.perf_counter() + self._space_check_s
@@ -422,6 +517,8 @@ class Recorder:
                     break
                 if item is not _KEEP and not self._write_chunk(f, item):
                     break
+                if item is not _KEEP:
+                    self._ease_writeback(f)          # 0.8.65: spread the card's work over the recording
                 now = time.perf_counter()
                 if now >= nxt:
                     nxt = now + self._space_check_s

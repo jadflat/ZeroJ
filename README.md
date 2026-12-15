@@ -75,7 +75,9 @@ not only ZeroJ.
 
 **Remove:**
 
-1. Take the sound settings out again (deletes the WirePlumber file and restarts the sound session):
+Before uninstalling, open Menu > Outputs > Remove sound settings (or run: cz-dj --remove-settings)
+
+1. Take the sound settings out again (deletes the WirePlumber files and restarts the sound session):
 
    ```
    cz-dj --remove-settings
@@ -224,7 +226,7 @@ and phones on 3/4; with 2, the master only.
 | USB headphones or sound card | Plug it in. It gets the cue (keys 1, 2, 3) |
 | One pair of headphones, no USB card | Headphones in the jack, menu **Headphones > Split cue**: **L cue / R master** or **L master / R cue** (each ear in mono); stays off while the master is on Bluetooth |
 | Bluetooth master, jack cue | Menu **Outputs > Audio outputs**: set **Phones** to **Line Out**. Bluetooth is heard later than the jack |
-| No Bluetooth sound | Menu **Bluetooth > Fix BT audio** (also in **Outputs**): BlueALSA off, devices unblocked, WirePlumber restarted |
+| No Bluetooth sound | Menu **Bluetooth > Fix BT audio** (also in **Outputs**): BlueALSA off, devices unblocked, WirePlumber restarted. If it asks, type `sudo systemctl stop bluealsa bluealsa-aplay` in a terminal first |
 
 The built-in speaker and the jack cannot play at the same time (a plug in the jack cuts the speaker
 off).
@@ -285,6 +287,15 @@ Menu **Performance**:
 - Do not copy files to or from the device while mixing.
 - Menu **Bluetooth > BT buffer**: a bigger value may ride out Bluetooth gaps. It takes effect after
   Bluetooth audio restarts (restart the device).
+
+## Troubleshooting
+
+- **No sound from the Bluetooth speaker:** Menu > Bluetooth > Bluetooth audio on, then Menu > Outputs > Fix BT audio. If that needs a password, ZeroJ shows the command to type in a terminal.
+- **USB drive not shown:** see [If a USB drive is refused](#if-a-usb-drive-is-refused).
+- **Crackles or gaps:** see [Gaps in the sound](#gaps-in-the-sound); Menu > Performance > Dropouts shows the last one.
+- **Where things are:** music in `~/djmusic`, recordings in `~/djmix`, logs in `~/.cache/czdj/crash.log` and `dropouts.log` (each kept under 200 KB, with one older copy).
+- **Before uninstalling:** Menu > Outputs > Remove sound settings (or `cz-dj --remove-settings`).
+- **Help on the device:** Menu > Keys > Keys help; the first page is a quick start.
 
 ## Known issues
 

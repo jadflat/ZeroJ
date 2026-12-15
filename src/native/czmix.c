@@ -4,6 +4,7 @@
  * (LOOP_COL 255,180,0; CUE_LIGHT 30,125,255; float glow colours).
  * Built as bin/czmix.dll (Windows) or bin/libczmix.so (Linux/aarch64). */
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <math.h>
 
@@ -13,7 +14,7 @@
 #define EXPORT __attribute__((visibility("default")))
 #endif
 
-EXPORT int cmix_version(void) { return 4; }   /* 4: cmix_rgba / cmix_mask, the panel's numpy canvas (0.7.8) */
+EXPORT int cmix_version(void) { return 9; }   /* 9: cmix_rtg_xcpu_install (0.8.89 store); 8: cmix_rtg_alive (0.8.89 store); 7: cmix_rtg_* real-time guard for the UI thread (0.8.88); 6: cmix_wave_x2 playhead column (0.8.84); 5: cmix_bake_sel (w73c); 4: cmix_rgba / cmix_mask, the panel's numpy canvas (0.7.8) */
 
 static inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -134,13 +135,15 @@ EXPORT void cmix_wave(uint8_t *fr, int W, int H, int y0, int wh,
             int bar = (kk % 4 == 0);
             uint8_t cr = bar ? 255 : 210, cg = bar ? 60 : 210, cb = bar ? 60 : 220;
             int ln = bar ? 5 : 3;
+            for (int xx = x; xx < (bar ? x + 2 : x + 1) && xx < W; xx++) {   /* 0.8.74: bar lines 2 px */
             if (bar)
                 for (int y = 0; y < wh; y++) {
-                    uint8_t *p = fr + ((size_t)(y0 + y) * W + x) * 3;
+                    uint8_t *p = fr + ((size_t)(y0 + y) * W + xx) * 3;
                     p[0] = (uint8_t)(p[0] * 0.5f + 60); p[1] = (uint8_t)(p[1] * 0.5f + 60); p[2] = (uint8_t)(p[2] * 0.5f + 60);
                 }
-            for (int y = 0; y < ln && y < wh; y++) { uint8_t *p = fr + ((size_t)(y0+y)*W+x)*3; p[0]=cr;p[1]=cg;p[2]=cb; }
-            for (int y = wh-ln; y < wh; y++) { uint8_t *p = fr + ((size_t)(y0+y)*W+x)*3; p[0]=cr;p[1]=cg;p[2]=cb; }
+            for (int y = 0; y < ln && y < wh; y++) { uint8_t *p = fr + ((size_t)(y0+y)*W+xx)*3; p[0]=cr;p[1]=cg;p[2]=cb; }
+            for (int y = wh-ln; y < wh; y++) { uint8_t *p = fr + ((size_t)(y0+y)*W+xx)*3; p[0]=cr;p[1]=cg;p[2]=cb; }
+            }
         }
     }
     if (lb > la)                                  /* the loop's solid edges */
@@ -302,11 +305,12 @@ static inline void rgb3(uint8_t *p, int r, int g, int b) { p[0] = (uint8_t)r; p[
 
 /* App.wave for the strip [x0, x0 + w) of a W-wide frame. bg: wh rows of W px. arr: n x 4 (the zoom's
    columns); c0: the column at the strip's left edge. wl, wm, wt: wh x 3. glow: the playhead's strength. */
-EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh,
+/* 0.8.84: cmix_wave_x2 takes the playhead column cx (Display > Playhead); cmix_wave_x is the middle */
+EXPORT void cmix_wave_x2(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh,
                         const uint8_t *bg, const uint8_t *arr, int n, int c0,
                         const uint8_t *wl, const uint8_t *wm, const uint8_t *wt,
                         int la, int lb, int k0, int k1, double spb, double grid0, int pps,
-                        int cue_x, double glow) {
+                        int cue_x, double glow, int cx) {
     static const uint8_t cue_col[3] = {30, 125, 255};
     static const double wts[8] = {0.35, 0.7, 1.0, 1.0, 1.0, 1.0, 0.7, 0.35};
     double tl[1024], tm[1024], th[1024];
@@ -319,7 +323,7 @@ EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh
         tm[x] = in ? arr[(size_t)i * 4 + 2] * km : 0.0;
         th[x] = in ? arr[(size_t)i * 4 + 3] * kh : 0.0;
     }
-    int cx = w / 2;
+    if (cx < 4 || cx > w - 5) cx = w / 2;
     for (int y = 0; y < wh; y++) {
         uint8_t *row = PX(0, y);
         const uint8_t *cl = wl + y * 3, *cm = wm + y * 3, *ct = wt + y * 3;
@@ -351,13 +355,15 @@ EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh
             if (x < 0 || x >= w) continue;
             int bar = (kk % 4) == 0, ln = bar ? 5 : 3;
             int cr = bar ? 255 : 210, cg = bar ? 60 : 210, cb = bar ? 60 : 220;
+            for (int xx = x; xx < (bar ? x + 2 : x + 1) && xx < w; xx++) {   /* 0.8.74: bar lines 2 px */
             if (bar)
                 for (int y = 0; y < wh; y++) {
-                    uint8_t *p = PX(x, y);
+                    uint8_t *p = PX(xx, y);
                     for (int k = 0; k < 3; k++) p[k] = (uint8_t)(p[k] * 0.5 + 60);
                 }
-            for (int y = 0; y < ln; y++) rgb3(PX(x, y), cr, cg, cb);
-            for (int y = wh - ln; y < wh; y++) rgb3(PX(x, y), cr, cg, cb);
+            for (int y = 0; y < ln; y++) rgb3(PX(xx, y), cr, cg, cb);
+            for (int y = wh - ln; y < wh; y++) rgb3(PX(xx, y), cr, cg, cb);
+            }
         }
     if (lb > la)                                  /* the loop's solid edges */
         for (int x = la; x < lb; x++)
@@ -381,6 +387,15 @@ EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh
     memset(PX(cx - 4, wh - 1), 255, 24);
     memset(PX(cx - 3, wh - 2), 255, 18);
 }
+
+EXPORT void cmix_wave_x(uint8_t *fr, int W, int H, int x0, int w, int y0, int wh,
+                        const uint8_t *bg, const uint8_t *arr, int n, int c0,
+                        const uint8_t *wl, const uint8_t *wm, const uint8_t *wt,
+                        int la, int lb, int k0, int k1, double spb, double grid0, int pps,
+                        int cue_x, double glow) {
+    cmix_wave_x2(fr, W, H, x0, w, y0, wh, bg, arr, n, c0, wl, wm, wt, la, lb, k0, k1, spb, grid0, pps,
+                 cue_x, glow, w / 2);
+}
 #undef PX
 
 /* App.overview for the strip [x0, x0 + w); img, dim: 8 x w x 3. pos: 0..w; [la, lb): the loop. */
@@ -403,6 +418,33 @@ EXPORT void cmix_ovx(uint8_t *fr, int W, int H, int x0, int w, int y0, const uin
     }
 }
 
+/* 0.8.48: _bake's scan: the first of n boxes (x0, y0, x1, y1 int32, end exclusive) that meets
+   (bx0, by0)-(bx1, by1), or -1 (a Python loop over ~100 boxes cost ~70 us a shape on the board) */
+EXPORT int cmix_hit(const int32_t *b, int n, int bx0, int by0, int bx1, int by1) {
+    for (int i = 0; i < n; i++, b += 4)
+        if (b[1] < by1 && by0 < b[3] && b[0] < bx1 && bx0 < b[2]) return i;
+    return -1;
+}
+
+/* w73c (CZDJ_C_BAKESEL): _bake's full selection, the scan after cmix_hit said yes: newest first, an
+   overlay is taken when it meets (bx0, by0)-(bx1, by1) or, once one is taken, meets a taken box.
+   out (capacity n) receives the indices in that order; returns how many. */
+EXPORT int cmix_bake_sel(const int32_t *b, int n, int bx0, int by0, int bx1, int by1, int32_t *out) {
+    int cnt = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        const int32_t *q = b + 4 * i;
+        if (q[1] < by1 && by0 < q[3] && q[0] < bx1 && bx0 < q[2]) {
+            out[cnt++] = i;
+        } else if (cnt) {
+            for (int k = 0; k < cnt; k++) {
+                const int32_t *h = b + 4 * out[k];
+                if (q[1] < h[3] && h[1] < q[3] && q[0] < h[2] && h[0] < q[2]) { out[cnt++] = i; break; }
+            }
+        }
+    }
+    return cnt;
+}
+
 /* One dirty box of the finished frame: dst[box] = src[box] (both W px wide), then the n low-res overlays
    clipped to the box, blended as PIL's paste does ((x * (255 - a) + c * a) / 255, rounded).
    kind 1: p = w x h mask with the colour r g b; kind 4: p = w x h RGBA, its own mask. */
@@ -410,32 +452,54 @@ typedef struct { int32_t kind, x, y, w, h, r, g, b; uint64_t p; } cmix_ov;
 
 EXPORT void cmix_box(uint8_t *dst, const uint8_t *src, int W, int x0, int y0, int x1, int y1,
                      const uint8_t *rows, int n) {
-    for (int y = y0; y < y1; y++) {
-        size_t o = ((size_t)y * W + x0) * 3;
-        memcpy(dst + o, src + o, (size_t)(x1 - x0) * 3);
+    int bw = x1 - x0, bh = y1 - y0;
+    if (bw > 0 && bh > 0) {
+        if (x0 == 0 && bw == W) {   /* full-width box: one contiguous copy */
+            memcpy(dst + (size_t)y0 * W * 3, src + (size_t)y0 * W * 3, (size_t)bh * bw * 3);
+        } else {
+            size_t row = (size_t)bw * 3, stride = (size_t)W * 3;
+            uint8_t *d = dst + ((size_t)y0 * W + x0) * 3;
+            const uint8_t *s = src + ((size_t)y0 * W + x0) * 3;
+            for (int y = 0; y < bh; y++) { memcpy(d, s, row); d += stride; s += stride; }
+        }
     }
     for (int k = 0; k < n; k++) {
         cmix_ov v;
         memcpy(&v, rows + (size_t)k * sizeof v, sizeof v);
-        const uint8_t *m = (const uint8_t *)(uintptr_t)v.p;
         int i0 = v.x < x0 ? x0 - v.x : 0, i1 = v.x + v.w > x1 ? x1 - v.x : v.w;
         int j0 = v.y < y0 ? y0 - v.y : 0, j1 = v.y + v.h > y1 ? y1 - v.y : v.h;
-        if (i0 >= i1) continue;
-        for (int j = j0; j < j1; j++) {
-            uint8_t *d = dst + ((size_t)(v.y + j) * W + v.x + i0) * 3;
-            if (v.kind == 1) {
-                const uint8_t *s = m + (size_t)j * v.w + i0;
-                for (int i = i0; i < i1; i++, s++, d += 3) {
+        if (i0 >= i1 || j0 >= j1) continue;
+        const uint8_t *m = (const uint8_t *)(uintptr_t)v.p;
+        int cnt = i1 - i0;
+        size_t dstride = (size_t)W * 3;
+        uint8_t *drow = dst + ((size_t)(v.y + j0) * W + v.x + i0) * 3;
+        if (v.kind == 1) {
+            /* mix255(d, c, 255) == c (all byte c, any d), so opaque pixels are a plain
+               store of the colour pre-mixed once (exact for any int colour too). */
+            uint8_t cr = mix255(0, v.r, 255), cg = mix255(0, v.g, 255), cb = mix255(0, v.b, 255);
+            const uint8_t *srow = m + (size_t)j0 * v.w + i0;
+            size_t sstride = (size_t)v.w;
+            for (int j = j0; j < j1; j++, drow += dstride, srow += sstride) {
+                const uint8_t *s = srow; uint8_t *d = drow;
+                const uint8_t *se = s + cnt;
+                for (; s < se; s++, d += 3) {
                     int a = *s;
                     if (!a) continue;
-                    d[0] = mix255(d[0], v.r, a); d[1] = mix255(d[1], v.g, a); d[2] = mix255(d[2], v.b, a);
+                    if (a == 255) { d[0] = cr; d[1] = cg; d[2] = cb; }
+                    else { d[0] = mix255(d[0], v.r, a); d[1] = mix255(d[1], v.g, a); d[2] = mix255(d[2], v.b, a); }
                 }
-            } else {
-                const uint8_t *s = m + ((size_t)j * v.w + i0) * 4;
-                for (int i = i0; i < i1; i++, s += 4, d += 3) {
+            }
+        } else {
+            const uint8_t *srow = m + ((size_t)j0 * v.w + i0) * 4;
+            size_t sstride = (size_t)v.w * 4;
+            for (int j = j0; j < j1; j++, drow += dstride, srow += sstride) {
+                const uint8_t *s = srow; uint8_t *d = drow;
+                const uint8_t *se = s + (size_t)cnt * 4;
+                for (; s < se; s += 4, d += 3) {
                     int a = s[3];
                     if (!a) continue;
-                    d[0] = mix255(d[0], s[0], a); d[1] = mix255(d[1], s[1], a); d[2] = mix255(d[2], s[2], a);
+                    if (a == 255) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; }
+                    else { d[0] = mix255(d[0], s[0], a); d[1] = mix255(d[1], s[1], a); d[2] = mix255(d[2], s[2], a); }
                 }
             }
         }
@@ -535,3 +599,111 @@ EXPORT void cmix_mask(uint8_t *fr, int W, int H, int x0, int y0,
         }
     }
 }
+
+/* 0.8.88 real-time guard. The drawing thread runs SCHED_RR through rtkit; rtkit sets RLIMIT_RTTIME (200 ms
+ * without a blocking call kills the app). This watchdog thread, at normal priority on another core, reads the
+ * drawing thread's on-CPU time every 10 ms; when the thread has used more than lim_ms of CPU since its last
+ * frame (cmix_rtg_hb changed), it is put back to SCHED_OTHER (its nice value is kept) long before the limit.
+ * The app re-arms it later. Linux only; elsewhere every call is a no-op. */
+EXPORT volatile uint32_t cmix_rtg_hb;          /* the app bumps it once a frame */
+EXPORT volatile int32_t cmix_rtg_armed;        /* 1: the thread is (meant to be) real-time */
+EXPORT volatile int32_t cmix_rtg_demotes;      /* how many times the guard stepped in */
+EXPORT volatile uint32_t cmix_rtg_alive;       /* 0.8.89 store: bumped every guard poll */
+EXPORT volatile int32_t cmix_rtg_xcpu;         /* 0.8.89 store: SIGXCPU catches (the soft RLIMIT_RTTIME) */
+EXPORT volatile int32_t cmix_rtg_xcpu_tid;     /* the thread the last one caught */
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <time.h>
+#ifndef SCHED_RESET_ON_FORK
+#define RTG_RESET_ON_FORK 0x40000000
+#else
+#define RTG_RESET_ON_FORK SCHED_RESET_ON_FORK
+#endif
+static int rtg_tid, rtg_fd = -1, rtg_lim_us = 80000, rtg_run;
+static uint64_t rtg_cpu(void) {
+    char b[96];
+    ssize_t n = pread(rtg_fd, b, sizeof b - 1, 0);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    return strtoull(b, NULL, 10);          /* schedstat: on-CPU ns first */
+}
+static void *rtg_loop(void *a) {
+    (void)a;
+    uint32_t hb = cmix_rtg_hb;
+    uint64_t c0 = rtg_cpu();
+    int was = 0;
+    struct timespec ts = {0, 10 * 1000 * 1000};
+    while (rtg_run) {
+        nanosleep(&ts, NULL);
+        cmix_rtg_alive++;                        /* 0.8.89 store: the app checks this once a second */
+        uint32_t h = cmix_rtg_hb;
+        uint64_t c = rtg_cpu();
+        int a = cmix_rtg_armed;
+        if (h != hb || (a && !was)) { hb = h; c0 = c; was = a; continue; }   /* count only from a frame or the arming */
+        was = a;
+        if (a && c > c0 && (c - c0) / 1000 > (uint64_t)rtg_lim_us) {
+            struct sched_param sp = {0};
+            /* rtkit sets SCHED_RESET_ON_FORK, which an unprivileged thread may not clear: keep it */
+            if (sched_setscheduler(rtg_tid, SCHED_OTHER | RTG_RESET_ON_FORK, &sp) == 0) {
+                cmix_rtg_armed = 0;
+                __atomic_fetch_add(&cmix_rtg_demotes, 1, __ATOMIC_RELAXED);
+                was = 0; c0 = c;
+            }
+        }
+    }
+    return NULL;
+}
+/* 0.8.89 store: last line of defence. With a soft RLIMIT_RTTIME below the hard one, the kernel sends SIGXCPU
+ * once at the soft limit, from the tick of the real-time thread that ran too long without blocking (it is the
+ * one that takes the signal). The handler drops that thread to normal priority, so the hard limit's SIGKILL
+ * never comes. Only async-signal-safe calls. Returns 1 when installed. */
+#include <signal.h>
+#include <errno.h>
+#include <sys/syscall.h>
+static void rtg_xcpu(int sig) {
+    (void)sig;
+    int e = errno;                               /* 0.8.91: the interrupted code's errno survives */
+    struct sched_param sp = {0};
+    int tid = (int)syscall(SYS_gettid);
+    if (sched_setscheduler(tid, SCHED_OTHER | RTG_RESET_ON_FORK, &sp) == 0 && tid == rtg_tid) {
+        cmix_rtg_armed = 0;
+        __atomic_fetch_add(&cmix_rtg_demotes, 1, __ATOMIC_RELAXED);   /* 0.8.91: counts as a demote, so the UI backs off re-promoting */
+    }
+    cmix_rtg_xcpu_tid = tid;
+    __atomic_fetch_add(&cmix_rtg_xcpu, 1, __ATOMIC_RELAXED);
+    errno = e;
+}
+EXPORT int cmix_rtg_xcpu_install(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = rtg_xcpu;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    return sigaction(SIGXCPU, &sa, NULL) == 0;
+}
+EXPORT int cmix_rtg_start(int tid, int lim_us) {
+    if (rtg_run) return 1;
+    char p[64];
+    snprintf(p, sizeof p, "/proc/self/task/%d/schedstat", tid);
+    rtg_fd = open(p, O_RDONLY);
+    if (rtg_fd < 0) return 0;
+    rtg_tid = tid;
+    if (lim_us > 10000 && lim_us < 180000) rtg_lim_us = lim_us;
+    rtg_run = 1;
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setinheritsched(&at, PTHREAD_EXPLICIT_SCHED);   /* never real-time itself */
+    pthread_attr_setschedpolicy(&at, SCHED_OTHER);
+    if (pthread_create(&t, &at, rtg_loop, NULL)) { rtg_run = 0; close(rtg_fd); rtg_fd = -1; return 0; }
+    pthread_detach(t);
+    return 1;
+}
+#else
+EXPORT int cmix_rtg_start(int tid, int lim_us) { (void)tid; (void)lim_us; return 0; }
+EXPORT int cmix_rtg_xcpu_install(void) { return 0; }
+#endif

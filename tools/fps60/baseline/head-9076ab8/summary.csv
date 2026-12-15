@@ -1,0 +1,13 @@
+run,hires,view,inline,frame_ms,show_ms,fps_busy,fps_late,cpu_pct,scroll_ms,jog_ms,panel_ms,audio_late,pass,problems
+native-async-v0-busy,1,0,0,0.4,0.3,63.3,38,21,,,,0,PASS,
+native-async-v0-mix,1,0,0,1.7,0.3,62.5,33,19,,,,0,PASS,
+native-async-v1-busy,1,1,0,1.5,0.0,62.9,48,21,,,,0,PASS,
+native-async-v1-mix,1,1,0,2.5,0.1,62.0,43,26,,,,0,PASS,
+native-inline-v0-busy,1,0,1,3.4,3.4,63.0,71,19,,,,0,PASS,
+native-inline-v0-mix,1,0,1,3.0,2.8,61.3,78,19,,,,0,PASS,
+native-inline-v1-busy,1,1,1,7.2,6.8,63.0,122,25,,,,0,PASS,
+native-inline-v1-mix,1,1,1,5.6,3.5,60.9,94,28,,,,0,PASS,
+panel-v0-busy,0,0,1,0.5,0.0,63.9,35,10,,,,0,PASS,
+panel-v0-mix,0,0,1,1.8,0.0,64.3,33,12,,,,0,PASS,
+panel-v1-busy,0,1,1,0.0,0.0,63.9,34,10,,,,0,PASS,
+panel-v1-mix,0,1,1,2.4,0.0,63.9,34,10,,,,0,PASS,

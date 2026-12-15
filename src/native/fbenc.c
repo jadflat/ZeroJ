@@ -7,17 +7,22 @@
    Why half size: every other framebuffer row is read and pixel pairs averaged (the framebuffer is uncached:
    ~30 ms to read a whole 1920x1080 frame, ~15 ms for half the rows), and at 960x540 the encoder takes ~5 MB
    of CMA instead of ~18 MB (that grab stalled PipeWire when a recording started mid-play).
-   Frames are paced on CLOCK_MONOTONIC at exactly fps; when late, the last picture is sent again, so frame n
+   Frames are paced on CLOCK_MONOTONIC at exactly fps; when late, the next one is grabbed at once, so frame n
    is at t0 + n / fps. stdout: "t0=<epoch s>" once the first frame is taken, then ffmpeg-style
    "out_time_us=<epoch us>" lines (the app's -progress reader), and at the end "frames=<n> secs=<s>": when the
    encoder drops pictures (25 fps under a playing set kept ~21.9), the mux uses encoded pictures / s so it keeps
-   time. Ends on SIGINT/SIGTERM: drains the encoder. */
+   time. Ends on SIGINT/SIGTERM: drains the encoder.
+   0.8.63: the halving is NEON, eight pixels a load, and reads the framebuffer once, straight into the vectors.
+   CZDJ_ENC_CPU=<n>: pin the grabber (and so its encoder work) to core n; unset: no syscall.
+   CZDJ_ENC_IDLE=1: run the grabber at SCHED_IDLE, so a deck wins every wakeup; unset: as before. */
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +32,8 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "enc_half.h"
 
 #define NOUT 2
 #define NCAP 4
@@ -42,11 +49,6 @@ static int xioctl(int fd, unsigned long req, void *arg)
     int r;
     do r = ioctl(fd, req, arg); while (r < 0 && errno == EINTR);
     return r;
-}
-
-static inline uint16_t avg2(uint16_t a, uint16_t b)
-{
-    return (uint16_t)(((a & 0xf7de) >> 1) + ((b & 0xf7de) >> 1) + (a & b & 0x0821));
 }
 
 /* the bcm2835 H.264 encoder's node: found by its card name, /dev/video11 on stock images */
@@ -95,6 +97,7 @@ static int drain_cap(void)
         struct v4l2_plane pl = {0};
         struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, .memory = V4L2_MEMORY_MMAP, .m.planes = &pl, .length = 1 };
         if (xioctl(enc, VIDIOC_DQBUF, &b)) return errno == EAGAIN ? 0 : (errno == EPIPE ? 1 : -1);
+        if (b.index >= NCAP) return -1;                  /* 0.8.92: never past cmap */
         if (pl.bytesused > pl.data_offset)
             fwrite((uint8_t *)cmap[b.index].p + pl.data_offset, 1, pl.bytesused - pl.data_offset, out);
         if (b.flags & V4L2_BUF_FLAG_LAST) return 1;
@@ -102,9 +105,35 @@ static int drain_cap(void)
     }
 }
 
+/* the rest of the box has to share these four cores with two decks: CZDJ_ENC_CPU=<n> keeps the grabber (and the
+   encoder work it asks for) on one core, CZDJ_ENC_IDLE=1 puts it at SCHED_IDLE so any deck preempts it. Both off
+   by default: no syscall, exactly the scheduling this had before. A failed call (RLIMIT_RTPRIO 0, a core the
+   cpuset does not have) is left alone: the grabber then runs as it always did. */
+static void tune_thread(void)
+{
+#ifdef __linux__
+    const char *cpu = getenv("CZDJ_ENC_CPU");
+    if (cpu && *cpu) {
+        int n = atoi(cpu);
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (n >= 0 && n < CPU_SETSIZE) {
+            CPU_SET(n, &set);
+            (void)sched_setaffinity(0, sizeof set, &set);
+        }
+    }
+    const char *idle = getenv("CZDJ_ENC_IDLE");
+    if (idle && atoi(idle) > 0) {
+        struct sched_param sp = { 0 };
+        (void)sched_setscheduler(0, SCHED_IDLE, &sp);
+    }
+#endif
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) { fprintf(stderr, "usage: fbenc /dev/fbN fps out.h264 [bps]\n"); return 2; }
+    tune_thread();
     double fps = atof(argv[2]);
     int bps = argc > 4 ? atoi(argv[4]) : 2000000, ifps = (int)(fps + 0.5);
     int fbfd = open(argv[1], O_RDONLY);
@@ -142,6 +171,8 @@ int main(int argc, char **argv)
     if (xioctl(enc, VIDIOC_REQBUFS, &ro) || xioctl(enc, VIDIOC_REQBUFS, &rc) || ro.count < 1 || rc.count < 1) {
         perror("fbenc: buffers"); return 1;
     }
+    if (ro.count > NOUT) ro.count = NOUT;                /* 0.8.92: the driver may grant more; use only ours */
+    if (rc.count > NCAP) rc.count = NCAP;
     for (uint32_t i = 0; i < ro.count + rc.count; i++) {
         int o = i < ro.count;
         struct v4l2_plane pl = {0};
@@ -159,12 +190,12 @@ int main(int argc, char **argv)
     int t1 = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, t2 = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     if (xioctl(enc, VIDIOC_STREAMON, &t1) || xioctl(enc, VIDIOC_STREAMON, &t2)) { perror("fbenc: streamon"); return 1; }
 
-    uint16_t *pic = malloc((size_t)w * h * 2), *row = malloc((size_t)w * 4);
-    if (!pic || !row) return 1;
+    uint16_t *pic = malloc((size_t)w * h * 2);
+    if (!pic) return 1;
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
     int fresh[NOUT], nfree = (int)ro.count;
     for (int i = 0; i < nfree; i++) fresh[i] = i;
-    double t0 = mono(), last = -1e9, w0 = 0, said = -1;
+    double t0 = mono(), w0 = 0, said = -1;
     long n;
     for (n = 0; !stop; n++) {
         double due = t0 + n / fps;
@@ -176,19 +207,14 @@ int main(int argc, char **argv)
             if (drain_cap() < 0) { perror("fbenc: dequeue"); stop = 1; }
         }
         if (stop) break;
-        if (due > last + 0.5 / fps) {                    /* on time: a fresh picture; late: the last one again */
-            for (int y = 0; y < h; y++) {
-                memcpy(row, fb + (size_t)(2 * y) * stride, (size_t)w * 4);
-                uint16_t *o = pic + (size_t)y * w;
-                for (int x = 0; x < w; x++) o[x] = avg2(row[2 * x], row[2 * x + 1]);
-            }
-            last = due;
-            if (n == 0) { w0 = wall(); printf("t0=%.6f\n", w0); fflush(stdout); }
-        }
+        /* 0.8.92: always a fresh picture. Repeating one when late by the clock was tried and measured on the
+           board: 2 in 3 frames repeated, a choppier video, while fresh grabs keep video and audio the same length */
+        grab_half(fb, (size_t)stride, w, h, pic);         /* the framebuffer once, halved eight pixels at a time */
+        if (n == 0) { w0 = wall(); printf("t0=%.6f\n", w0); fflush(stdout); }
         while (!nfree && !stop) {                        /* both input buffers are with the encoder */
             struct v4l2_plane pl = {0};
             struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, .memory = V4L2_MEMORY_MMAP, .m.planes = &pl, .length = 1 };
-            if (!xioctl(enc, VIDIOC_DQBUF, &b)) { fresh[nfree++] = (int)b.index; break; }
+            if (!xioctl(enc, VIDIOC_DQBUF, &b)) { if (b.index < ro.count) fresh[nfree++] = (int)b.index; break; }
             if (errno != EAGAIN) { perror("fbenc: input dequeue"); stop = 1; break; }
             struct pollfd p = { enc, POLLIN | POLLOUT, 0 };
             poll(&p, 1, 50);

@@ -246,7 +246,7 @@ def _entries(objs):
         out.append(dict(mac=mac, name=str(p.get("Alias") or p.get("Name") or mac), paired=paired,
                         connected=bool(p.get("Connected")), trusted=bool(p.get("Trusted")),
                         blocked=bool(p.get("Blocked")), new=not paired, audio=_is_audio(p),
-                        seen="RSSI" in p, path=path, adapter=str(p.get("Adapter") or path.rsplit("/", 1)[0])))
+                        seen="RSSI" in p, named=bool(p.get("Name")), path=path, adapter=str(p.get("Adapter") or path.rsplit("/", 1)[0])))
     return out
 
 
@@ -468,7 +468,7 @@ def scan(secs=8):
     paths = {x["path"] for x in live}
     found = {}
     for d in _entries(objs):
-        if d["adapter"] in paths and d["seen"]:
+        if d["adapter"] in paths and d["seen"] and (d["named"] or d["paired"]):   # 0.8.74: no address-only names
             if d["mac"] not in found or found[d["mac"]].replace("-", ":").upper() == d["mac"]:
                 found[d["mac"]] = d["name"]
     if not found and "Failed to start discovery" in s.text:

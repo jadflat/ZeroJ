@@ -1,5 +1,238 @@
 # Changelog
 
+## 0.8.92
+
+- Code review fixes: the SIGXCPU limit is set back even when the guard is gone; the audio thread goes back to
+  real-time after a catch; counters are atomic.
+- Remove sound settings says it is working, blocks play while sound restarts, then routes outputs again.
+- `cz-dj --remove-settings` refuses while ZeroJ runs; a quick relaunch no longer says "already running".
+- Video: encoder buffers bounded.
+- NAS: passwords keep leading spaces; line breaks are dropped from saved logins.
+- Update check: off means off, a notice is only marked seen once shown, the list is read gently and stops if a
+  deck starts.
+- Build: every bundled program is checked as aarch64; a stale duplicate sound config is gone.
+
+## 0.8.91
+
+- Last tracks come back on the right deck when deck A was empty.
+- The SIGXCPU catcher re-arms its limit after each catch, saves errno, and counts as a demote.
+- Remove sound settings refuses while playing, recording or busy, and no longer blocks the screen.
+- Update check: never reads another app's version; new switch Performance > Update check.
+- Recording: a long audio outage is filled with silence a few seconds at a time.
+
+## 0.8.90
+
+- Keys help opens on a new Quick start page (the empty library says where to find it); the README has a Troubleshooting section.
+- Once a day, with no deck playing, ZeroJ looks in the AppStore's public app list and says once when a newer ZeroJ is there. It never downloads or installs anything (CZDJ_UPDCHECK=0 turns it off).
+- An empty music file is refused at once instead of waiting for the analyser, which no longer leaves an empty file in the cache.
+- crash.log is kept under 200 KB with one older copy, like dropouts.log.
+
+## 0.8.89
+
+- Menu > Outputs > Remove sound settings undoes ZeroJ's sound settings (do this before uninstalling; `cz-dj --remove-settings` does the same).
+- Fix BT audio never asks for a password: when it needs admin rights it shows the command to type in a terminal.
+- A damaged settings file is kept as czdj.json.bad and the app starts fresh with a pop up; every saved setting is checked, so an old or hand-edited file can't stop the app.
+- The screen thread only goes real-time while its watchdog is running, and goes back to normal priority on quit (CZDJ_UISTALL=<ms> is a test switch that stalls it once).
+
+## 0.8.88
+
+- The screen thread asks for real-time priority (through rtkit, like the audio thread), so recording and saving stay at about 60 fps. A watchdog in libczmix puts it back to normal priority if a frame ever runs past 80 ms, so the app can't be stopped by the system's real-time limit (CZDJ_UIRTK, 0 turns it off).
+
+## 0.8.87
+
+- Preparing a loaded track hands the CPU back to the screen more often (shorter steps), so the screen stays smoother while a deck loads (CZDJ_PREPZW, CZDJ_PREPOV; 0 turns each off).
+
+## 0.8.86
+
+- Loading a track and changing folder in the library no longer hold up the screen: the file work runs in the background (CZDJ_LOADBG, CZDJ_LISTBG; 0 turns each off).
+
+## 0.8.85
+
+- Display > Playhead help: "Below 50% moves left, above moves right".
+
+## 0.8.84
+
+- Display > Playhead: move the playhead marker anywhere from 10% to 90% across the lanes (both decks); it is saved. Default: middle.
+- Saved between runs: crossfader position, the network folder (no longer lost after the Recordings view) and the library row.
+- Pop ups: shorter wording, no jargon, fewer value pop ups while changing a setting. Zoom shows as "Zoom n/N".
+
+## 0.8.83
+
+- HDMI: the playhead marker is drawn with each row of the lanes, so it no longer blinks out while recording.
+- Quitting while a video saves: the save now finishes after the app closes (it used to stop half-way). A save a quit cut short before is finished at the next start.
+
+## 0.8.82
+
+- HDMI: a late frame of the moving lanes waits for the next screen refresh instead of drawing mid-refresh (the flicker while recording).
+- Library, menus and help: 60 fps while a key is used (was 25), so scrolling answers at once.
+
+## 0.8.81
+
+- Bluetooth > Internal BT / USB BT: a radio turned off with z/c stays off, also after a restart, until it is turned on or used again.
+
+## 0.8.80
+
+- Pop ups: refusals and warnings always show; each stays up long enough to read; texts shortened to fit the mix screen; one "Saved" format; plain error messages.
+- New users get record, library and Bluetooth pop ups on.
+- Menus: a help line for every item; footers, dialogs and help pages use the same words and keys.
+- HDMI mode and buffer changes offer "Restart now?" (not while playing or recording).
+- Loading onto a deck while recording asks for a second press; backspace works as back everywhere; lists wrap the same way.
+
+## 0.8.79
+
+- Less work per frame (fewer garbage collections while decks move, overlays and prep reused when unchanged): about 0.7 ms less CPU a frame and fewer slow frames. The screen looks the same.
+
+## 0.8.78
+
+- Video recordings are now 30 fps (were 10). The Video fps setting from 0.8.77 is gone.
+
+## 0.8.77
+
+- New setting Recording > Video fps: 10 (default) or 30. At 30 the recorded video is smoother; the app may drop a few frames while recording.
+
+## 0.8.76
+
+- More of each frame's work moves into C (deck motion, the panel clock, control and prep trims): about 1 fps more and steadier frames with two decks playing. The screen looks the same.
+
+## 0.8.75
+
+- The Saving percentage follows the real save, rising evenly to 100, instead of racing to 89% and sitting there.
+
+## 0.8.74
+
+- Bar lines on the waveform lanes are 2 px wide, so they flicker less on the built-in screen while recording.
+- The Bluetooth scan lists only devices that give a name, not nameless ones shown as their address.
+
+## 0.8.73
+
+- Smoother screen on the mix screen: parts of the deck view that have not changed are reused instead of drawn again.
+- Saving shows its progress, and then "Saved", as pop ups (Pop up types > record), not a banner and a dialog. Rename a mix from the recordings list (n).
+
+## 0.8.72
+
+- Saving a recording no longer needs ffmpeg; a small built-in helper writes the file.
+- Warnings, errors and "press again" prompts have their own pop up switch.
+
+## 0.8.66
+
+- The built-in screen's frame is packed and sent by its own thread, not the drawing thread.
+- The LOOP and SYNC buttons are drawn once per state and reused.
+
+## 0.8.65
+
+- Recording a mix writes to the card as it goes, so stopping a recording no longer has seconds of writing to catch up on.
+- Log lines are written by a background thread, not the screen's thread.
+- Test switches for frame timing: lock frames to the display's refresh (CZDJ_VLOCK), keep garbage collection out of frames (CZDJ_GC=freeze), slow-frame stats (CZDJ_STATS=1).
+
+## 0.8.64
+
+- Cheaper jog wheels: the glow ring is kept between frames and only the parts that change are repainted.
+- The mix screen's header and still waveform lanes are drawn only when they change.
+- Lighter video recording: the screen grab reads the picture once and halves it with vector instructions.
+
+## 0.8.63
+
+- Less work for each frame of the mix screen: drawing hits, argument buffers, meter strips and screen boxes are reused, not rebuilt.
+- Each deck's position, beat and loop are read once a frame instead of many times.
+
+## 0.8.62
+
+- Lighter waveform thread: the scrolling waveform is drawn once and moved, not redrawn every frame, and a stopped deck's waveform costs nothing.
+- Cheaper jog wheels and deck text: the cue dot, the row compare and unchanged titles, times and pads take less work each frame.
+- The audio check (pw-top) runs once a minute, and only while a deck plays.
+
+## 0.8.61
+
+- Smoother screen: the beat-light thread sleeps until the next beat edge instead of waking 100 times a second (about +1.5 fps while playing).
+- The drawing index keeps up after a bake instead of being rebuilt (and a float box can no longer misalign it).
+
+## 0.8.59
+
+- Going back up from a short loop (1/2 to 1 beat) lands on the whole beat, in time: 1 to 1/2 and back no longer creeps off the beat.
+- SYNC no longer pulls a looping deck off the beat: it follows where the track would be, not the loop's jumps.
+
+## 0.8.58
+
+- Short loops no longer slip late when you change their size (1 to 1/2, 1/4 ...) or switch them off: back and forth stays on the beat.
+
+## 0.8.57
+
+- Loops shorter than a beat: the LOOP frame flashes on each pass and fades, instead of tracing.
+
+## 0.8.56
+
+- Loops shorter than a beat: the LOOP frame makes one lap a beat, in step with the loop.
+
+## 0.8.55
+
+- The LOOP frame no longer sits empty at the start of each lap: it follows the loop as heard, the whole way round.
+
+## 0.8.54
+
+- The LOOP frame makes one full lap per loop pass, short loops too.
+
+## 0.8.53
+
+- Beat lights: Fill is the default.
+- The LOOP frame on short loops stays locked to the audio: each trip starts on a loop start.
+
+## 0.8.52
+
+- Beat lights patterns: Bounce, Downbeat, Fill, Pulse, Bars, Phrase, Decks (sync check), Status (loop/recording), or Off.
+
+## 0.8.51
+
+- Bars start at the cue: the bar lines, jog ring and beat lights count beat 1 from the cue point (set a cue on a "1" to move the bar).
+
+## 0.8.50
+
+- Beat lights: the Sym, Shift and Fn key lights follow the beat of the deck you hear (Settings > Display > Beat lights).
+
+## 0.8.49
+
+- Smoother mix screen with a dialog open (the MIX SAVED box): about 51 fps, was 26-39.
+
+## 0.8.48
+
+- Smoother mix screen: about 49 fps with two decks, also while recording; no slowdown when recording starts.
+- No green dot on the tempo fader (the 0 mark is enough).
+
+## 0.8.47
+
+- Faster mix screen on HDMI: about 43 fps with two decks and audio recording.
+
+## 0.8.46
+
+- The built-in screen's clocks stay on while a video saves.
+
+## 0.8.45
+
+- Clocks no longer go blank while a message shows.
+- Saving a video only uses spare CPU and disk time.
+
+## 0.8.44
+
+- Faster screen: buttons are drawn once and reused, and the panel no longer holds up each frame.
+- Saving a video keeps the jog wheels and clocks smooth.
+
+## 0.8.43
+
+- Fewer hitches: the panel's clock digits no longer push other text out of the cache.
+- Stopping an audio recording no longer freezes the screen while the file is saved.
+
+## 0.8.42
+
+- Smoother screen: the app no longer waits for the HDMI draw threads, and the overlays are drawn in one pass.
+
+## 0.8.41
+
+- The LOOP button's frame stays smooth on short loops: below about a second it traces once every 2, 4, 8 ... passes.
+- A small space between LOOP and its length.
+
+## 0.8.40
+
+- Test builds (CZDJ_STATS) log frame rate and key response every 10 s.
+
 ## 0.8.39
 
 - Pressing play while a deck is still loading starts it as soon as it's ready (press again to cancel).

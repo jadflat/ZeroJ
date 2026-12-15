@@ -360,7 +360,7 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
                 pass
         raise SystemExit("E " + stream.why())
     if total == 0 or p.returncode:
-        if not inplace:
+        if not inplace or total == 0:            # 0.8.90: an empty in-place .pcm was left in the cache
             try:
                 os.remove(tmp)
             except OSError:

@@ -20,12 +20,12 @@ SRC = os.path.join(HERE, "src")
 MTIME = int(os.environ.get("SOURCE_DATE_EPOCH", "1764374400"))
 PKG = "cz-dj"
 LIB_DIR = "usr/lib/cz-dj"
-APP_FILES = ("czdj.py", "czdj_launch.py", "cz.py", "djanalyze.py", "djbt.py", "djnet.py", "djradio.py",
+APP_FILES = ("czdj.py", "czdj_run.py", "czdj_launch.py", "cz.py", "djanalyze.py", "djbt.py", "djnet.py", "djradio.py",
              "djusb.py", "localmeta.py", "mixrec.py", "rbcue.py", "rbmeta.py", "syntunes.py")
 # library: (source, extra compiler flags)
 LIBS = {"libdjeng.so": ("djeng.c", ["-ffast-math"]), "libczhdmi.so": ("czhdmi.c", ["-ffast-math"]),
         "libczmix.so": ("czmix.c", []), "libpwlock.so": ("pwlock.c", [])}
-PROGRAMS = {"fb_mirror": "fb_mirror.c", "hvs_mirror": "hvs_mirror.c", "fbenc": "fbenc.c"}
+PROGRAMS = {"fb_mirror": "fb_mirror.c", "hvs_mirror": "hvs_mirror.c", "fbenc": "fbenc.c", "zjmux": "zjmux.c"}
 # (package path, path under src/ or bin/, mode)
 FILES = ([(f"{LIB_DIR}/{n}", f"app/{n}", 0o644) for n in APP_FILES] +
          [(f"{LIB_DIR}/60-cz-dj.conf", "app/60-cz-dj.conf", 0o644)] +
@@ -104,7 +104,7 @@ def policy(files, scripts):
             bad.append(f"{path}: mode {mode:o}")
         if path.endswith((".service", ".rules", ".timer", ".socket", ".pyc")) or "/sudoers" in path:
             bad.append(f"{path}: kind not shipped by this edition")
-        if path.endswith((".so", "fb_mirror", "hvs_mirror")):
+        if path.endswith((".so", *PROGRAMS)):            # 0.8.92: every built program, fbenc and zjmux too
             if data[:4] != b"\x7fELF" or data[18:20] != b"\xb7\x00":
                 bad.append(f"{path}: not an aarch64 ELF file")
     if scripts:

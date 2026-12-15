@@ -1,0 +1,26 @@
+{
+  "audio_busy_pct": 1,
+  "audio_late": 0,
+  "cpu_pct": 26,
+  "drops": "late 0 xrun 0 phones 0 restart 0  gap max 0 ms",
+  "fps_busy": 62.6,
+  "fps_busy_n": 506,
+  "fps_idle": 25.9,
+  "fps_idle_n": 120,
+  "fps_late": 63,
+  "frame_ms": 4.7,
+  "label": "native-async-v1-busy",
+  "pass": true,
+  "problems": [],
+  "required_shots": [
+    "busy"
+  ],
+  "ring": "0, 0, 0, 0, 0, 0, 0, 0, 0, 0",
+  "rt": "-1",
+  "shots": [
+    "busy",
+    "busy_panel"
+  ],
+  "show_ms": 0.9,
+  "worst_block_ms": 2.4
+}

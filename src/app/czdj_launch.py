@@ -57,7 +57,7 @@ CMD_HOOK = "CZDJ_WRAPPER_CMD"          # optional fake command (receives the rea
 PY_OVERRIDE = "CZDJ_WRAPPER_PYTHON"    # tests: an interpreter that only logs the environment
 APP_OVERRIDE = "CZDJ_WRAPPER_APP"      # tests: a fake app that only logs the environment
 PY_REAL = "/usr/bin/python3"
-APP_REAL = os.path.join(HERE, "czdj.py")
+APP_REAL = os.path.join(HERE, "czdj_run.py")      # 0.8.70: czdj.py from a cached compile
 CMD_TIMEOUT = 3                       # no service command may hang the launch
 
 
@@ -231,8 +231,8 @@ def ensure_wireplumber():
     return True
 
 
-def remove_settings():
-    cleanup()
+def remove_wp_files():
+    """# 0.8.89 store: take ZeroJ's WirePlumber files out (shared by --remove-settings and the menu)"""
     gone = []
     for name in WP_FILES:
         p = os.path.join(wp_dir(), name)
@@ -243,6 +243,12 @@ def remove_settings():
             pass
     if gone:
         run(["systemctl", "--user", "try-restart", "wireplumber.service"], 10)
+    return gone
+
+
+def remove_settings():
+    cleanup()
+    gone = remove_wp_files()
     print("removed: " + (", ".join(gone) or "nothing"))
     print("kept: ~/.config/cardputerzero (settings), ~/djmusic, ~/djmix")
 
