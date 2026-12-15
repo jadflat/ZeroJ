@@ -34,6 +34,7 @@ def makes(adapter="", radio=None, master="auto", phones="auto"):
     f.toasts = []
     f.place_of = lambda x: Z.App.place_of(f, x)
     f.radio_exclusive = lambda a, ads, run: Z.App.radio_exclusive(f, a, ads, run)
+    f.radio_off_mark = lambda kind, off: Z.App.radio_off_mark(f, kind, off)
     f.menu_key_name = lambda menu=None: Z.App.menu_key_name(f, menu)
     f.menu_remember = lambda menu=None, i=None: Z.App.menu_remember(f, menu, i)
     f.pick_menu, f.pick = [], None
@@ -322,7 +323,7 @@ def bt_fix_stops_bluealsa_unblocks_and_restarts():
         Z.bt_reconnect = old_rec
     assert reconnected == [["JBL Xtreme"]], reconnected
     assert f.radio["list"] is None, "the radio list was not cleared for a fresh read"
-    assert "speaker" in f.toasts[-1], f.toasts[-1]
+    assert f.toasts[-1] == "Bluetooth audio fixed", f.toasts[-1]     # ux81: short toast, details logged
     assert not f.fix_busy, "the job did not finish"
     assert any(c[0][:2] == ["sudo", "-n"] for c in calls), "sudo should never wait for a password"
     sudo = [c for c in calls if c[0][:1] == ["sudo"]][0]
@@ -331,16 +332,15 @@ def bt_fix_stops_bluealsa_unblocks_and_restarts():
     assert len(sets) == 1 and any("dev_AA" in x for x in sets[0][0]), \
         "only the paired, blocked device is unblocked: " + repr([c[0] for c in sets])
     assert any(c[0][:3] == ["systemctl", "--user", "restart"] for c in calls), "WirePlumber not restarted"
-    assert "BlueALSA off" in f.toasts[-1] and "1 unblocked" in f.toasts[-1], f.toasts[-1]
     assert f.aud_due > 0 and f.bt_born is None, "output and reconnect were not re-armed"
 
 
 @test
-def bt_fix_asks_for_a_password_only_when_sudo_wants_one():
+def bt_fix_never_asks_for_a_password():
+    """0.8.89 store: no password dialog; when sudo wants one the fix says it failed"""
     f = makes()
     f.fix_busy = f.place_busy = f.reset_busy = False
     f.aud_due, f.bt_born, f.bt_next = 0.0, 1.0, 15.0
-    f.down = set()
     f.toast = lambda msg, secs: f.toasts.append(msg)
     f.bt_status_start = lambda force=False: None
     f.aud_refresh = lambda force=False: None
@@ -354,21 +354,9 @@ def bt_fix_asks_for_a_password_only_when_sudo_wants_one():
             time.sleep(0.01)
     finally:
         Z.BT.bluez = old
-    assert f.pw is not None and f.pw["buf"] == "" and not f.pw["busy"], f.pw
-    Z.App.pw_key(f, "p")
-    Z.App.pw_key(f, "w")
-    assert f.pw["buf"] == "pw", f.pw["buf"]
-    Z.App.pw_key(f, "backspace")
-    assert f.pw["buf"] == "p"
-    started = []
-    f.bt_fix_root = lambda pw: started.append(pw)
-    Z.App.pw_key(f, "enter")
-    assert started == ["p"] and f.pw["buf"] == "" and f.pw["busy"], (started, f.pw)
-    Z.App.pw_key(f, "x")                        # busy: ignored
-    assert f.pw["buf"] == ""
-    f.pw = {"buf": "abc", "msg": "", "busy": False}
-    Z.App.pw_key(f, "esc")
-    assert f.pw is None, "esc should skip it"
+    assert f.pw is None, "a password dialog was opened"
+    assert not f.fix_busy, "the job did not finish"
+    assert f.toasts[-1] == "Bluetooth fix failed", f.toasts[-1]
 
 
 @test
