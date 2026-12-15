@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.93
+
+- Package: the copyright file names the licence holder (jadflat), as LICENSE does. No app changes.
+
 ## 0.8.92
 
 - Code review fixes: the SIGXCPU limit is set back even when the guard is gone; the audio thread goes back to
