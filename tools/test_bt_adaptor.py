@@ -289,6 +289,9 @@ def devices_toggle_preferred():
         Z.BT.SPEAKER = old
 
 
+DONE_TOASTS = ("Bluetooth audio fixed", "Bluetooth fix failed")
+
+
 @test
 def bt_fix_stops_bluealsa_unblocks_and_restarts():
     f = makes()
@@ -316,8 +319,8 @@ def bt_fix_stops_bluealsa_unblocks_and_restarts():
     try:
         assert Z.App.bt_fix(f)
         end = time.time() + 5
-        while f.fix_busy and time.time() < end:
-            time.sleep(0.01)
+        while time.time() < end and not (f.toasts and f.toasts[-1] in DONE_TOASTS):
+            time.sleep(0.01)                # fix_busy clears just before the last toast
     finally:
         Z.BT.bluez = old
         Z.bt_reconnect = old_rec
@@ -350,8 +353,8 @@ def bt_fix_never_asks_for_a_password():
     try:
         assert Z.App.bt_fix(f)
         end = time.time() + 5
-        while f.fix_busy and time.time() < end:
-            time.sleep(0.01)
+        while time.time() < end and not (f.toasts and f.toasts[-1] in DONE_TOASTS):
+            time.sleep(0.01)                # fix_busy clears just before the last toast
     finally:
         Z.BT.bluez = old
     assert f.pw is None, "a password dialog was opened"
