@@ -8,7 +8,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 
 <p align="center"><img src="docs/twin-view.png" alt="ZeroJ Twin CDJ view: two decks, waveforms and the mixer"><br><sub>Twin CDJ view, the main view: two decks side by side during an auto mix</sub></p>
 
-> **Status: pre-release (store edition).** This package has been tested on a PC and on a Cardputer Zero.
+**Status:** stable releases on GitHub (see [Releases](../../releases)); not yet in the Cardputer Zero App Store.
 
 ## Features
 
@@ -51,16 +51,16 @@ levels, equaliser, pitch step) are saved.
 
 ## Install on your Cardputer Zero
 
-1. **Download** `cz-dj_0.8.17_arm64.deb` from the [Releases](../../releases) page.
+1. **Download** the newest `cz-dj_<version>_arm64.deb` from the [Releases](../../releases) page.
 2. **Copy it to the device**, either way:
-   - From a PC on the same network: `scp cz-dj_0.8.17_arm64.deb USER@DEVICE:~/`
+   - From a PC on the same network: `scp cz-dj_<version>_arm64.deb USER@DEVICE:~/`
      (your login name and the device's name or address).
    - On a USB drive: copy the file to the drive, plug it into the device and copy it to your home
      folder.
 3. **Install** in a terminal on the device, in the folder that holds the file:
 
    ```
-   sudo apt install ./cz-dj_0.8.17_arm64.deb
+   sudo apt install ./cz-dj_<version>_arm64.deb
    ```
 
    Use `apt`, not `dpkg`: apt also installs anything the package needs.
@@ -296,8 +296,7 @@ Menu **Performance**:
 python3 -B build_deb.py --zig PATH_TO_ZIG
 ```
 
-Plain Python plus [Zig](https://ziglang.org) for the four aarch64 binaries; no dpkg needed. The package
-is written to `dist/`.
+Plain Python plus [Zig](https://ziglang.org) for the seven aarch64 binaries (`libdjeng.so`, `libczhdmi.so`, `libczmix.so`, `libpwlock.so`, `fb_mirror`, `hvs_mirror`, `fbenc`); no dpkg needed. The package is written to `dist/`.
 
 | Folder | Holds |
 |---|---|
@@ -306,6 +305,9 @@ is written to `dist/`.
 | `src/files` | Launcher entry, icon, README and copyright that go into the package |
 | `listing` | App store text and pictures |
 | `docs` | Pictures for this page |
+| `tools` | Maintenance, test and benchmark scripts |
+| `packaging` | Store manifest |
+| `RELEASING.md` | Release checklist |
 
 ## Licence
 

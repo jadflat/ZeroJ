@@ -86,6 +86,10 @@
   so under a playing set the picture starts within seconds instead of ~25 s late.
 - The Rekordbox scan reads only the beats it keeps.
 
+## 0.8.20 - 0.8.24
+
+- Internal builds, not released.
+
 ## 0.8.19
 
 - A damaged analysis cache (for example after a power loss) no longer stops a track from

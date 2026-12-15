@@ -5,7 +5,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$HERE")
 SRC="$ROOT/src/native/fb_mirror_bench.c"
-ZIG="${ZIG:-C:/Users/user/AppData/Local/Microsoft/WinGet/Packages/zig.zig_Microsoft.Winget.Source_8wekyb3d8bbwe/zig-x86_64-windows-0.17.0/zig.exe}"
+ZIG="${ZIG:?set ZIG to zig}"
 
 case $(uname -s) in
   MINGW*|MSYS*|CYGWIN*|Windows*)

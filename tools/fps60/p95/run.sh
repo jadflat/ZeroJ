@@ -2,12 +2,14 @@
 # fps/p95 tooling. Like zj60/bench/run.sh but with an absolute keys path and CZDJ_FRAMEDBG on.
 # usage: run.sh <abs czdj.py> <outdir> <hires 0|1> <view 0|1> <fps> [keys.keys]
 APP=$1; OUT=$2; HIRES=$3; VIEW=$4; FPS=$5; KEYS=${6:-$(dirname "$0")/p95.keys}
-BENCH=${BENCH:-C:/Users/user/AppData/Local/Temp/opencode/zj60/bench}
+BENCH=${BENCH:?set BENCH to the bench folder}
+MUSIC=${MUSIC:?set MUSIC}
+CACHE=${CACHE:?set CACHE}
 mkdir -p "$OUT/shots"
 cp "$BENCH/cfg$VIEW.json" "$OUT/cfg.json"
-CZDJ_MUSIC="C:/Users/user/AppData/Local/Temp/opencode/mixc/music" \
+CZDJ_MUSIC="$MUSIC" \
 CZDJ_CFG="$OUT/cfg.json" \
-CZDJ_CACHE="C:/Users/user/AppData/Local/Temp/opencode/mixc/cache" \
+CZDJ_CACHE="$CACHE" \
 CZDJ_SCRIPT="$KEYS" \
 CZDJ_SHOT="$OUT/shots" \
 CZDJ_STATS=1 CZDJ_FPS="$FPS" CZDJ_HIRES="$HIRES" CZDJ_SCALE="${CZDJ_SCALE:-6}" \

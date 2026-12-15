@@ -2,3 +2,11 @@ bin/
 dist/
 .ci-stage/
 __pycache__/
+docs/perf-research/
+docs/ux81/
+docs/inv79/
+docs/save82/
+docs/verify82/
+docs/reports/
+tools/perf/out*/
+tools/fps60/baseline/

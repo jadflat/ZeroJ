@@ -61,12 +61,12 @@ store's install-path rule). No services, no setuid, no maintainer scripts.
 ## 4. Install on the board
 
 ```sh
-pscp -batch -pw <pw> dist/cz-dj_<ver>_arm64.deb pi@<board>:/home/pi/
-plink -batch -ssh -l pi -pw <pw> <board> "sudo dpkg -i /home/pi/cz-dj_<ver>_arm64.deb"
+scp dist/cz-dj_<version>_arm64.deb USER@<board>:~/
+ssh -t USER@<board> "sudo apt install ./cz-dj_<version>_arm64.deb"
 ```
 
 To keep an older version in the launcher, it stays as its own copy with its own
-desktop entry (the current board keeps 0.8.3 in `/home/pi/zeroj-083`).
+desktop entry.
 
 ## 5. Store
 
