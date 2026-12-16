@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.8.99
+
+- Normalise (second code review): a mix can't be renamed while it is normalised; a quit or power cut part way can
+  no longer leave the old, quiet waveform cached; an MP3 recording is normalised only once its MP3 is finished;
+  one blocked mix no longer holds up the others; mixes waiting to be normalised are kept over a quit; setting
+  Normalise Off drops the automatic ones waiting; starting a recording during a normalise no longer pauses the
+  screen or covers the REC pop up; a refused rename now always says why.
+- Record format MP3 with Record type video now saves the MP3 (it was left as an unfinished _live.mp3 beside the
+  WAV until ZeroJ quit); a video started during a mix recording keeps that mix's MP3 too.
+- BT dongle check: a slow answer from the Bluetooth service no longer reports a working dongle as stuck or gone.
+
+## 0.8.98
+
+- Normalise: a silent recording (quieter than -60 dB) is left alone instead of raising its hiss; a normalise stopped
+  by a new recording says so.
+
+## 0.8.97
+
+- Normalise (code review fixes): a video with AAC sound keeps AAC; a video with no sound is skipped; a mix half done
+  by an earlier run has its waveform and cues kept right; starting a recording stops a running normalise and redoes
+  it once the recording is saved; several recordings in a row are each normalised; a mix can't be loaded while it
+  is being rewritten.
+
+## 0.8.96
+
+- Normalise: its pop ups now show (they follow Display > Pop up types > Record); the refusals always show.
+
+## 0.8.95
+
+- Normalise: quitting part way stops it cleanly (the mix stays as it was, no temp file left); a temp file left by a
+  power cut is removed at start.
+
+## 0.8.94
+
+- Recordings: S normalises a saved mix (WAV, MP3 and the video's sound) to a -1 dB peak. Settings > Recording >
+  Normalise = On does it after each recording is saved. Cue points are kept.
+- Bluetooth: a USB dongle that is plugged in but locked up gets a pop up ("BT dongle stuck: replug it"); when it
+  comes back the speaker reconnects by itself. Both, and a dongle vanishing, go in dropouts.log with what the app
+  was doing.
+
 ## 0.8.93
 
 - Package: the copyright file names the licence holder (jadflat), as LICENSE does. No app changes.

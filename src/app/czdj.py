@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.93"
+VERSION = "0.8.99"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5636,7 +5636,7 @@ def live_keep():
             pass
 def live_clean():
     live_keep()
-    for x in (lmp3, lmp3 + ".end", lmp3 + ".ok", lmp3 + ".fail") if lmp3 else ():
+    for x in (lmp3, lmp3 + ".end", lmp3 + ".ok", lmp3 + ".fail", lmp3 + ".vid") if lmp3 else ():
         try:
             os.remove(x)
         except OSError:
@@ -5742,6 +5742,8 @@ except Exception:
         p.kill()
     except OSError:
         pass
+if final and os.path.exists(mp3 + ".vid"):          # 0.8.99: a video took this mix over: its mux keeps the MP3
+    final = ""
 if ok and final and os.path.getsize(mp3) > 0:       # Record format MP3, mix only: the MP3 is the saved mix
     os.replace(mp3, final)
     for x in (wav, mp3 + ".end"):
@@ -6039,7 +6041,7 @@ class VidRec:
         p, self.lm = self.lm, None
         if p is not None and p.poll() is None:
             p.kill()
-        for x in (self.lm_mp3, self.lm_mp3 + ".end", self.lm_mp3 + ".ok", self.lm_mp3 + ".fail") if self.lm_mp3 else ():
+        for x in (self.lm_mp3, self.lm_mp3 + ".end", self.lm_mp3 + ".ok", self.lm_mp3 + ".fail", self.lm_mp3 + ".vid") if self.lm_mp3 else ():
             try:
                 os.remove(x)
             except OSError:
@@ -9228,7 +9230,7 @@ GROUPS = {
                 "Playhead", "Pop ups", "Pop up types", "Beat lights", "Back"],   # 0.8.84 ph: Playhead row
     "Keys": ["Remap keys", "Keys help", "Back"],
     "Pop up types": ["All", *POPUP_KINDS, "Back"],
-    "Recording": ["Start recording", "End recording", "Record type", "Record start", "Record end", "Record format", "Back"],
+    "Recording": ["Start recording", "End recording", "Record type", "Record start", "Record end", "Record format", "Normalise", "Back"],
 }
 
 
@@ -9332,6 +9334,7 @@ MENU_HELP = {
     "Record start": "Immediately, on play or 10/15/30 s",
     "Record end": "Shift+R, or auto at the last track end",
     "Record format": "WAV, or MP3 320k made while recording",
+    "Normalise": "Raise each saved mix to a -1 dB peak",
     "Back": "Return to the menu above",
 }
 
@@ -9542,9 +9545,11 @@ HELP = [
         ("Record start", "Immediately, on play or 10/15/30 s"),
         ("Record end", "Shift+R, or auto at last track end"),
         ("Record format", "WAV, or MP3 320k as it records"),
+        ("Normalise", "Saved mixes to a -1 dB peak"),
         # 0.8.83 ux: dead MIX SAVED dialog help line removed
         ("Recordings", "Library folder of the saved mixes"),
         ("N", "There: rename the mix"),
+        ("S", "There: normalise the mix"),
         ("Z / C", "There: load the WAV to a deck")]),
     ("MENU  (esc)", [
         ("F / X", "Choose"),
@@ -10710,6 +10715,13 @@ class App:
         # 0.8.89 store: record and effect indices are clamped
         self.rec_start_i = _cfg_int(self.cfg, "rec_start", 0, 0, len(REC_STARTS) - 1)
         self.rec_fmt_i = _cfg_int(self.cfg, "rec_fmt", 0, 0, len(REC_FORMATS) - 1)
+        self.rec_norm = self.cfg.get("rec_norm") is True   # 0.8.94: normalise each saved mix
+        self.norm = dict(busy=False, done=None, auto=[], quiet=0.0, base=None,   # 0.8.97: auto is a queue
+                         run_auto=False, keep=set(), hush=False)
+        self.norm["auto"] = [b for b in _cfg_list(self.cfg, "norm_q") if isinstance(b, str) and valid_mix_name(b)]  # 0.8.99
+        self.rec_lm_tail = None                  # 0.8.99: a live MP3 still encoding the end of a saved mix
+        mixrec.norm_sweep(self.rec.out_dir)
+        self.dongle = dict(busy=False, next=None, res=None, have=set(), seen=None, stuck=False, warn=0.0)
         self.rec_kind_i = _cfg_int(self.cfg, "rec_kind", 0, 0, len(REC_KINDS) - 1)
         self.rec_end_i = _cfg_int(self.cfg, "rec_end", 0, 0, len(REC_ENDS) - 1)
         self.rec_end_seen = False                 # 0.8.20: a deck played out since last frame
@@ -10929,7 +10941,7 @@ class App:
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
                         last_tracks=last, hdmi_mode=self.hdmi_mode, audio=self.aud, synth=self.syn,
-                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, rec_fmt=self.rec_fmt_i, rec_kind=self.rec_kind_i, rec_end=self.rec_end_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
+                        loop=[d.loop_beats for d in self.decks], rec_start=self.rec_start_i, rec_fmt=self.rec_fmt_i, rec_norm=self.rec_norm, rec_kind=self.rec_kind_i, rec_end=self.rec_end_i, fx_btn=list(self.fx_buttons), sort_bpm=self.sort_bpm, browse=self.browse_mode, pstep=self.pstep_i)
         self.cfg.pop("range", None)
         self.cfg_dirty = 0.0
         _c0 = time.perf_counter()
@@ -11285,6 +11297,16 @@ class App:
 
     def rec_start_now(self, kind, src=None):
         """start from the UI thread; the recorder itself sets its real start time when the file opens"""
+        if self.norm["busy"]:                        # 0.8.97: a recording wins; the mix is done again after
+            mixrec._NORM["stop"] = True                 # 0.8.99: no next file; ffmpeg is killed off the UI thread
+            threading.Thread(target=mixrec.norm_stop, args=(False,), daemon=True, name="czdj-normstop").start()
+            self.norm["hush"] = True                    # 0.8.99: "Normalise stopped" must not cover the REC pop up
+            b = self.norm.get("base")
+            if b and b not in self.norm["auto"]:
+                self.norm["auto"].insert(0, b)
+                if not self.norm["run_auto"]:
+                    self.norm["keep"].add(b)            # 0.8.99: asked for by hand: kept when Normalise is set Off
+            self.norm_q_save()
         r = self.rec.start()
         ok, msg = r if isinstance(r, tuple) else (bool(r), "")
         if not ok:
@@ -11294,6 +11316,11 @@ class App:
                 self.vid.cancel_warm()
             return False
         self.rec_wall = time.time()                  # 0.3.102: the WAV's real start
+        if self.rec_norm and self.rec.path:          # 0.8.94: normalised once it is all saved
+            b = os.path.splitext(os.path.basename(str(self.rec.path)))[0]
+            if b not in self.norm["auto"]:
+                self.norm["auto"].append(b)
+                self.norm_q_save()
         self.vid.wav_t0 = self.rec_wall
         if UISTALL and UISTALL_REC:                  # 0.8.89 store: CZDJ_UISTALL_REC stalls again at this start
             self._uistall_rec = True
@@ -11339,12 +11366,13 @@ class App:
         try:
             if ok and p is not None:
                 open(mp3 + ".end", "w").close()
+                self.rec_lm_tail = p                 # 0.8.99: no normalise until it has written the MP3
                 return
         except OSError:
             pass
         if p is not None and p.poll() is None:
             p.kill()
-        for x in (mp3, mp3 + ".end", mp3 + ".ok", mp3 + ".fail"):
+        for x in (mp3, mp3 + ".end", mp3 + ".ok", mp3 + ".fail", mp3 + ".vid"):
             try:
                 os.remove(x)
             except OSError:
@@ -11459,8 +11487,8 @@ class App:
             self.rec_arm_start("video", src, mode=0)
             return
         if not self.rec.active:
-            if not self.rec_start_now("mix"):
-                return
+            self.rec_start_now("video", src)         # 0.8.99: the video's own live MP3 (Record format MP3)
+            return
         try:
             if getattr(self.vid, "warm_wait", False):
                 self.vid.retarget(self.rec.path)
@@ -11474,6 +11502,14 @@ class App:
             log_async(print, "video start: " + str(exc), file=sys.stderr, flush=True)
             self.toast("Video: " + err_text(exc), 3.0)
             return
+        lm = getattr(self, "rec_lm", None)
+        if lm and lm[0] is not None and lm[0].poll() is None and not self.vid.lm_mp3:
+            try:                                     # 0.8.99: video on top of a mix recording: the mix's live
+                open(lm[1] + ".vid", "w").close()    # MP3 goes with the video, whose mux keeps it
+                self.vid.lm, self.vid.lm_mp3, self.vid.lm_s, self.vid.keep = lm[0], lm[1], 0.0, True
+                self.rec_lm = None
+            except OSError:
+                pass
         self.toast("REC \u25cf video", 2.0)
 
     def vid_stop(self, say=None):
@@ -13876,6 +13912,10 @@ class App:
                     self.jobs.add(p)
                     c += 1
             self.toast(f"Analysing {c} tracks" if c else "All analysed")
+        elif self.rec_view and n and k == "s":             # 0.8.94: normalise this mix
+            name, isdir = self.entries[self.sel]
+            if not isdir and name != "..":
+                self.norm_mix(name)
         elif self.rec_view and n and k == "n":
             name, isdir = self.entries[self.sel]
             if not isdir:
@@ -13909,6 +13949,9 @@ class App:
                     self.list_dir()
                 return
             if self.rec_view and not isdir:
+                if self.norm["busy"] and name == self.norm.get("base"):   # 0.8.97: it is being rewritten
+                    self.toast("Normalising: load later", 2.5, kind="refuse")
+                    return
                 if not (self.rec_map.get(name) or {}).get("wav"):
                     self.toast("No audio file for this mix", 2.5)
                     return                              # 0.3.171: Z / C / OK load the WAV (they did nothing)
@@ -14134,6 +14177,14 @@ class App:
                 self.cfg["rec_fmt"] = i
                 self.cfg_dirty = time.monotonic()   # 0.8.83 ux: row value shows state; no toast
             return list(REC_FORMATS), lambda: self.rec_fmt_i, set_rf
+        if m == "Normalise":                                 # 0.8.94
+            def set_rn(i):
+                self.rec_norm = i == 1
+                self.cfg["rec_norm"] = self.rec_norm
+                self.cfg_dirty = time.monotonic()
+                if not self.rec_norm:
+                    self.norm_off()
+            return ["Off", "On"], lambda: int(self.rec_norm), set_rn
         if m in ("Record type", "Record end"):                # 0.8.20
             kind = m == "Record type"
             labels = REC_KINDS if kind else REC_ENDS
@@ -15052,6 +15103,12 @@ class App:
                 self.rec_fmt_i = (self.rec_fmt_i + (-1 if k in ("left", "z") else 1)) % len(REC_FORMATS)
                 self.cfg["rec_fmt"] = self.rec_fmt_i
                 self.cfg_dirty = time.monotonic()   # 0.8.83 ux: row value shows state; no toast
+            elif m == "Normalise":                           # 0.8.94
+                self.rec_norm = not self.rec_norm
+                self.cfg["rec_norm"] = self.rec_norm
+                self.cfg_dirty = time.monotonic()
+                if not self.rec_norm:
+                    self.norm_off()
             elif m == "Start recording" and k in ("enter", "space"):
                 self.rec_begin_ui()
             elif m == "End recording" and k in ("enter", "space"):
@@ -15733,6 +15790,81 @@ class App:
             self.cfg["bt_radio"] = rd
             self.cfg_dirty = time.monotonic()
         return bool(hit)
+
+    def dongle_what(self):
+        """0.8.94: what the app was doing, for the dropouts log"""
+        bits = ["deck %s playing" % d.name for d in self.decks if d.playing]
+        if self.recording_any():
+            bits.append("recording")
+        if self.vid.active:
+            bits.append("video")
+        if self.vid.saving:
+            bits.append("saving")
+        if self.norm["busy"]:
+            bits.append("normalising")
+        if self.place_busy or self.bt_busy:
+            bits.append("BT busy")
+        bits.append("screen " + str(self.mode))
+        try:
+            with open("/proc/loadavg") as f:
+                bits.append("load " + f.read().split()[0])
+        except OSError:
+            pass
+        return ", ".join(bits)
+
+    def dongle_check(self, now):
+        """0.8.94: every 15 s, in a thread: a USB Bluetooth dongle that is plugged in but has no working adapter
+        (locked up: only a replug helps) gets a pop up every 2 min and a dropouts.log line; one that comes back
+        gets a reconnect try within ~2 s. A dongle's adapter that vanishes is logged too"""
+        g = self.dongle
+        if g["next"] is None:
+            g["next"] = now + 20.0              # let the radios start first
+        if self.eng.test or g["busy"] or now < g["next"]:
+            return
+        g["busy"], g["next"] = True, now + 15.0
+
+        def work():
+            try:
+                objs, err = BT.bluez()
+                stuck = {} if err else BT.stuck_usb(objs)
+                have = set() if err else {a["hci"] for a in BT.adapters(objs) if a["bus"] == "usb"}
+                if not err:                     # 0.8.99: a partial answer is no proof a dongle went
+                    have |= {h for h in g["have"] - have if h in BT.usb_hcis() and BT.adapter_answers(h)}
+            except Exception:
+                stuck, have, err = {}, set(), "check failed"
+            g["res"] = (stuck, have, err)
+            g["busy"] = False
+        threading.Thread(target=work, daemon=True, name="czdj-dongle").start()
+
+    def dongle_apply(self, now):
+        """0.8.94: the UI side of dongle_check"""
+        g = self.dongle
+        res, g["res"] = g["res"], None
+        if res is None:
+            return
+        stuck, have, err = res
+        if err:
+            return
+        for h in sorted(g["have"] - have):
+            self.drops.write("BT dongle %s gone from BlueZ (%s)" % (h, self.dongle_what()))
+        g["have"] = have
+        if stuck:
+            if g["seen"] is None:
+                g["seen"] = now                     # one more check first: it may be starting up
+            elif now - g["seen"] >= 14.0 and now >= g["warn"]:
+                if not g["stuck"]:
+                    self.drops.write("BT dongle stuck: %s (%s)" % (", ".join(sorted(stuck.values())), self.dongle_what()))
+                g["stuck"], g["warn"] = True, now + 120.0
+                self.toast("BT dongle stuck: replug it", 6.0, kind="warnings")
+            return
+        g["seen"] = None
+        if g["stuck"]:
+            g["stuck"], g["warn"] = False, 0.0
+            self.drops.write("BT dongle back (%s)" % self.dongle_what())
+            self.toast("BT dongle back: reconnecting", 3.0)
+            self.bt_wait = 15.0
+            if self.bt_born is not None:
+                self.bt_next = time.monotonic() - self.bt_born + 2.0
 
     def bt_keep(self, now):
         """0.3.82: once a second. A chosen Bluetooth speaker that is not connected gets a connect try
@@ -16558,10 +16690,160 @@ class App:
             self.list_dir()
         self.save_cfg()
 
+    def norm_mix(self, base, auto=False):
+        """0.8.94: Recordings S (or Normalise = On after a save): raise every file of a mix to a -1 dB peak in a
+        thread (ffmpeg at nice 19). The analysis cache of the changed audio is dropped; its cues are kept"""
+        if self.norm["busy"]:
+            self.toast("Still normalising: wait", 2.5, kind="refuse")
+            return False
+        files = recording_files(self.rec.out_dir).get(base)
+        if not files:
+            if not auto:
+                self.toast("Mix not found", 2.5, kind="refuse")
+            return None                                  # 0.8.97: None = drop it from the auto queue
+        if self.recording_any():
+            if not auto:
+                self.toast("Recording: normalise later", 2.5, kind="refuse")
+            return False
+        why = self.rename_blocked(files)
+        if why:
+            if not auto:                                 # 0.8.97: the auto one waits and tries again
+                self.toast(why.replace("rename later", "try later"), 3.0, kind="refuse")
+            return False
+        d = self.rec.out_dir
+        try:
+            paths = sorted(os.path.join(d, n) for n in os.listdir(d)
+                           if os.path.splitext(n)[0] == base and os.path.splitext(n)[1].lower() in (".wav", ".mp3", ".mp4"))
+        except OSError:
+            paths = []
+        old = {}
+        for p in paths:
+            if not p.lower().endswith(".mp4"):
+                try:
+                    old[p] = A.key_of(p)
+                except OSError:
+                    pass
+        self.norm["busy"], self.norm["base"] = True, base
+        self.norm["run_auto"], self.norm["hush"] = auto, False
+        self.norm["keep"].discard(base)
+        mixrec._NORM["stop"] = False                     # 0.8.97: a recording may have stopped the last one
+        changed = []
+
+        def drop(p, k=old):                              # 0.8.99: worker: the old caches go at once
+            for key in (k.get(p),):
+                if key is None:
+                    continue
+                for ext in (".npz", ".pcm"):
+                    try:
+                        os.remove(os.path.join(CACHE, key + ext))
+                    except OSError:
+                        pass
+        self.toast("Normalising " + (base if len(base) <= 17 else base[:16] + "\u2026"), 3.0, kind="record")   # 0.8.96: shown by the Record switch
+        ff = tool_cmd("ffmpeg")
+
+        def work():
+            try:
+                res = mixrec.normalise(ff, paths, changed=changed, done_file=drop)
+            except Exception as exc:                  # never leave busy stuck
+                res = (None, "Normalise failed: " + err_text(exc))
+            self.norm["done"] = (res, old, changed)
+        threading.Thread(target=work, daemon=True, name="czdj-norm").start()
+        self.norm_q_save()
+        return True
+
+    def norm_q_save(self):
+        """0.8.99: the mixes still to normalise (the running one first) are kept in cfg for the next start"""
+        q = list(self.norm["auto"])
+        b = self.norm["base"] if self.norm["busy"] else None
+        if b and b not in q:
+            q.insert(0, b)
+        if self.cfg.get("norm_q", []) != q:
+            self.cfg["norm_q"] = q
+            self.cfg_dirty = time.monotonic()
+
+    def norm_off(self):
+        """0.8.99: Normalise set Off: the automatic ones waiting go; one asked for by hand stays"""
+        self.norm["auto"] = [b for b in self.norm["auto"] if b in self.norm["keep"]]
+        self.norm_q_save()
+
+    def norm_tick(self, now):
+        """0.8.94: once a second: finish a normalise (cache, cues, pop up); start the automatic one once the
+        recording, its video and its MP3 are all saved and the files stopped growing for 5 s"""
+        done = self.norm["done"]
+        if done is not None:
+            self.norm["done"] = None
+            (gain, msg), old, changed = done
+            if changed:                               # 0.8.97: every file rewritten, a failed run's too
+                tracks = _cfg_dict(self.cfg, "tracks")
+                if self.cfg.get("tracks") is not tracks:
+                    self.cfg["tracks"] = tracks
+                for p in changed:
+                    ok = old.get(p)
+                    if ok is None:                    # the video: not analysed
+                        continue
+                    try:
+                        nk = A.key_of(p)
+                    except OSError:
+                        continue
+                    for k in {ok, nk}:                # the audio changed: analyse it again on load
+                        for ext in (".npz", ".pcm"):
+                            try:
+                                os.remove(os.path.join(CACHE, k + ext))
+                            except OSError:
+                                pass
+                        _meta.pop(k, None)
+                    if nk != ok and ok in tracks:
+                        tracks[nk] = tracks.pop(ok)
+                    for d in self.decks:
+                        if d.path == p:
+                            d.key = nk
+                self.cfg_dirty = time.monotonic()
+            self.norm["busy"], self.norm["base"] = False, None
+            hush, self.norm["hush"] = self.norm["hush"], False
+            if not (hush and msg == "Normalise stopped"):   # 0.8.99: the REC pop up stays
+                self.toast(msg, 3.0, kind="record" if gain is not None or msg in ("Normalise stopped", "Mix is silent") else "warnings")
+            self.norm_q_save()
+            if self.rec_view and self.mode == "lib":
+                self.list_dir()
+            return
+        base = self.norm["auto"][0] if self.norm["auto"] else None
+        if not base or self.norm["busy"]:
+            return
+        lm, t = getattr(self, "rec_lm", None), self.rec_lm_tail
+        if t is not None and t.poll() is not None:
+            self.rec_lm_tail = t = None
+        if (self.recording_any() or self.vid.saving or getattr(self.vid, "closing", False) or self.rec._stopping
+                or (lm and lm[0] is not None and lm[0].poll() is None) or t is not None):
+            self.norm["quiet"], self.norm["sz"] = now, None
+            return
+        try:
+            d = self.rec.out_dir
+            sz = sum(os.path.getsize(os.path.join(d, n)) for n in os.listdir(d)
+                     if os.path.splitext(n)[0] == base or n.startswith(base + "_"))
+        except OSError:
+            sz = None
+        if sz != self.norm.get("sz"):
+            self.norm["quiet"], self.norm["sz"] = now, sz
+            return
+        if now - self.norm["quiet"] < 5.0:
+            return
+        r = self.norm_mix(base, auto=True)
+        if r is False:                               # 0.8.97: blocked for now (a deck plays it): wait again
+            self.norm["quiet"] = now
+            q = self.norm["auto"]
+            if len(q) > 1 and q[0] == base:          # 0.8.99: the others go first
+                q.append(q.pop(0))
+        elif self.norm["auto"] and self.norm["auto"][0] == base:
+            self.norm["auto"].pop(0)
+            self.norm_q_save()
+
     def rename_blocked(self, files):
         """no rename during a save, a playing deck, an analysis or video playback of this mix"""
         paths = {v for v in files.values() if isinstance(v, str)}
-        if self.vid.saving:
+        if self.norm["busy"] and any(os.path.splitext(os.path.basename(p))[0] == self.norm["base"] for p in paths):
+            return "Normalising: rename later"         # 0.8.99
+        t = self.rec_lm_tail
+        if self.vid.saving or self.rec._stopping or (t is not None and t.poll() is None):   # 0.8.99: MP3 tail too
             return "Still saving: rename later"
         if self.video_play is not None and self.video_play.path in paths:
             return "Video is playing"
@@ -16577,23 +16859,23 @@ class App:
         base = os.path.splitext(os.path.basename(old or ""))[0]
         new = str(text or "").strip()
         if not valid_mix_name(new):
-            self.toast("Unsafe mix name", 3.0)
+            self.toast("Unsafe mix name", 3.0, kind="refuse")
             return False
         if new == base:
             return False
         files = recording_files(self.rec.out_dir).get(base)
         if not files:
-            self.toast("Mix not found", 3.0)
+            self.toast("Mix not found", 3.0, kind="refuse")
             return False
         why = self.rename_blocked(files)
         if why:
-            self.toast(why, 3.0)
+            self.toast(why, 3.0, kind="refuse")
             return False
         srcs = [os.path.join(self.rec.out_dir, n) for n in os.listdir(self.rec.out_dir)
                 if os.path.splitext(n)[0] == base]
         pairs = [(p, os.path.join(self.rec.out_dir, new + os.path.splitext(p)[1])) for p in srcs]
         if any(os.path.exists(dst) for _, dst in pairs):
-            self.toast("Name already exists", 3.0)
+            self.toast("Name already exists", 3.0, kind="refuse")
             return False
         keyed = [(p, dst, A.key_of(p)) for p, dst in pairs]  # old paths must exist when keyed
         for src, dst in pairs:                      # WAV, MP4, MKV / .part / any other sidecar
@@ -16913,6 +17195,8 @@ class App:
             return REC_STARTS[self.rec_start_i]
         if m == "Record format":
             return REC_FORMATS[self.rec_fmt_i]
+        if m == "Normalise":
+            return "On" if self.rec_norm else "Off"
         if m == "Recording":
             return REC_STARTS[self.rec_start_i]
         if m == "Record mix":
@@ -20553,7 +20837,7 @@ class App:
         self.deck_line(dr, y)
         hcol = DIM
         if self.rec_view:
-            hint = "z/c load audio  n rename  esc back"
+            hint = "z/c load  n rename  s normalise  esc back"
         elif self.card_copy is not None:
             hint, hcol = self.copy_status(), CUE_COL
         elif self.tags:
@@ -21378,6 +21662,9 @@ class App:
                     self.reset_check(now)
                     self.fault_check(now)
                     self.bt_keep(now)
+                    self.norm_tick(now)
+                    self.dongle_apply(now)
+                    self.dongle_check(now)
                     if self.bt_on or (self.mode == "menu" and self.menu is BTMENU):
                         self.bt_status_start()          # cached; the call itself never blocks
                     if fd is not None:
@@ -21431,6 +21718,8 @@ class App:
             self.save_cfg()
             self.jobs.run = False
             self.jobs.bulk_stop()
+            if self.norm["busy"]:
+                mixrec.norm_stop()                  # 0.8.94: no half-written temp file left behind
             if self.card_copy is not None:
                 self.card_copy.cancel()
                 self.card_copy.thread.join(3)        # the part file is removed

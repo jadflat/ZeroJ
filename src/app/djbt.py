@@ -24,6 +24,7 @@ import json, os, re, subprocess, sys, threading, time
 
 FAKE = os.environ.get("CZDJ_BT_FAKE")
 SYS = os.environ.get("CZDJ_BT_SYS") or "/sys/class/bluetooth"
+USB_SYS = os.environ.get("CZDJ_USB_SYS") or "/sys/bus/usb/devices"   # 0.8.94: stuck dongle check
 MAC_RE = re.compile(r"^([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})$")
 # Both PipeWire A2DP spellings; anchored so headset/monitor/other bluez nodes never match.
 BT_SINK_RE = re.compile(
@@ -190,6 +191,80 @@ def _bus(name):
         return os.path.basename(os.path.realpath(p))
     except OSError:
         return ""
+
+
+def _rd(p):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def usb_radios():
+    """0.8.94: {usb device ("1-1.2"): product name} for every USB Bluetooth radio plugged in (interface class
+    e0/01/01), whether or not its driver came up"""
+    out = {}
+    try:
+        names = os.listdir(USB_SYS)
+    except OSError:
+        return out
+    for n in names:
+        if ":" not in n:
+            continue
+        p = os.path.join(USB_SYS, n)
+        if (_rd(os.path.join(p, "bInterfaceClass")), _rd(os.path.join(p, "bInterfaceSubClass")),
+                _rd(os.path.join(p, "bInterfaceProtocol"))) == ("e0", "01", "01"):
+            dev = n.split(":", 1)[0]
+            out[dev] = _rd(os.path.join(USB_SYS, dev, "product")) or "USB Bluetooth"
+    return out
+
+
+def _usb_of(hci):
+    """the USB device ("1-1.2") an hciN sits on, or "" """
+    p = os.path.join(SYS, hci, "device")
+    if os.path.isfile(p):                      # PC tests: a file naming the USB interface
+        return _rd(p).split(":", 1)[0]
+    base = os.path.basename(os.path.realpath(p))
+    return base.split(":", 1)[0] if ":" in base else ""
+
+
+def usb_hcis():
+    """0.8.99: {hciN: usb device} for every adapter sysfs has on USB"""
+    try:
+        names = [n for n in os.listdir(SYS) if re.fullmatch(r"hci\d+", n)]
+    except OSError:
+        return {}
+    return {n: u for n, u in ((n, _usb_of(n)) for n in names) if u}
+
+
+def adapter_answers(hci):
+    """0.8.99: BlueZ answers for /org/bluez/hciN on its own (a GetManagedObjects answer may be partial)"""
+    out, err, rc = _run(["busctl", "--system", "--timeout=3", "get-property", "org.bluez", "/org/bluez/" + hci,
+                         ADAPTER_IF, "Address"], 4)
+    return rc == 0 and bool(out.strip())
+
+
+def stuck_usb(objs=None):
+    """0.8.94: {usb device: product} for USB Bluetooth radios plugged in that BlueZ has no working adapter
+    for (a locked-up dongle: only a replug clears it). {} when BlueZ itself does not answer"""
+    radios = usb_radios()
+    if not radios:
+        return {}
+    if objs is None:
+        objs, err = bluez()
+        if err:
+            return {}
+    ok = set()
+    for p, i in objs.items():
+        if ADAPTER_IF in i:
+            u = _usb_of(p.rsplit("/", 1)[1])
+            if u:
+                ok.add(u)
+    for h, u in usb_hcis().items():           # 0.8.99: missing from a partial answer is not stuck
+        if u in radios and u not in ok and adapter_answers(h):
+            ok.add(u)
+    return {u: n for u, n in radios.items() if u not in ok}
 
 
 def adapters(objs=None):

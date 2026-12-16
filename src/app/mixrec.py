@@ -539,3 +539,190 @@ class Recorder:
                 f.close()
             except Exception:
                 pass
+
+
+# 0.8.94: Normalise: raise a saved mix so its loudest sample sits at NORM_DB. ffmpeg measures (volumedetect)
+# and applies one gain to every file of the mix (WAV, MP3, MP4: the video stream is copied, the audio
+# re-encoded at 320k as recorded). Each file is written beside the original under a hidden name, then
+# swapped in with its old mtime, so the Recordings order stays. Low priority (nice 19, idle I/O, 1 thread).
+NORM_DB = -1.0
+NORM_MIN = 0.1                      # dB: less than this is already normalised
+NORM_FLOOR = -60.0                  # 0.8.98: quieter than this is silence (hiss), never raised
+
+
+def _low():
+    import shutil
+    if os.name != "posix":
+        return []
+    return ["nice", "-n", "19"] + (["ionice", "-c", "3"] if shutil.which("ionice") else [])
+
+
+def _ffl(ff):
+    """ffmpeg as a command list: a name, a path or (tests) a list"""
+    return list(ff) if isinstance(ff, (list, tuple)) else [ff]
+
+
+_NORM = dict(proc=None, tmp=None, stop=False)     # 0.8.94: the running normalise, so quit can end it
+_NORM_LOCK = threading.Lock()                     # 0.8.97: a stop never misses an ffmpeg that is just starting
+
+
+def _norm_run(cmd, timeout, out=None):
+    """run one ffmpeg that norm_stop() can kill: (returncode, stderr text); returncode None if stopped"""
+    import subprocess
+    with _NORM_LOCK:
+        if _NORM["stop"]:
+            return None, ""
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE if out else subprocess.DEVNULL, text=True, errors="replace")
+        _NORM["proc"] = p
+    try:
+        err = p.communicate(timeout=timeout)[1] or ""
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        return None, ""
+    finally:
+        _NORM["proc"] = None
+    return (None if _NORM["stop"] else p.returncode), err
+
+
+def norm_stop(wait=True):
+    """0.8.94: quit: end a running normalise; its hidden temp file goes, the mix stays as it was.
+    0.8.99: wait=False for the UI thread (a recording start): no wait for ffmpeg to go"""
+    with _NORM_LOCK:
+        _NORM["stop"] = True
+        p = _NORM["proc"]
+    if p is not None:
+        try:
+            p.kill()
+            if wait:
+                p.wait(2)
+        except Exception:
+            pass
+    if not wait:
+        return                         # norm_file removes its own temp file once ffmpeg is gone
+    t = _NORM["tmp"]
+    if t:
+        try:
+            os.remove(t)
+        except OSError:
+            pass
+
+
+def norm_sweep(d):
+    """0.8.94: start: remove temp files a normalise cut short (power off) left in the recordings folder"""
+    try:
+        for n in os.listdir(d):
+            if n.startswith(".") and n.endswith(".norm"):
+                try:
+                    os.remove(os.path.join(d, n))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def norm_probe(ff, path, timeout=900):
+    """0.8.97: (loudest sample in dBFS, float("-inf") for silence, None if unreadable; the audio codec, None
+    when the file has no sound)"""
+    import re
+    try:
+        rc, err = _norm_run(_low() + _ffl(ff) + ["-nostdin", "-hide_banner", "-nostats", "-threads", "1", "-i", path,
+                                                 "-vn", "-af", "volumedetect", "-f", "null", "-"], timeout, out=True)
+    except OSError:
+        return None, None
+    c = re.search(r"Stream #\S+.*?: Audio: (\w+)", err)
+    codec = c.group(1) if c else None
+    m = re.findall(r"max_volume:\s*(-?[0-9.]+|-inf) dB", err)
+    if rc != 0 or not m:
+        return None, codec
+    return float(m[-1]), codec
+
+
+def norm_peak(ff, path, timeout=900):
+    """the loudest sample of path's audio in dBFS, float("-inf") for silence, None if it cannot be read"""
+    return norm_probe(ff, path, timeout)[0]
+
+
+def norm_args(path, tmp, gain_db, codec=None):
+    """the ffmpeg arguments that write path's audio, gain_db louder, to tmp"""
+    ext = os.path.splitext(path)[1].lower()
+    vol = ["-af", "volume=%.2fdB" % gain_db]
+    if ext == ".wav":                  # bitexact: a plain 44-byte header, as the recorder writes
+        return ["-i", path, "-map_metadata", "-1"] + vol + ["-c:a", "pcm_s16le", "-fflags", "+bitexact",
+                                                            "-flags:a", "+bitexact", "-f", "wav", tmp]
+    if ext == ".mp3":
+        return ["-i", path, "-map_metadata", "0"] + vol + ["-c:a", "libmp3lame", "-b:a", "320k", "-f", "mp3", tmp]
+    if ext == ".mp4":
+        ac = ["-c:a", "aac", "-b:a", "256k"] if codec == "aac" else ["-c:a", "libmp3lame", "-b:a", "320k"]
+        return ["-i", path, "-map", "0", "-c", "copy"] + vol + ac + ["-f", "mp4", tmp]   # 0.8.97: AAC stays AAC
+    return None
+
+
+def norm_file(ff, path, gain_db, timeout=3600, codec=None):
+    """make one file gain_db louder in place (mtime +1 s: its analysis cache key changes); True when done"""
+    d, n = os.path.split(path)
+    tmp = os.path.join(d, "." + n + ".norm")
+    args = norm_args(path, tmp, gain_db, codec)
+    if args is None:
+        return False
+    _NORM["tmp"] = tmp
+    try:
+        st = os.stat(path)
+        rc, _ = _norm_run(_low() + _ffl(ff) + ["-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                                               "-threads", "1"] + args, timeout)
+        if rc != 0 or os.path.getsize(tmp) <= 0:
+            raise OSError("ffmpeg failed")
+        os.replace(tmp, path)
+        os.utime(path, (st.st_atime, st.st_mtime + 1))  # 0.8.99: a new cache key, even after a quit or power cut
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+    finally:
+        _NORM["tmp"] = None
+
+
+def normalise(ff, paths, target=NORM_DB, changed=None, done_file=None):
+    """paths: the files of one mix. (gain in dB or None, message for a pop up); changed (a list) gets each
+    file rewritten, a failed run's too. Each file is measured on its
+    own, so a second run (or one after a failure part way) changes nothing that is already done"""
+    paths = [p for p in paths if p and os.path.splitext(p)[1].lower() in (".wav", ".mp3", ".mp4")]
+    if not paths:
+        return None, "No audio to normalise"
+    paths.sort(key=lambda p: not p.lower().endswith(".wav"))     # the WAV's gain is the one reported
+    shown = None
+    for p in paths:
+        if _NORM["stop"]:
+            return None, "Normalise stopped"
+        pk, codec = norm_probe(ff, p)
+        if pk is None and codec is None and p.lower().endswith(".mp4"):
+            continue                                              # 0.8.97: a video with no sound
+        if _NORM["stop"]:
+            return None, "Normalise stopped"
+        if pk is None:
+            return None, "Normalise failed: cannot read"
+        if pk < NORM_FLOOR:                                       # -inf too
+            return None, "Mix is silent"
+        gain = target - pk
+        if shown is None:
+            shown = gain
+        if gain >= NORM_MIN:
+            if done_file is not None:
+                done_file(p)                                      # 0.8.99: old caches go before the rewrite
+            if not norm_file(ff, p, gain, codec=codec):
+                if _NORM["stop"]:
+                    return None, "Normalise stopped"
+                return None, "Normalise failed: " + os.path.splitext(p)[1][1:].upper()
+            if changed is not None:
+                changed.append(p)
+            if done_file is not None:
+                done_file(p)
+    if shown is None:
+        return None, "No audio to normalise"
+    if shown < NORM_MIN:
+        return 0.0, ("Normalised" if changed else "Already normalised")
+    return shown, "Normalised +%.1f dB" % shown
