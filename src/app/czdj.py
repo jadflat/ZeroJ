@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.111"
+VERSION = "0.8.112"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -9692,11 +9692,55 @@ def _cl_funcs():
                 (f"ldbl{di}", f"{dn} LOOP double", "b", (0x97 + di, 0x12))]
     return out + [("xf", "CROSSFADER", "a", (0xB6, 0x1F)), ("brw", "BROWSE turn", "r", (0xB6, 0x40)),
                   ("brp", "BROWSE press", "b", (0x96, 0x41)), ("lda", "LOAD A", "b", (0x96, 0x46)),
-                  ("ldb", "LOAD B", "b", (0x96, 0x47))]
+                  ("ldb", "LOAD B", "b", (0x96, 0x47)), ("mst", "MASTER LEVEL", "a", (0xB6, 0x7F))]
 
 
 CL_FUNCS = _cl_funcs()
 CL_BY_ID = {f[0]: f for f in CL_FUNCS}
+CL_IDS = [f[0] for f in CL_FUNCS]
+
+
+def cl_sect(fid):
+    """0.8.112: the part of the controller a function is in: x skips the whole part"""
+    if fid[-1] not in "01":
+        return "mid"
+    b = fid[:-1]
+    part = ("keys" if b in ("play", "cue", "sync", "shift", "pfl") else "jog" if b in ("jog", "touch") else
+            "fx" if b.startswith("fx") else "hc" if b.startswith("hc") else
+            "loop" if b in ("loop", "lhalf", "ldbl") else "mix")
+    return part + fid[-1]
+
+
+def cl_ask(fid):
+    """0.8.112: what to do with the control asked for. A knob or fader ends at a known end and a turn has a known
+    way, so its direction is learned too"""
+    fk = CL_BY_ID[fid][2]
+    b = fid[:-1]
+    if fk == "b":
+        return "hold it down for a second" if b == "shift" else "press it"
+    if fk == "r":
+        return "turn it clockwise"
+    return ("move it to the + (faster) end" if b == "tempo" else "push it all the way up" if b == "vol" else
+            "move it all the way to B" if fid == "xf" else "turn it all the way right")
+
+
+def cl_mirror(m, fid):
+    """0.8.112: deck B's control `fid` was learned. If it is deck A's number on another channel, the rest of deck A's
+    controls on that channel are deck B's too: those not in the map yet are added. -> the functions added"""
+    a, b = m.get(fid[:-1] + "0"), m.get(fid)
+    if fid[-1] != "1" or not a or not b or a[1] != b[1] or a[0] & 0xF0 != b[0] & 0xF0 or a[0] == b[0]:
+        return []
+    out, used = [], {cl_key(v[0], v[1]) for v in m.values()}
+    for f in CL_IDS:
+        v = m.get(f)
+        if f[-1] != "0" or not v or v[0] & 0x0F != a[0] & 0x0F:
+            continue
+        st, twin = v[0] & 0xF0 | b[0] & 0x0F, f[:-1] + "1"
+        if twin not in m and cl_key(st, v[1]) not in used:
+            m[twin] = [st] + list(v[1:])
+            used.add(cl_key(st, v[1]))
+            out.append(twin)
+    return out
 
 
 def cl_key(st, d1):
@@ -10134,6 +10178,8 @@ class Ctl:
                 self.handle(now, *m)
             except Exception as ex:                # one bad message must never stop the mix
                 print("ctl:", m, ex, file=sys.stderr, flush=True)
+        if self.app.cl is not None:
+            self.app.cl_tick(now)
         if self.fade:
             self.fade_tick()
         for di, d in enumerate(self.app.decks):   # the jog let go: the bend ends
@@ -10206,6 +10252,9 @@ class Ctl:
             else:
                 self.msb14[fid] = d2                # the high half, if a low one follows
                 v = d2 / 127.0
+            if fid == "mst":
+                self.go_main(1.0 - v if inv else v)
+                return
             if duo and not self.go_pick(fid, 1.0 - v if inv else v):
                 return
             if lev and not self.go_level(fid, 1.0 - v if inv else v):
@@ -14626,7 +14675,8 @@ class App:
             self.toast("Plug in a controller first", 2.0)
             return
         self.cl = {"ui": ui, "i": 0, "top": 0, "wait": ui == "setup", "t": 0.0, "log": [], "ign": set(),
-                   "map": {} if ui == "setup" else {k: list(v) for k, v in (c.lprof or {}).items()}}
+                   "map": {k: list(v) for k, v in (c.lprof or {}).items()},   # 0.8.112: setup too: skipped = kept
+                   "new": set(), "skip": set(), "acc": {}, "hold": None, "last": None, "msg": "", "msg_t": 0.0}
 
     def cl_save(self):
         cl, c = self.cl, self.ctl
@@ -14665,43 +14715,119 @@ class App:
         if not cl["wait"] or cl["i"] < (cl["ui"] == "edit"):
             return
         now = time.monotonic()
-        if now < cl["t"] or (cl["ui"] == "setup" and key in cl["ign"]):
-            return
         f = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")]
         if self.ctl.go and key in ((0x94, 0), (0x95, 0)):
             return                                  # Mixtrack Go: a MODE tap; SHIFT is MODE held (its own note)
-        mode, inv = None, 0
-        if f[2] == "b":
-            mode = "n" if kind == 0x90 and d2 > 0 else "c" if kind == 0xB0 and d2 in (0, 127) else None
-            inv = 1 if kind == 0xB0 and d2 == 0 else 0     # a button that sends 0 when pressed
-        elif f[2] == "a":
-            mode = "a" if kind == 0xB0 else "p" if kind == 0xE0 else None
-        elif kind == 0xB0 and d2 not in (0, 64):
-            mode = "r64" if 32 < d2 < 96 else "r2"
-        if mode is None:
+        if cl["ui"] == "setup" and key in cl["ign"]:
+            was = next((k for k, v in cl["map"].items() if cl_key(v[0], v[1]) == key), None)
+            if was and key != cl["last"] and (kind != 0x90 or d2) and now >= cl["t"]:
+                cl["msg"], cl["msg_t"] = f"that one is {CL_BY_ID[was][1]} already", now + 3.0
             return
-        m = cl["map"]
-        for k2 in [k2 for k2, v in m.items() if cl_key(v[0], v[1]) == key]:
+        if now < cl["t"]:
+            return
+        if f[2] == "b":
+            mode = "n" if kind == 0x90 else "c" if kind == 0xB0 and d2 in (0, 127) else None
+            h = cl["hold"]
+            if h is not None and h[0] == key and d2 != h[3]:     # let go too soon
+                cl["hold"] = None
+                cl["msg"], cl["msg_t"] = "hold it longer", now + 3.0
+                return
+            if mode is None or (mode == "n" and not d2):
+                return
+            inv = 1 if kind == 0xB0 and d2 == 0 else 0     # a button that sends 0 when pressed
+            if f[0][:-1] == "shift":                # 0.8.112: held, not tapped: some send another note for a tap
+                if h is None or h[0] != key:
+                    cl["hold"] = (key, now, [cl_status(st), key[1], mode, inv], d2)
+                return
+            self.cl_learn(now, [cl_status(st), key[1], mode, inv])
+        elif f[2] == "a":
+            if kind not in (0xB0, 0xE0) or (kind == 0xB0 and (key[0], key[1] - 0x20) in cl["acc"]):
+                return                              # (the low half of a 14-bit control)
+            a = cl["acc"].get(key)
+            if a is None:
+                cl["acc"][key] = [d2, d2, d2, now]  # lowest, highest, last, when it last moved
+            else:
+                a[0], a[1] = min(a[0], d2), max(a[1], d2)
+                if abs(d2 - a[2]) > 1 or d2 in (0, 127) and d2 != a[2]:
+                    a[2], a[3] = d2, now
+        elif kind == 0xB0 and d2 not in (0, 64):
+            r64 = 32 < d2 < 96
+            a = cl["acc"].setdefault(key, [0, 0])
+            a[0] += 1
+            a[1] += d2 - 64 if r64 else d2 if d2 < 64 else d2 - 128
+            if a[0] >= 3 and a[1]:
+                self.cl_learn(now, [cl_status(st), key[1], "r64" if r64 else "r2", int(a[1] < 0)])
+
+    def cl_tick(self, now):
+        """0.8.112: SHIFT held long enough; a knob or fader that came to rest at its end: which end is its direction"""
+        cl = self.cl
+        if not cl["wait"] or cl["i"] < (cl["ui"] == "edit"):
+            return
+        h = cl["hold"]
+        if h is not None and now - h[1] >= 0.6:
+            self.cl_learn(now, h[2])
+            return
+        for key, a in list(cl["acc"].items()):
+            if len(a) != 4 or now - a[3] < 0.4 or a[1] - a[0] < 32:
+                continue
+            if 15 < a[2] < 112:
+                cl["msg"], cl["msg_t"] = "all the way to the end, please", now + 1.0
+                continue
+            fid = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")][0]
+            # tempo: ZeroJ's faders run from + to -, as the DDJ-SB2's
+            inv = int((a[2] < 64) != (fid[:-1] == "tempo"))
+            self.cl_learn(now, [key[0], key[1], "p" if key[0] & 0xF0 == 0xE0 else "a", inv])
+            return
+
+    def cl_learn(self, now, v):
+        """the control asked for is `v`: into the map, then the next one"""
+        cl, m = self.cl, self.cl["map"]
+        key = cl_key(v[0], v[1])
+        fid, label = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")][:2]
+        was = [k for k, o in m.items() if cl_key(o[0], o[1]) == key and k != fid]
+        for k2 in was:
             del m[k2]                               # one control, one job
-        m[f[0]] = [cl_status(st), key[1], mode, inv]
-        cl["ign"].update({key, (key[0], key[1] + 0x20)})
-        cl["t"] = now + 0.5
+        m[fid] = v
+        cl["ign"].add(key)
+        if v[2] == "a" and key[1] < 0x20:           # a knob's low half (only a knob's: the Mixtrack Go's SHIFT is PLAY + 20)
+            cl["ign"].add((key[0], key[1] + 0x20))
+        cl["t"], cl["last"], cl["hold"], cl["acc"], cl["msg"] = now + 0.5, key, None, {}, ""
+        cl["new"].add(fid)
+        cl["skip"].discard(fid)
         if cl["ui"] == "edit":
             cl["wait"] = False
             self.cl_save()
-            self.toast(f"{f[1]}: {cl_text(*key)}", 1.2)
+            self.toast(f"{label}: {cl_text(*key)}" + (f" (was {CL_BY_ID[was[0]][1]})" if was else ""), 1.2 + bool(was))
             return
-        cl["i"] += 1
-        if cl["i"] >= len(CL_FUNCS):
-            self.cl_done()
+        more = cl_mirror(m, fid)
+        if more:
+            cl["new"].update(more)
+            cl["ign"].update(cl_key(m[k][0], m[k][1]) for k in more)
+            cl["msg"], cl["msg_t"] = f"deck B is like A: {len(more)} more filled in", now + 4.0
+        self.cl_next()
+
+    def cl_next(self, sect=False):
+        """0.8.112: on to the next control to ask for: not one filled in from deck A, nor one deck A hasn't got"""
+        cl = self.cl
+        at, first = cl_sect(CL_IDS[cl["i"]]), True
+        cl["acc"], cl["hold"] = {}, None
+        while cl["i"] < len(CL_IDS):
+            fid = CL_IDS[cl["i"]]
+            if not first and not (sect and cl_sect(fid) == at) and fid not in cl["new"] and \
+                    not (fid[-1] == "1" and fid[:-1] + "0" in cl["skip"]):
+                return
+            if fid not in cl["new"] and fid not in cl["map"]:
+                cl["skip"].add(fid)
+            cl["i"], first = cl["i"] + 1, False
+        self.cl_done()
 
     def cl_done(self):
         cl = self.cl
-        if cl["map"]:
+        if cl["new"]:                               # 0.8.112: nothing learned: the map stays as it was
             self.cl_save()
             self.toast(f"Controller saved: {len(cl['map'])} of {len(CL_FUNCS)}")
             self.cl = {"ui": "test", "i": 0, "top": 0, "wait": False, "t": 0.0, "log": [], "ign": set(),
-                       "map": cl["map"]}
+                       "map": cl["map"], "msg": "", "msg_t": 0.0}
         else:
             self.cl = None
 
@@ -14712,13 +14838,17 @@ class App:
         if ui == "setup":
             if back:
                 self.cl_done()
-            elif k in ("right", "c", "enter", "space"):
-                cl["i"] += 1                        # skip: the controller has none
-                if cl["i"] >= len(CL_FUNCS):
-                    self.cl_done()
+            elif k in ("right", "c", "enter", "space", "down", "x"):
+                cl["msg"] = ""
+                self.cl_next(k in ("down", "x"))    # skip: the controller has none, or the map has it right
             elif k in ("left", "z"):
-                cl["i"] = (cl["i"] - 1) % len(CL_FUNCS)
-                cl["ign"].discard(cl_key(*cl["map"].get(CL_FUNCS[cl["i"]][0], [0, 0])[:2]))
+                cl["i"] = max(0, cl["i"] - 1)
+                fid = CL_IDS[cl["i"]]
+                cl["acc"], cl["hold"], cl["msg"], cl["last"] = {}, None, "", None
+                cl["new"].discard(fid)
+                cl["skip"].discard(fid)
+                if fid in cl["map"]:
+                    cl["ign"].discard(cl_key(*cl["map"][fid][:2]))
             return
         if ui == "test":
             if back or k in ("enter", "space"):
@@ -14737,7 +14867,7 @@ class App:
             self.cl = None
         elif k in ("enter", "space"):
             if cl["i"]:
-                cl["wait"], cl["t"] = True, 0.0
+                cl["wait"], cl["t"], cl["acc"], cl["hold"], cl["msg"] = True, 0.0, {}, None, ""
             else:
                 cl["map"] = {}
                 self.cl_save()
@@ -14795,7 +14925,7 @@ class App:
             fid, label, fk, _ = CL_FUNCS[i - edit]
             v = cl["map"].get(fid)
             if sel and cl["wait"]:
-                t, tc = {"b": "press it", "a": "move it", "r": "turn it"}[fk], CUE_COL
+                t, tc = {"b": "hold it" if fid[:-1] == "shift" else "press it", "a": "move it", "r": "turn it"}[fk], CUE_COL
             elif v:
                 t, tc = cl_text(v[0], v[1]) + (" inv" if v[3] else ""), SEL_TXT
             else:
@@ -14804,11 +14934,14 @@ class App:
             lcd(W - 3 - len(t[:16]) * 6, yy + 3, t, tc, 16)
         pos = f"{cur + 1 - edit}/{len(CL_FUNCS)}" if cur >= edit else ""
         dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+        ask = cl_ask(CL_IDS[cur - edit]) if cl["wait"] and cur >= edit else ""
+        note = cl["msg"] if time.monotonic() < cl["msg_t"] else ""
         if ui == "setup":
-            lcd(4, y + 2, f"{pos}  press, move or turn it", TXT, 52)
-            lcd(4, y + 13, "c skip  z prev  esc back: saves + stops", DIM, 52)   # 0.8.83 ux: esc back
+            lcd(4, y + 2, f"{pos}  {note or ask}", CUE_COL if note else TXT, 52)
+            has = CL_IDS[cur] in cl["map"]
+            lcd(4, y + 13, f"c {'keep' if has else 'skip'}  x next part  z prev  esc save + stop", DIM, 52)
         elif cl["wait"]:
-            lcd(4, y + 2, "press, move or turn the control", TXT, 52)
+            lcd(4, y + 2, note or ask, CUE_COL if note else TXT, 52)
             lcd(4, y + 13, "esc back", DIM, 52)
         else:
             lcd(4, y + 2, "enter learn  z clear  c invert", TXT, 52)

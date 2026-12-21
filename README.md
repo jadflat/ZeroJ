@@ -208,7 +208,9 @@ Any class-compliant USB MIDI DJ controller can be taught. Plug it in, then menu 
 
 - **Set up controller**: ZeroJ asks for each control in turn (PLAY, CUE, SYNC, SHIFT, headphone CUE, jog,
   jog touch, volume, EQ, gain, tempo, filter, FX buttons and knob, hot cues, loop buttons for each deck;
-  then crossfader, BROWSE and LOAD). Press, move or turn it. c skips one the controller hasn't got,
+  then crossfader, BROWSE, LOAD and master level). Press it, turn it clockwise, or move it all the way to the end the
+  page names: that also tells ZeroJ which way it runs. If deck B sends deck A's numbers on another channel, the rest of
+  deck B is filled in for you. c skips one the controller hasn't got (or keeps the job it has), x skips the whole part,
   z goes back, esc saves what was learned and stops.
 - **Test controller**: shows what each control sends and the job it has. Nothing acts on this page.
 - **Edit mapping**: enter learns one control again, z clears it, c turns a knob, fader or jog the

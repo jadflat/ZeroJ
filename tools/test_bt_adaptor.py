@@ -505,20 +505,156 @@ def controller_decks_told_apart_by_channel():
     assert Z.cl_find(one, 0x95, 0) == "play0"               # an unused channel: the only match
 
 
-@test
-def setup_learns_the_same_note_on_both_decks():
-    f = Fake()
+def wizard(prof=None, go=True, ui="setup"):
+    """the Set up controller page on a fake app, with a clock of its own -> (app, send, wait)"""
+    f = Z.App.__new__(Z.App)
+    f.cfg, f.said, f.cfg_dirty = {}, [], 0.0
+    f.toast = lambda t, *a, **k: f.said.append(t)
     f.ctl = Fake()
-    f.ctl.go = False
-    ids = [x[0] for x in Z.CL_FUNCS]
-    f.cl = {"ui": "setup", "i": ids.index("play0"), "wait": True, "t": 0.0, "ign": set(), "map": {}, "log": []}
-    Z.App.cl_midi(f, 0x90, 0, 127)
-    f.cl["i"], f.cl["t"] = ids.index("play1"), 0.0
-    Z.App.cl_midi(f, 0x90, 0, 127)                          # A PLAY again: refused
-    assert "play1" not in f.cl["map"]
-    Z.App.cl_midi(f, 0x91, 0, 127)
-    assert f.cl["map"] == {"play0": [0x90, 0, "n", 0], "play1": [0x91, 0, "n", 0]}, f.cl["map"]
-    assert Z.cl_status(0x83) == 0x93 and Z.cl_status(0xB5) == 0xB5
+    f.ctl.fd, f.ctl.card, f.ctl.go, f.ctl.ddj = 1, (2, "Go"), go, False
+    f.ctl.lprof, f.ctl.lmap, f.ctl.cname = prof, None, "X"
+    f.ctl.load_prof = lambda: None
+    f.clock = 100.0
+    f.cl = None
+    f.cl_open(ui)
+
+    def at(fn, *a):
+        real = Z.time.monotonic
+        Z.time.monotonic = lambda: f.clock
+        try:
+            fn(*a)
+        finally:
+            Z.time.monotonic = real
+
+    def wait(t):
+        for _ in range(round(t / 0.1)):
+            f.clock += 0.1
+            if f.cl is not None:
+                at(f.cl_tick, f.clock)
+
+    def send(*msgs):
+        for m in msgs:
+            at(f.cl_midi, *m)
+            f.clock += 0.02
+    return f, send, wait
+
+
+def asked(f):
+    return Z.CL_IDS[f.cl["i"]] if f.cl and f.cl["ui"] == "setup" else None
+
+
+@test
+def setup_learns_a_mixtrack_go():
+    f, send, wait = wizard()
+
+    def press(st, n):
+        send((st, n, 127))
+        wait(0.7)
+        send((st & 0x8F, n, 0))
+        wait(0.6)
+
+    def sweep(st, n, vals):
+        send(*[(st, n, v) for v in vals])
+        wait(1.2)
+    up = (60, 90, 127)
+    assert asked(f) == "play0"
+    press(0x90, 0x00)
+    press(0x90, 0x01)
+    assert asked(f) == "sync0"
+    press(0x90, 0x00)                                       # PLAY again: refused, and it says why
+    assert asked(f) == "sync0" and "A PLAY already" in f.cl["msg"], f.cl["msg"]
+    press(0x90, 0x02)
+    assert asked(f) == "shift0"
+    send((0x90, 0x20, 127), (0x80, 0x20, 0))                # SHIFT tapped: not enough
+    assert asked(f) == "shift0" and "longer" in f.cl["msg"]
+    press(0x90, 0x20)                                       # 32 above PLAY: not PLAY's low half
+    assert asked(f) == "pfl0"
+    press(0x90, 0x1B)
+    send((0x90, 0x50, 127), (0xB0, 0x06, 1), (0xB0, 0x06, 1), (0xB0, 0x06, 2))
+    wait(0.6)
+    assert f.cl["map"]["jog0"] == [0xB0, 0x06, "r2", 0] and asked(f) == "touch0"
+    press(0x90, 0x50)
+    sweep(0xB0, 0x16, (0, 20, 60))                          # not to the end: it waits
+    assert asked(f) == "vol0" and "all the way" in f.cl["msg"]
+    sweep(0xB0, 0x16, up)
+    assert f.cl["map"]["vol0"] == [0xB0, 0x16, "a", 0] and asked(f) == "hi0"
+    f.cl_key("c"), f.cl_key("c"), f.cl_key("c"), f.cl_key("c")
+    assert asked(f) == "tempo0"
+    sweep(0xB0, 0x09, up)                                   # + is its high end: inverted, as in the built-in map
+    assert f.cl["map"]["tempo0"] == Z._go_prof()["tempo0"]
+    sweep(0xB0, 0x1A, (127, 60, 90, 127))                   # already at the end: away and back
+    assert f.cl["map"]["filt0"] == [0xB0, 0x1A, "a", 0] and asked(f) == "fx10"
+    f.cl_key("x")
+    assert asked(f) == "hc10"
+    f.cl_key("x"), f.cl_key("x")
+    assert asked(f) == "play1"
+    press(0x91, 0x00)                                       # deck B: the same numbers on channel 2
+    want = {k: v for k, v in Z._go_prof().items() if k[-1] in "01"}
+    assert f.cl["map"] == want, (f.cl["map"], want)
+    assert asked(f) == "xf"                                 # and nothing deck A hasn't got is asked for
+    sweep(0xBF, 0x08, up)
+    send(*[(0xBF, 0x00, 127)] * 3)
+    wait(0.6)
+    assert f.cl["map"]["brw"][3] == 1                       # turned clockwise, counts down: inverted
+    f.cl_key("c"), f.cl_key("c"), f.cl_key("c")
+    assert asked(f) == "mst"
+    sweep(0xBF, 0x0A, (90, 50, 0))
+    assert f.cl["ui"] == "test" and f.cfg["ctl_prof"]["Go"]["mst"] == [0xBF, 0x0A, "a", 1]
+
+
+@test
+def setup_keeps_the_map_it_starts_from():
+    old = Z._go_prof()
+    f, send, wait = wizard(old)
+    f.cl_key("c")
+    f.cl_key("esc")
+    assert f.cl is None and f.cfg == {}                     # nothing learned: nothing saved
+    f, send, wait = wizard(old)
+    send((0x90, 0x33, 127))
+    f.cl_key("esc")
+    assert f.cfg["ctl_prof"]["Go"] == dict(old, play0=[0x90, 0x33, "n", 0])
+    f, send, wait = wizard(old)
+    send((0x90, 0x33, 127))
+    wait(0.6)
+    f.cl_key("z")                                           # back: the same control may be given again
+    assert asked(f) == "play0"
+    send((0x90, 0x33, 127))
+    assert asked(f) == "cue0"
+
+
+@test
+def edit_learns_one_control():
+    f, send, wait = wizard(Z._go_prof(), ui="edit")
+    f.cl["i"] = Z.CL_IDS.index("gain0") + 1
+    f.cl_key("enter")
+    send((0xB0, 0x16, 60), (0xB0, 0x36, 5), (0xB0, 0x16, 0), (0xB0, 0x36, 90))     # with a low half
+    wait(0.6)
+    m = f.cfg["ctl_prof"]["Go"]
+    assert m["gain0"] == [0xB0, 0x16, "a", 1] and "vol0" not in m and not f.cl["wait"]
+    assert "was A VOLUME" in f.said[-1], f.said
+
+
+@test
+def deck_b_is_not_guessed_when_its_numbers_differ():
+    m = {"play0": [0x90, 1, "n", 0], "cue0": [0x90, 2, "n", 0], "play1": [0x90, 9, "n", 0]}
+    assert Z.cl_mirror(m, "play1") == [] and "cue1" not in m
+    m["play1"] = [0x91, 1, "n", 0]
+    m["lda"] = [0x91, 2, "n", 0]                            # that number has a job: left alone
+    assert Z.cl_mirror(m, "play1") == [] and "cue1" not in m
+
+
+@test
+def a_learned_master_level_knob():
+    app = Fake()
+    app.cfg = {}
+    c = Z.Ctl(app)
+    got = []
+    c.go_main = lambda v: got.append(round(v, 2))
+    c.lprof = {"mst": [0xB0, 0x0A, "a", 1]}
+    c.lmap = {(0xB0, 0x0A): "mst"}
+    c.learned(0.0, 0xB0, 0x0A, 127)
+    c.learned(0.0, 0xB0, 0x0A, 0)
+    assert got == [0.0, 1.0], got
 
 
 @test

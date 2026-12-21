@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.112
+
+- Set up controller: it learns which way each fader, knob and jog wheel runs; says so when a control already has a job;
+  fills in deck B when it sends deck A's numbers on another channel; asks for SHIFT held, not tapped; asks for a
+  MASTER LEVEL knob; x skips a whole part, and what deck A hasn't got is not asked for on deck B.
+- Set up controller starts from the controller's map: a skipped control keeps its job, and leaving without learning
+  anything changes nothing.
+- Fixed: after PLAY was learned, a SHIFT 32 notes above it (Numark Mixtrack Go) was ignored.
+
 ## 0.8.111
 
 - An update always starts its own code: the start-up cache could keep the last version when the new file had the same size.
