@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.113
+
+- Set up controller: a fader moved from one end to the other has to stay there a moment, so a pause at the wrong end no
+  longer learns it backwards; a control that was kept can't be taken by a later one; a DDJ-SB2 keeps its own controls
+  when only some are changed.
+- Numark Mixtrack Go: known without a saved map when another MIDI device is plugged in; FADE FX no longer leaves the
+  other effects turned low or comes back as the effect to restore.
+
 ## 0.8.112
 
 - Set up controller: it learns which way each fader, knob and jog wheel runs; says so when a control already has a job;

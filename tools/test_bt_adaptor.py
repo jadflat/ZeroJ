@@ -514,6 +514,7 @@ def wizard(prof=None, go=True, ui="setup"):
     f.ctl.fd, f.ctl.card, f.ctl.go, f.ctl.ddj = 1, (2, "Go"), go, False
     f.ctl.lprof, f.ctl.lmap, f.ctl.cname = prof, None, "X"
     f.ctl.load_prof = lambda: None
+    f.ctl.prof_now = lambda: Z.Ctl.prof_now(f.ctl)
     f.clock = 100.0
     f.cl = None
     f.cl_open(ui)
@@ -555,7 +556,7 @@ def setup_learns_a_mixtrack_go():
 
     def sweep(st, n, vals):
         send(*[(st, n, v) for v in vals])
-        wait(1.2)
+        wait(1.6)
     up = (60, 90, 127)
     assert asked(f) == "play0"
     press(0x90, 0x00)
@@ -603,6 +604,26 @@ def setup_learns_a_mixtrack_go():
 
 
 @test
+def a_pause_at_the_wrong_end_is_not_learned():
+    f, send, wait = wizard(None)
+    while asked(f) != "vol0":
+        f.cl_key("c")
+    send(*[(0xB0, 0x16, v) for v in (127, 60, 0)])          # on its way: down first
+    wait(0.8)
+    assert asked(f) == "vol0" and "stay there" in f.cl["msg"], f.cl["msg"]
+    send(*[(0xB0, 0x16, v) for v in (60, 127)])             # then to the end asked for
+    wait(0.8)
+    assert f.cl["map"]["vol0"] == [0xB0, 0x16, "a", 0] and asked(f) != "vol0"
+    fid = asked(f)
+    wait(0.5)
+    send(*[(0xB0, 0x17, v) for v in (0, 60, 127)])          # straight from the other end: it only takes longer
+    wait(0.8)
+    assert asked(f) == fid
+    wait(1.0)
+    assert f.cl["map"][fid] == [0xB0, 0x17, "a", 0] and asked(f) != fid
+
+
+@test
 def setup_keeps_the_map_it_starts_from():
     old = Z._go_prof()
     f, send, wait = wizard(old)
@@ -620,6 +641,110 @@ def setup_keeps_the_map_it_starts_from():
     assert asked(f) == "play0"
     send((0x90, 0x33, 127))
     assert asked(f) == "cue0"
+
+
+@test
+def setup_keeps_a_kept_control_from_being_taken():
+    f, send, wait = wizard(Z._go_prof())
+    f.cl_key("c")                                           # A PLAY kept
+    send((0x90, 0x00, 127))                                 # and pressed again at A CUE
+    assert asked(f) == "cue0" and f.cl["map"]["play0"][:2] == [0x90, 0] and "A PLAY already" in f.cl["msg"]
+
+
+@test
+def setup_saves_a_control_learned_then_gone_back_to():
+    f, send, wait = wizard(None)
+    send((0x90, 0x33, 127))
+    wait(0.6)
+    f.cl_key("z")
+    f.cl_key("esc")
+    assert f.cfg["ctl_prof"]["Go"] == {"play0": [0x90, 0x33, "n", 0]}, f.cfg
+
+
+@test
+def setup_never_takes_a_knobs_low_half():
+    f, send, wait = wizard(None, go=False)
+    f.cl["i"] = Z.CL_IDS.index("vol0")                      # the low half is heard first
+    send((0xB0, 0x33, 20), (0xB0, 0x13, 10), (0xB0, 0x33, 90), (0xB0, 0x13, 127), (0xB0, 0x33, 127))
+    wait(1.6)
+    assert f.cl["map"]["vol0"] == [0xB0, 0x13, "a", 0], f.cl["map"]
+    f.cl["i"] = Z.CL_IDS.index("play0")
+    send((0x90, 0x0B, 127))
+    wait(0.6)
+    f.cl["i"] = Z.CL_IDS.index("play1")
+    send((0x91, 0x0B, 127))                                 # deck B filled in: its volume's low half too
+    wait(0.6)
+    assert f.cl["map"]["vol1"][:2] == [0xB1, 0x13]
+    f.cl["i"] = Z.CL_IDS.index("xf")
+    send((0xB1, 0x13, 10), (0xB1, 0x33, 0), (0xB1, 0x13, 127), (0xB1, 0x33, 127))
+    wait(0.6)
+    assert asked(f) == "xf" and "xf" not in f.cl["map"]
+
+
+@test
+def setup_says_what_to_do_with_a_fader_near_its_end():
+    f, send, wait = wizard(None, go=False)
+    f.cl["i"] = Z.CL_IDS.index("vol0")
+    send((0xB0, 0x13, 110), (0xB0, 0x13, 127))
+    wait(0.6)
+    assert asked(f) == "vol0" and "middle and back" in f.cl["msg"]
+    send((0xB0, 0x13, 60))
+    wait(0.6)
+    send((0xB0, 0x13, 127))
+    wait(0.6)
+    assert f.cl["map"]["vol0"] == [0xB0, 0x13, "a", 0]
+
+
+@test
+def edit_goes_back_to_the_built_in_map():
+    f, send, wait = wizard(dict(Z._go_prof(), play0=[0x90, 0x33, "n", 0]), ui="edit")
+    f.ctl.load_prof = lambda: setattr(f.ctl, "lprof", Z._go_prof())
+    f.cl_key("enter")
+    assert f.cfg["ctl_prof"] == {} and f.cl["map"] == Z._go_prof()
+    f.cl["i"] = Z.CL_IDS.index("play0") + 1
+    f.cl_key("enter")
+    send((0x90, 0x34, 127))
+    assert len(f.cfg["ctl_prof"]["Go"]) == 25               # the rest of the built-in map stays
+
+
+@test
+def ddj_sb2_keeps_the_rest_of_its_own_map():
+    for ui in ("setup", "edit"):
+        f, send, wait = wizard(None, go=False, ui="test")
+        f.ctl.ddj = True
+        f.cl_open(ui)
+        assert len(f.cl["map"]) == len(Z.CL_IDS) - 1        # all but MASTER LEVEL, which sends nothing
+        if ui == "edit":
+            f.cl_key("enter")                               # the built-in map: the page has it again
+            assert f.cfg["ctl_prof"] == {} and len(f.cl["map"]) == len(Z.CL_IDS) - 1
+            f.cl["i"] = 1
+            f.cl_key("enter")
+        send((0x90, 0x70, 127))                             # A PLAY on another button
+        if ui == "setup":
+            f.cl_key("esc")
+        m = f.cfg["ctl_prof"]["Go"]
+        assert m["play0"] == [0x90, 0x70, "n", 0] and m["jog1"] == [0xB1, 0x21, "r64", 0]
+        assert m["brw"] == [0xB6, 0x40, "r2", 0] and m["vol1"] == [0xB1, 0x13, "a", 0]
+    f, send, wait = wizard(None, go=False, ui="test")
+    f.ctl.ddj = True
+    f.cl_open("setup")
+    f.cl_key("esc")
+    assert f.cl is None and "ctl_prof" not in f.cfg         # nothing learned: nothing saved
+
+
+@test
+def an_effect_chosen_after_fade_fx_is_at_full():
+    app, c, _ = go_ctl()
+    f = Z.App.__new__(Z.App)
+    f.decks, f.ctl, f.cfg, f.fx_buttons, f.fx_last = app.decks, c, {}, [1, 2, 3], 0
+    f.pop, f.fx_dirs = lambda *a, **k: None, lambda: None
+    d = app.decks[0]
+    d.name = "A"
+    for choose in (lambda: f.fx_cycle(0), lambda: f.fxpick_key("enter")):
+        f.fxpick = [0, 0, 7]
+        d.c.fx, d.c.fx_k, d.c.fx_k_on = 0, 0.02, 1          # as FADE FX left it
+        choose()
+        assert d.c.fx and not d.c.fx_k_on
 
 
 @test
@@ -641,6 +766,47 @@ def deck_b_is_not_guessed_when_its_numbers_differ():
     m["play1"] = [0x91, 1, "n", 0]
     m["lda"] = [0x91, 2, "n", 0]                            # that number has a job: left alone
     assert Z.cl_mirror(m, "play1") == [] and "cue1" not in m
+    m = {"tempo0": [0xE0, 0, "p", 0], "filt0": [0xB0, 5, "a", 0], "tempo1": [0xE1, 0, "p", 0]}
+    assert Z.cl_mirror(m, "tempo1") == []                   # pitch bends have no number to compare
+
+
+@test
+def mixtrack_go_mode_is_never_play():
+    one = {(0x90, 0): "play0"}
+    assert Z.cl_find(one, 0x94, 0) == "play0" and Z.cl_find(one, 0x94, 0, True) is None
+    app, c, _ = go_ctl()
+    app.play = lambda d: app.__dict__.setdefault("played", d)
+    c.lprof, c.lmap = {"play0": [0x90, 0, "n", 0]}, one
+    c.learned(0.0, 0x94, 0x00, 127)
+    assert not hasattr(app, "played") and c.go_mode == [1, 0]
+
+
+@test
+def mixtrack_go_learned_pad_has_one_light():
+    app, c, sent = go_ctl()
+    c.card = (2, "Go")
+    app.cfg["ctl_prof"] = {"Go": {"hc10": [0x94, 0x14, "n", 0]}}
+    c.load_prof()
+    app.decks[0].hot[0], c.go_mode[0] = 1.0, 2
+    c.lights()
+    sent.clear()
+    c.lights()
+    assert sent == [], sent
+
+
+@test
+def fade_fx_is_not_left_on_by_the_effect_list():
+    app, c, _ = go_ctl()
+    app.fxpick_open = lambda *a: None
+    c.go_msg(0.0, 0x9F, 0x46, 127)
+    app.eng.xf = 0.35
+    c.fade_tick()
+    c.fx_button(0, 1)                                       # held
+    c.fade_tick()
+    c.fx_button(0, 2)                                       # another pressed: the effect list
+    app.eng.xf = 0.0
+    c.fade_tick()
+    assert app.decks[0].c.fx == 0
 
 
 @test
@@ -986,15 +1152,17 @@ def mixtrack_go_fade_fx():
 
 @test
 def controller_card_can_be_chosen():
-    old = Z.ctl_cards
+    old, usb = Z.ctl_cards, Z.card_usb
     Z.ctl_cards = lambda: [(0, "Foo"), (1, "Bar")]
     try:
         assert Z.ctl_card((), "Bar") == (1, "Bar")
         assert Z.ctl_card((), "1") == (1, "Bar")
         assert Z.ctl_card(("Foo",), "") == (0, "Foo")
         assert Z.ctl_card((), "Nope") == (0, "Foo")
+        Z.card_usb = lambda n: Z.GO_USB if n == 1 else ""
+        assert Z.ctl_card((), "") == (1, "Bar")             # a Mixtrack Go is known without a learned map
     finally:
-        Z.ctl_cards = old
+        Z.ctl_cards, Z.card_usb = old, usb
 
 
 def main():

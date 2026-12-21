@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.112"
+VERSION = "0.8.113"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -9730,6 +9730,8 @@ def cl_mirror(m, fid):
     a, b = m.get(fid[:-1] + "0"), m.get(fid)
     if fid[-1] != "1" or not a or not b or a[1] != b[1] or a[0] & 0xF0 != b[0] & 0xF0 or a[0] == b[0]:
         return []
+    if b[0] & 0xF0 == 0xE0:                         # a pitch bend has no number: it proves nothing
+        return []
     out, used = [], {cl_key(v[0], v[1]) for v in m.values()}
     for f in CL_IDS:
         v = m.get(f)
@@ -9751,12 +9753,19 @@ def cl_key(st, d1):
     return (k, 0 if k & 0xF0 == 0xE0 else d1)
 
 
-def cl_find(lmap, st, d1):
+def cl_own(v):
+    """the keys a mapped control sends on: its own, and a CC knob's low half"""
+    k = cl_key(v[0], v[1])
+    return {k, (k[0], k[1] + 0x20)} if v[2] == "a" and k[1] < 0x20 else {k}
+
+
+def cl_find(lmap, st, d1, exact=False):
     """The function a learned map has for a message, or None: this very channel first; else (0.8.16: one
-    control can arrive on any channel) the only control with that number, if nothing was learned on this channel."""
+    control can arrive on any channel) the only control with that number, if nothing was learned on this channel.
+    exact: this channel only (Mixtrack Go: its MODE is PLAY's number on another channel)"""
     st, d1 = cl_key(st, d1)
     fid = lmap.get((st, d1))
-    if fid is not None or any((k[0] & 0x0F) == (st & 0x0F) for k in lmap):
+    if fid is not None or exact or any((k[0] & 0x0F) == (st & 0x0F) for k in lmap):
         return fid
     hits = [f for k, f in lmap.items() if k[0] & 0xF0 == st & 0xF0 and k[1] == d1]
     return hits[0] if len(hits) == 1 else None
@@ -9865,7 +9874,7 @@ def ctl_card(known=(), want=""):
         if hit:
             return hit
     for cd in cards:
-        if cd[1] in CTL_NAMES or cd[1] in known:
+        if cd[1] in CTL_NAMES or cd[1] in known or card_usb(cd[0]) == GO_USB:
             return cd
     return cards[0] if cards else None
 
@@ -9965,6 +9974,14 @@ class Ctl:
             f = CL_BY_ID[k]
             if f[2] == "b" and v[2] == "n":
                 self.lled[f[3]] = (0x90 | (v[0] & 0x0F), v[1])
+
+    def prof_now(self):
+        """a copy of the map in use, for Set up and Edit mapping: a learned or built-in one, else a DDJ-SB2's own
+        messages (its MASTER LEVEL sends nothing)"""
+        if self.lprof is None and self.ddj:
+            return {f: [m[0], m[1], "n" if k == "b" else "a" if k == "a" else "r2" if f == "brw" else "r64", 0]
+                    for f, _, k, m in CL_FUNCS if f != "mst"}
+        return {k: list(v) for k, v in (self.lprof or {}).items()}
 
     @property
     def fileno(self):
@@ -10212,7 +10229,7 @@ class Ctl:
         kind = st & 0xF0
         if kind == 0x80:
             kind, d2 = 0x90, 0
-        fid = cl_find(self.lmap, st, d1)
+        fid = cl_find(self.lmap, st, d1, self.go)
         if fid is None and self.go:
             fid = GO_SHIFT.get(cl_key(st, d1))
             if fid is not None and fid not in self.lprof:
@@ -10224,7 +10241,7 @@ class Ctl:
                 return
         lsb = False
         if fid is None and kind == 0xB0 and d1 >= 0x20:
-            fid = cl_find(self.lmap, st, d1 - 0x20)
+            fid = cl_find(self.lmap, st, d1 - 0x20, self.go)
             lsb = fid is not None
         if fid is None:
             return
@@ -10525,7 +10542,8 @@ class Ctl:
             held.clear()
             app.fxpick_open(di, j - 1)
             return
-        held[kind] = (d.c.fx, d.c.fx_p_on)
+        own = self.fade_own is not None and di == self.fade_di     # FADE FX's effect is not one to go back to
+        held[kind] = (0 if own else d.c.fx, d.c.fx_p_on)
         kind = app.fx_buttons[kind - 1]
         if not d.loaded:
             self.pop(f"Deck {d.name}: load a track first")
@@ -10677,6 +10695,8 @@ class Ctl:
             self.send(st, d1, v)
 
     def go_led(self, st, d1, on):
+        if (st, d1) in (self.lmap or {}):           # learned as another control: led() has its light
+            return
         v = 0x7F if on else 0
         if self.leds.get((st, d1)) != v:
             self.leds[(st, d1)] = v
@@ -13605,6 +13625,8 @@ class App:
             self.cfg_dirty = time.monotonic()   # 0.8.82 save: schedule the choice to be written
             d = self.decks[di]
             if d.loaded:                             # on, as a press of that button
+                if self.ctl.go:
+                    d.c.fx_k_on = 0                  # no FX knob: FADE FX may have left it low
                 d.c.fx, d.c.fx_p_on = v, 0
                 self.fx_last = di
             self.pop(f"FX button {j + 1}: {FX_NAMES[v]}", 1.2)
@@ -13617,6 +13639,8 @@ class App:
         if not d.loaded:
             self.toast(f"Deck {d.name}: load a track first")
             return
+        if self.ctl.go:
+            d.c.fx_k_on = 0                      # no FX knob: FADE FX may have left it low
         d.c.fx = (d.c.fx + 1) % len(FX_NAMES)
         self.fx_last = di                        # Del / 0 sweep the deck changed last
         self.fx_dirs()
@@ -14675,7 +14699,7 @@ class App:
             self.toast("Plug in a controller first", 2.0)
             return
         self.cl = {"ui": ui, "i": 0, "top": 0, "wait": ui == "setup", "t": 0.0, "log": [], "ign": set(),
-                   "map": {k: list(v) for k, v in (c.lprof or {}).items()},   # 0.8.112: setup too: skipped = kept
+                   "map": c.prof_now(), "was": c.prof_now(),     # 0.8.112: setup too: skipped = kept
                    "new": set(), "skip": set(), "acc": {}, "hold": None, "last": None, "msg": "", "msg_t": 0.0}
 
     def cl_save(self):
@@ -14691,6 +14715,8 @@ class App:
             prof.pop(c.card[1], None)
         self.cfg_dirty = time.monotonic()
         c.load_prof()
+        if not cl["map"]:                           # forgotten: the built-in map is what the page edits now
+            cl["map"] = c.prof_now()
 
     def cl_midi(self, st, d1, d2):
         """0.3.190: (from Ctl.handle) a message while one of the controller pages is open"""
@@ -14700,8 +14726,8 @@ class App:
         key = cl_key(st, d1)
         if cl["ui"] == "test":
             c = self.ctl
-            fid = cl_find(c.lmap or {}, st, d1)
-            if fid is None and kind == 0xB0 and d1 >= 0x20 and cl_find(c.lmap or {}, st, d1 - 0x20):
+            fid = cl_find(c.lmap or {}, st, d1, c.go)
+            if fid is None and kind == 0xB0 and d1 >= 0x20 and cl_find(c.lmap or {}, st, d1 - 0x20, c.go):
                 return                              # the low half of a 14-bit control: not shown
             what = CL_BY_ID[fid][1] if fid else "built-in map" if c.ddj and c.lmap is None else "-"
             if fid is None and c.go:
@@ -14745,7 +14771,7 @@ class App:
                 return                              # (the low half of a 14-bit control)
             a = cl["acc"].get(key)
             if a is None:
-                cl["acc"][key] = [d2, d2, d2, now]  # lowest, highest, last, when it last moved
+                cl["acc"][key] = [d2, d2, d2, now, d2]  # lowest, highest, last, when it last moved, first
             else:
                 a[0], a[1] = min(a[0], d2), max(a[1], d2)
                 if abs(d2 - a[2]) > 1 or d2 in (0, 127) and d2 != a[2]:
@@ -14768,10 +14794,20 @@ class App:
             self.cl_learn(now, h[2])
             return
         for key, a in list(cl["acc"].items()):
-            if len(a) != 4 or now - a[3] < 0.4 or a[1] - a[0] < 32:
+            if len(a) != 5 or now - a[3] < 0.4:
+                continue
+            if key[0] & 0xF0 == 0xB0 and (key[0], key[1] - 0x20) in cl["acc"]:
+                continue                            # a low half that came before its high one
+            if a[1] - a[0] < 32:
+                if not 15 < a[2] < 112 and now >= cl["msg_t"]:     # it was near that end already
+                    cl["msg"], cl["msg_t"] = "move it to the middle and back", now + 1.0
                 continue
             if 15 < a[2] < 112:
                 cl["msg"], cl["msg_t"] = "all the way to the end, please", now + 1.0
+                continue
+            if (a[4] <= 15 or a[4] >= 112) and (a[4] < 64) != (a[2] < 64) and now - a[3] < 1.0:
+                # 0.8.113: from one end to the other: it may only be on its way back to the end asked for
+                cl["msg"], cl["msg_t"] = "is that the end asked for? stay there", now + 0.3
                 continue
             fid = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")][0]
             # tempo: ZeroJ's faders run from + to -, as the DDJ-SB2's
@@ -14788,9 +14824,7 @@ class App:
         for k2 in was:
             del m[k2]                               # one control, one job
         m[fid] = v
-        cl["ign"].add(key)
-        if v[2] == "a" and key[1] < 0x20:           # a knob's low half (only a knob's: the Mixtrack Go's SHIFT is PLAY + 20)
-            cl["ign"].add((key[0], key[1] + 0x20))
+        cl["ign"].update(cl_own(v))                 # (a low half only for a knob: the Mixtrack Go's SHIFT is PLAY + 20)
         cl["t"], cl["last"], cl["hold"], cl["acc"], cl["msg"] = now + 0.5, key, None, {}, ""
         cl["new"].add(fid)
         cl["skip"].discard(fid)
@@ -14802,7 +14836,8 @@ class App:
         more = cl_mirror(m, fid)
         if more:
             cl["new"].update(more)
-            cl["ign"].update(cl_key(m[k][0], m[k][1]) for k in more)
+            for k in more:
+                cl["ign"].update(cl_own(m[k]))
             cl["msg"], cl["msg_t"] = f"deck B is like A: {len(more)} more filled in", now + 4.0
         self.cl_next()
 
@@ -14816,14 +14851,16 @@ class App:
             if not first and not (sect and cl_sect(fid) == at) and fid not in cl["new"] and \
                     not (fid[-1] == "1" and fid[:-1] + "0" in cl["skip"]):
                 return
-            if fid not in cl["new"] and fid not in cl["map"]:
+            if fid in cl["map"]:
+                cl["ign"].update(cl_own(cl["map"][fid]))    # kept: no later control takes it away
+            elif fid not in cl["new"]:
                 cl["skip"].add(fid)
             cl["i"], first = cl["i"] + 1, False
         self.cl_done()
 
     def cl_done(self):
         cl = self.cl
-        if cl["new"]:                               # 0.8.112: nothing learned: the map stays as it was
+        if cl["new"] or cl["map"] != cl["was"]:     # 0.8.112: nothing learned: the map stays as it was
             self.cl_save()
             self.toast(f"Controller saved: {len(cl['map'])} of {len(CL_FUNCS)}")
             self.cl = {"ui": "test", "i": 0, "top": 0, "wait": False, "t": 0.0, "log": [], "ign": set(),
@@ -14848,7 +14885,7 @@ class App:
                 cl["new"].discard(fid)
                 cl["skip"].discard(fid)
                 if fid in cl["map"]:
-                    cl["ign"].discard(cl_key(*cl["map"][fid][:2]))
+                    cl["ign"] -= cl_own(cl["map"][fid])
             return
         if ui == "test":
             if back or k in ("enter", "space"):
@@ -14929,7 +14966,7 @@ class App:
             elif v:
                 t, tc = cl_text(v[0], v[1]) + (" inv" if v[3] else ""), SEL_TXT
             else:
-                t, tc = ("built in" if c.ddj and edit and not cl["map"] else "-"), DIM
+                t, tc = "-", DIM
             lcd(4, yy + 3, label, col, 20)
             lcd(W - 3 - len(t[:16]) * 6, yy + 3, t, tc, 16)
         pos = f"{cur + 1 - edit}/{len(CL_FUNCS)}" if cur >= edit else ""
