@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.99"
+VERSION = "0.8.111"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -9701,11 +9701,21 @@ CL_BY_ID = {f[0]: f for f in CL_FUNCS}
 
 def cl_key(st, d1):
     """The lookup key of a message: note off as note on, pitch bend without its data.
-    0.8.16: the MIDI channel is not part of it - one control can arrive on any channel."""
-    k = st & 0xF0
-    if k == 0x80:
-        k = 0x90
-    return (k, 0 if k == 0xE0 else d1)
+    The MIDI channel is part of it: many controllers (Numark Mixtrack Go) send the same notes
+    for both decks, told apart by the channel only. cl_find allows for a control on another channel."""
+    k = cl_status(st)
+    return (k, 0 if k & 0xF0 == 0xE0 else d1)
+
+
+def cl_find(lmap, st, d1):
+    """The function a learned map has for a message, or None: this very channel first; else (0.8.16: one
+    control can arrive on any channel) the only control with that number, if nothing was learned on this channel."""
+    st, d1 = cl_key(st, d1)
+    fid = lmap.get((st, d1))
+    if fid is not None or any((k[0] & 0x0F) == (st & 0x0F) for k in lmap):
+        return fid
+    hits = [f for k, f in lmap.items() if k[0] & 0xF0 == st & 0xF0 and k[1] == d1]
+    return hits[0] if len(hits) == 1 else None
 
 
 def cl_status(st):
@@ -9725,8 +9735,67 @@ def cl_text(st, d1, d2=None):
     return t
 
 
-def cl_card_name(cid):
-    return "DDJ-SB2" if cid == "DDJSB2" else cid
+def cl_card_name(cid, usb=""):
+    return "DDJ-SB2" if cid == "DDJSB2" else "Mixtrack Go" if usb == GO_USB else cid
+
+
+# Numark Mixtrack Go: deck A on channel 1, B on 2 with the same numbers; pads and a MODE tap on 5 / 6; the middle on 16
+GO_USB = "15e4:005b"
+GO_MODES = ("HOT CUE", "LOOPS", "FX")
+GO_FADE = (4, 22, 23, 14, 13, 37)                    # FADE FX, SHIFT + FADE FX: ECHO, HPF ECHO, LPF ECHO, REVERB, SPIRAL, SPACE
+GO_HELLO = (0xF0, 0x7E, 0x00, 0x06, 0x01, 0xF7)     # asks who it is: that ends its idle light show (0.8.104)
+
+
+def _go_prof():
+    """its built-in map, in the form of a learned one (cfg ctl_prof)"""
+    p = {"xf": [0xBF, 0x08, "a", 0], "brw": [0xBF, 0x00, "r2", 0], "brp": [0x9F, 0x07, "n", 0],
+         "lda": [0x9F, 0x02, "n", 0], "ldb": [0x9F, 0x03, "n", 0]}
+    for di in (0, 1):
+        for f, n in (("play", 0x00), ("cue", 0x01), ("sync", 0x02), ("shift", 0x20), ("pfl", 0x1B), ("touch", 0x50)):
+            p[f"{f}{di}"] = [0x90 + di, n, "n", 0]
+        for f, n in (("vol", 0x16), ("filt", 0x1A), ("tempo", 0x09)):
+            p[f"{f}{di}"] = [0xB0 + di, n, "a", int(f == "tempo")]     # its tempo faders run the other way
+        p[f"jog{di}"] = [0xB0 + di, 0x06, "r2", 0]
+    return p
+
+
+# the same controls with SHIFT (MODE held): other numbers, the same functions
+GO_SHIFT = {k: v for di in (0, 1) for k, v in (
+    ((0x90 + di, 0x04), f"play{di}"), ((0x90 + di, 0x05), f"cue{di}"), ((0x90 + di, 0x03), f"sync{di}"),
+    ((0x90 + di, 0x54), f"pfl{di}"), ((0xB0 + di, 0x2B), f"jog{di}"))}
+
+
+def go_text(st, d1):
+    """what a Mixtrack Go message outside the map is, for the Test page, or None"""
+    st, d1 = cl_key(st, d1)
+    if (st, d1) in GO_SHIFT:
+        return "SHIFT + " + CL_BY_ID[GO_SHIFT[(st, d1)]][1]
+    if (st, d1) == (0xBF, 0x01):
+        return "SHIFT + BROWSE turn"
+    if (st, d1) == (0xBF, 0x0A):
+        return "MAIN LEVEL"
+    if (st, d1) == (0x9F, 0x48):
+        return "SHIFT + LOAD 1: FILTER/LOW"
+    if st == 0x9F and d1 in (0x46, 0x47):
+        return "FADE FX" if d1 == 0x46 else "SHIFT + FADE FX"
+    if st in (0x90, 0x91) and d1 in (0x46, 0x48):
+        return f"{'AB'[st - 0x90]} {'ACAPEL' if d1 == 0x46 else 'INSTRU'}"
+    if st in (0x94, 0x95):
+        dn = "AB"[st - 0x94]
+        if d1 == 0x00:
+            return f"{dn} MODE"
+        if 0x14 <= d1 <= 0x17 or 0x1C <= d1 <= 0x1F:
+            return ("SHIFT + " if d1 & 0x08 else "") + f"{dn} PAD {(d1 & 3) + 1}"
+    return None
+
+
+def card_usb(card):
+    """the USB id (vendor:product) of ALSA card number `card`, or "" """
+    try:
+        with open(f"/proc/asound/card{card}/usbid") as f:
+            return f.read().strip().lower()
+    except OSError:
+        return ""
 
 
 def ctl_cards():
@@ -9818,6 +9887,12 @@ class Ctl:
         self.msb14 = {}                           # 0.8.16: a knob's high half, for its CC+32 low half
         self.lled = {}
         self.ddj, self.cname, self.halves = False, "", 0
+        self.go, self.builtin = False, False      # a Mixtrack Go; its built-in map is in use
+        self.go_mode = [0, 0]                     # its pads' mode per deck
+        self.lev_set, self.lev_pos = [None, None], [None, None]     # its LEVEL knobs: what they set last, their place
+        self.main_v, self.main_p = None, None     # MAIN LEVEL: the level it set last, its place
+        self.fade, self.fade_di, self.fade_own = False, 0, None     # FADE FX: on, the deck faded out, the effect it put on
+        self.go_fn, self.go_pos, self.go_wait = [None, None], [None, None], [False, False]   # those knobs' pick up
 
     def sound(self):
         """0.3.190: menu Controller sound"""
@@ -9832,9 +9907,12 @@ class Ctl:
         """0.3.190: the learned map of the controller plugged in (cfg ctl_prof[card id])"""
         self.lmap = self.lprof = None
         self.lled = {}
+        self.builtin = False
         if not self.card:
             return
         p = _cfg_dict(self.app.cfg, "ctl_prof").get(self.card[1])
+        if self.go and (not isinstance(p, dict) or not p):
+            p, self.builtin = _go_prof(), True
         if not isinstance(p, dict) or not p:
             return
         self.lprof = {k: list(v) for k, v in p.items() if k in CL_BY_ID and isinstance(v, list) and len(v) == 4}
@@ -9863,12 +9941,16 @@ class Ctl:
             except OSError:
                 return                            # busy or not ready yet: the next second tries again
             self.card, self.buf, self.run, self.leds = c, b"", 0, {}
-            self.ddj, self.cname = c[1] in CTL_NAMES, cl_card_name(c[1])
+            usb = card_usb(c[0])
+            self.ddj, self.go, self.cname = c[1] in CTL_NAMES, usb == GO_USB, cl_card_name(c[1], usb)
+            self.shift = [False, False]
             self.load_prof()
             self.taken = [False, False]
             self.quiet = now + 1.5                # the position dump below: no pop ups
             if self.ddj:
                 self.send(0x9B, 0x09, 0x7F)      # ask for every knob and fader position
+            if self.go:
+                self.send(*GO_HELLO)
             known = self.ddj or self.lmap is not None
             self.app.toast((self.cname + " connected") if known else (self.cname + ": set up in menu"),
                            2.0 if known else 4.0)
@@ -9892,6 +9974,9 @@ class Ctl:
             except OSError:
                 pass
         self.fd, self.card = -1, None
+        self.fade_drop()
+        self.fade, self.main_v, self.main_p = False, None, None
+        self.lev_set, self.lev_pos = [None, None], [None, None]
         self.lmap = self.lprof = None
         self.msb14 = {}
         self.lled = {}
@@ -10049,6 +10134,8 @@ class Ctl:
                 self.handle(now, *m)
             except Exception as ex:                # one bad message must never stop the mix
                 print("ctl:", m, ex, file=sys.stderr, flush=True)
+        if self.fade:
+            self.fade_tick()
         for di, d in enumerate(self.app.decks):   # the jog let go: the bend ends
             if self.jog_t[di] and now - self.jog_t[di] > 0.08:
                 self.jog_t[di] = 0.0
@@ -10074,20 +10161,36 @@ class Ctl:
 
     def learned(self, now, st, d1, d2):
         """0.3.190: a learned control, sent on as the DDJ-SB2 message for its function.
-        0.8.16: the channel is ignored, a button's polarity is kept, and a CC+32 is the low half
+        0.8.16: a button's polarity is kept, and a CC+32 is the low half
         of a 14-bit knob when the CC it belongs to is mapped."""
         kind = st & 0xF0
         if kind == 0x80:
             kind, d2 = 0x90, 0
-        fid = self.lmap.get(cl_key(st, d1))
+        fid = cl_find(self.lmap, st, d1)
+        if fid is None and self.go:
+            fid = GO_SHIFT.get(cl_key(st, d1))
+            if fid is not None and fid not in self.lprof:
+                return
+            if fid in ("cue0", "cue1") and kind == st & 0xF0 and d2:   # SHIFT + CUE: the start of the track
+                self.app.track_start(self.app.decks[int(fid[-1])])
+                return
+            if fid is None and self.go_msg(now, st, d1, d2 if kind == st & 0xF0 else 0):
+                return
         lsb = False
         if fid is None and kind == 0xB0 and d1 >= 0x20:
-            fid = self.lmap.get((kind, d1 - 0x20))
+            fid = cl_find(self.lmap, st, d1 - 0x20)
             lsb = fid is not None
         if fid is None:
             return
+        prof = self.lprof[fid]
+        duo = self.go and fid[:-1] in ("filt", "low")
+        if duo:                                     # filter, or low after LOAD (go_swap)
+            fid = ("low" if _cfg_bool(self.app.cfg, "go_low" + fid[-1]) else "filt") + fid[-1]
+        lev = self.go and fid[:-1] == "vol"         # its LEVEL knobs: the gain; with SHIFT the volume fader
+        if lev and not self.shift[int(fid[-1])]:
+            fid = "gain" + fid[-1]
         _, _, fk, (ost, od1) = CL_BY_ID[fid]
-        mode, inv = self.lprof[fid][2], self.lprof[fid][3]
+        mode, inv = prof[2], prof[3]
         if fk == "b":
             on = d2 > 0 if kind == 0x90 else d2 >= 64
             if inv:
@@ -10103,14 +10206,151 @@ class Ctl:
             else:
                 self.msb14[fid] = d2                # the high half, if a low one follows
                 v = d2 / 127.0
+            if duo and not self.go_pick(fid, 1.0 - v if inv else v):
+                return
+            if lev and not self.go_level(fid, 1.0 - v if inv else v):
+                return
             n = round((1.0 - v if inv else v) * 16383)
             self.ddj_handle(now, ost, od1, n >> 7)
             self.ddj_handle(now, ost, od1 + 0x20, n & 0x7F)
+            if lev:
+                self.lev_set[int(fid[-1])] = fid, self.go_lev_at(fid)
         else:
             dl = d2 - 64 if mode == "r64" else (d2 if d2 < 64 else d2 - 128)
             dl = -dl if inv else dl
             if dl:
                 self.ddj_handle(now, ost, od1, dl & 0x7F if od1 == 0x40 else max(1, min(127, 64 + dl)))
+
+    def go_swap(self, di):
+        """Mixtrack Go: deck di's FILTER/LOW knob: the filter or the low (its LOAD on the mix screen, SHIFT + LOAD 1)"""
+        k = f"go_low{di}"
+        low = self.app.cfg[k] = not _cfg_bool(self.app.cfg, k)
+        self.app.save_cfg()
+        self.pop(f"Knob {'AB'[di]}: {'LOW' if low else 'FILTER'}")
+
+    def go_pick(self, fid, v):
+        """Mixtrack Go: one knob, two functions: after a change it acts once it passes the value set. -> acts"""
+        di, d = int(fid[-1]), self.app.decks[int(fid[-1])]
+        p, self.go_pos[di] = self.go_pos[di], v
+        if self.go_fn[di] != fid:
+            self.go_wait[di] = self.go_fn[di] is not None
+            self.go_fn[di] = fid
+        if self.go_wait[di]:
+            at = (d.filt + 1) / 2 if fid[:-1] == "filt" else d.eq[0]
+            if abs(v - at) <= 0.03 or (p is not None and (p - at) * (v - at) <= 0):
+                self.go_wait[di] = False
+            else:
+                self.pop(f"{'Filter' if fid[:-1] == 'filt' else 'Low'} {'AB'[di]}: turn {'up' if v < at else 'down'} to pick up")
+        return not self.go_wait[di]
+
+    def go_lev_at(self, fid):
+        di = int(fid[-1])
+        return self.app.decks[di].vol if fid[:-1] == "vol" else MIX.deck_db[di] / GAIN_MAX / 2 + 0.5
+
+    def go_level(self, fid, v):
+        """a LEVEL knob: acts once it passes the value set: at first, after SHIFT, after the keys. -> acts"""
+        di, at = int(fid[-1]), self.go_lev_at(fid)
+        p, self.lev_pos[di] = self.lev_pos[di], v
+        s = self.lev_set[di]
+        if s is not None and s[0] == fid and abs(s[1] - at) < 0.005:
+            return True
+        self.lev_set[di] = None
+        if abs(v - at) <= 0.03 or (p is not None and (p - at) * (v - at) <= 0):
+            return True
+        self.pop(f"{'Volume' if fid[:-1] == 'vol' else 'Gain'} {'AB'[di]}: turn {'up' if v < at else 'down'} to pick up")
+        return False
+
+    def go_main(self, v):
+        """MAIN LEVEL: the master level. It acts once it passes the level set, so taking hold of it is never a jump;
+        so again after the keys or SHIFT + BROWSE changed the level"""
+        app, at = self.app, MIX.mvol
+        p, self.main_p = self.main_p, v
+        if self.main_v is None or abs(self.main_v - at) > 0.005:
+            self.main_v = None
+            if abs(v - at) > 0.03 and (p is None or (p - at) * (v - at) > 0):
+                self.pop(f"Master: turn {'up' if v < at else 'down'} to pick up")
+                return
+        MIX.mvol = self.main_v = v
+        app.cfg_dirty = app.cfg_dirty or time.monotonic()
+        self.pop(app.mvol_text())
+
+    def fade_fx(self):
+        v = self.app.cfg.get("go_fade")
+        return v if v in GO_FADE else GO_FADE[0]
+
+    def fade_drop(self):
+        """FADE FX lets go of its deck. fx_k stays: an echo rings out as loud as it was"""
+        if self.fade_own is not None:
+            d = self.app.decks[self.fade_di]
+            if d.c.fx == self.fade_own:
+                d.c.fx = 0
+            self.fade_own = None
+
+    def fade_tick(self):
+        """FADE FX: the further the crossfader is from the deck it left, the more of the effect that deck gets"""
+        app, xf = self.app, self.app.eng.xf
+        di = 0 if xf <= 0.02 else 1 if xf >= 0.98 else self.fade_di
+        if di != self.fade_di:
+            self.fade_drop()
+            self.fade_di = di
+        d = app.decks[di]
+        if self.fade_own is not None and d.c.fx != self.fade_own:
+            self.fade_own = None                    # a pad or a new track changed it
+        v = max(0.0, min(1.0, ((1.0 - xf if di else xf) - 0.05) / 0.6))
+        if v <= 0 or not d.loaded or app.auto:
+            self.fade_drop()
+        elif self.fade_own is not None or not d.c.fx:       # an effect from the pads stays
+            d.c.fx_k, d.c.fx_k_on = v, 1
+            if self.fade_own is None:
+                self.fade_own = self.fade_fx()
+                d.c.fx_p_on, d.c.fx = 0, self.fade_own
+
+    def go_msg(self, now, st, d1, d2):
+        """Mixtrack Go: what a map can't hold: the pads (the same notes in every mode: the mode is kept here),
+        MODE, SHIFT + BROWSE (master level), SHIFT + LOAD 1 (the knobs: low or filter first). -> handled"""
+        st, d1 = cl_key(st, d1)
+        app, on = self.app, d2 > 0
+        if (st, d1) == (0xBF, 0x01):
+            self.ddj_handle(now, 0xB6, 0x64, d2)
+        elif (st, d1) == (0xBF, 0x0A):
+            self.go_main(d2 / 127.0)
+        elif (st, d1) == (0x9F, 0x48):
+            if on:
+                self.go_swap(0)
+        elif st == 0x9F and d1 in (0x46, 0x47):
+            if on and (d1 == 0x47 or any(self.shift)):
+                fx = self.fade_fx()
+                self.fade_drop()
+                fx = app.cfg["go_fade"] = GO_FADE[(GO_FADE.index(fx) + 1) % len(GO_FADE)]
+                app.save_cfg()
+                self.pop(f"Fade FX: {FX_NAMES[fx]}")
+            elif on:
+                self.fade = not self.fade
+                if self.fade:
+                    self.fade_di = int(app.eng.xf > 0.5)
+                else:
+                    self.fade_drop()
+                self.pop(f"Fade FX: {FX_NAMES[self.fade_fx()] if self.fade else 'off'}")
+        elif st in (0x90, 0x91) and d1 in (0x46, 0x48):     # ACAPEL, INSTRU: no function yet, lit while held
+            self.go_led(st, d1, on)
+        elif st in (0x94, 0x95) and d1 == 0x00:
+            if on:
+                di = st - 0x94
+                self.go_mode[di] = (self.go_mode[di] + 1) % len(GO_MODES)
+                self.pop(f"Pads {'AB'[di]}: {GO_MODES[self.go_mode[di]]}")
+        elif st in (0x94, 0x95) and (0x14 <= d1 <= 0x17 or 0x1C <= d1 <= 0x1F):
+            app.in_src = "ctl"
+            di, j, m = st - 0x94, d1 & 3, self.go_mode[st - 0x94]
+            if not on:
+                if j < 3:
+                    self.fx_button(di, j + 1, False)
+            elif m < 2:
+                self.pad(di, m << 4 | d1 & 0x08 | j)
+            elif j < 3:
+                self.fx_button(di, j + 1)
+        else:
+            return False
+        return True
 
     def ddj_handle(self, now, st, d1, d2):
         app, kind, ch = self.app, st & 0xF0, st & 0x0F
@@ -10205,13 +10445,15 @@ class Ctl:
             if app.fxpick is not None:              # 0.3.188: the effect list: pick
                 app.fxpick_key("enter")
             elif app.mode == "lib":
-                app.go_up() if shift else app.lib_key("enter")
+                app.lib_key("tab" if shift else "enter")   # SHIFT: back to the decks
             elif app.mode == "mix":
                 app.set_mode("lib")
                 app.list_dir()
         elif n in (0x46, 0x47) and on:              # LOAD A / B
             if app.mode == "lib":
                 app.lib_key("z" if n == 0x46 else "c")
+            elif self.go and app.mode == "mix" and app.fxpick is None:
+                self.go_swap(n - 0x46)
             else:
                 self.pop("Turn BROWSE to pick a track", kind="refuse")
 
@@ -10239,6 +10481,8 @@ class Ctl:
         if not d.loaded:
             self.pop(f"Deck {d.name}: load a track first")
             return
+        if self.go:
+            d.c.fx_k_on = 0                     # no FX knob: FADE FX may have left it low
         d.c.fx = 0 if d.c.fx == kind else kind
         d.c.fx_p_on = 0                         # 0.3.185: a new effect starts at its own control's default
         app.fx_last = di
@@ -10383,7 +10627,15 @@ class Ctl:
             self.leds[(st, d1)] = v
             self.send(st, d1, v)
 
+    def go_led(self, st, d1, on):
+        v = 0x7F if on else 0
+        if self.leds.get((st, d1)) != v:
+            self.leds[(st, d1)] = v
+            self.send(st, d1, v)
+
     def lights(self):
+        if self.go:
+            self.go_led(0x9F, 0x46, self.fade)
         for di, d in enumerate(self.app.decks):
             self.led(0x90 + di, 0x0B, d.playing)
             self.led(0x90 + di, 0x0C, d.loaded and (d.preview or not d.playing))
@@ -10395,6 +10647,13 @@ class Ctl:
                 lit = d.loaded and d.hot[j] is not None
                 self.led(0x97 + di, j, lit)
                 self.led(0x97 + di, 0x08 + j, lit)
+            if self.go:
+                for j in range(4):
+                    m = self.go_mode[di]
+                    lit = (d.hot[j] is not None if m == 0 else bool(d.loop) and j in (0, 3) if m == 1
+                           else j < 3 and d.c.fx == self.app.fx_buttons[j])
+                    self.go_led(0x94 + di, 0x14 + j, d.loaded and lit)
+                    self.go_led(0x94 + di, 0x01 + j, j == m)       # its mode lights: hot cue, loops, FX
             for g in (0x10, 0x20):
                 self.led(0x97 + di, g, bool(d.loaded and d.loop))
                 self.led(0x97 + di, g + 3, bool(d.loaded and d.loop))
@@ -12907,6 +13166,18 @@ class App:
                 d.c.snap_n = self.cue_start()
                 d.snap = True
 
+    def track_start(self, d):
+        """0.8.103: back to the start, playing or paused as it was (quantize: on the beat, as a hot cue)"""
+        if not d.loaded:
+            return
+        t = min(max(self.phase_jump(d, 0.0), 0.0), d.n - 1.0)
+        if d.loop and not (d.loop[0] <= t < d.loop[1]):
+            d.loop = None
+            self.pop(f"Loop {d.name} off")
+        d.end = d.preview = False
+        d.jump = t
+        self.prefetch(d, t, 8)
+
     def cue_up(self, d):
         if d.preview:
             d.preview = False
@@ -14379,10 +14650,12 @@ class App:
         key = cl_key(st, d1)
         if cl["ui"] == "test":
             c = self.ctl
-            if kind == 0xB0 and (key[0], key[1] - 0x20) in (c.lmap or {}):
+            fid = cl_find(c.lmap or {}, st, d1)
+            if fid is None and kind == 0xB0 and d1 >= 0x20 and cl_find(c.lmap or {}, st, d1 - 0x20):
                 return                              # the low half of a 14-bit control: not shown
-            fid = (c.lmap or {}).get(key)
             what = CL_BY_ID[fid][1] if fid else "built-in map" if c.ddj and c.lmap is None else "-"
+            if fid is None and c.go:
+                what = go_text(st, d1) or "-"
             line = (cl_text(st, d1, d2), what)
             if cl["log"] and cl["log"][-1][1] == what and kind != 0x90:
                 cl["log"][-1] = line                # a knob turning: one line
@@ -14395,6 +14668,8 @@ class App:
         if now < cl["t"] or (cl["ui"] == "setup" and key in cl["ign"]):
             return
         f = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")]
+        if self.ctl.go and key in ((0x94, 0), (0x95, 0)):
+            return                                  # Mixtrack Go: a MODE tap; SHIFT is MODE held (its own note)
         mode, inv = None, 0
         if f[2] == "b":
             mode = "n" if kind == 0x90 and d2 > 0 else "c" if kind == 0xB0 and d2 in (0, 127) else None
@@ -14466,7 +14741,7 @@ class App:
             else:
                 cl["map"] = {}
                 self.cl_save()
-                self.toast("DDJ-SB2: its built-in map" if self.ctl.ddj else "Controller forgotten", 1.6)
+                self.toast(f"{self.ctl.cname}: its built-in map" if self.ctl.ddj or self.ctl.go else "Controller forgotten", 1.6)
         elif cl["i"] and k in ("left", "z", "right", "c"):
             fid = CL_FUNCS[cl["i"] - 1][0]
             if fid not in cl["map"]:
@@ -14515,7 +14790,7 @@ class App:
                 dr.rectangle((0, yy, W - 1, yy + 15), fill=SEL_BG)
             col = SEL_TXT if sel else SUB_TXT
             if edit and not i:
-                lcd(4, yy + 3, "Use the built-in map" if c.ddj else "Forget this controller", col, 30)
+                lcd(4, yy + 3, "Use the built-in map" if c.ddj or c.go else "Forget this controller", col, 30)
                 continue
             fid, label, fk, _ = CL_FUNCS[i - edit]
             v = cl["map"].get(fid)
@@ -17241,7 +17516,7 @@ class App:
         if m in ("Set up controller", "Test controller", "Edit mapping"):
             if self.ctl.fd < 0:
                 return "none"
-            return self.ctl.cname + (" (learned)" if self.ctl.lmap is not None else "")
+            return self.ctl.cname + (" (learned)" if self.ctl.lmap is not None and not self.ctl.builtin else "")
         if m == "Phones volume":
             return f"{round(MIX.pvol * 100)}%"
         if m == "BT volume":
@@ -19411,12 +19686,12 @@ class App:
                 fy = tm[2]
             else:
                 r = RANGES[ri]
-                fy = int(round(self.TPY1 - (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
+                fy = int(round(self.TPY0 + (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
                 fy = min(max(fy, self.TPY0), self.TPY1)     # the range was narrowed under a larger tempo
                 self._tmemo[di] = (d.tempo, ri, fy)
         else:
             r = RANGES[self.range_i]
-            fy = int(round(self.TPY1 - (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
+            fy = int(round(self.TPY0 + (d.tempo + r) / (2 * r) * (self.TPY1 - self.TPY0)))
             fy = min(max(fy, self.TPY0), self.TPY1)     # the range was narrowed under a larger tempo
         if lw == "tempo":
             fr[self.TPY0:self.TPY1 + 1, px] = CUE_COL

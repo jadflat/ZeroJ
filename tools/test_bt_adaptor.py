@@ -493,10 +493,31 @@ def separate_colour_overrides():
 
 
 @test
-def controller_keys_ignore_the_channel():
-    assert Z.cl_key(0x93, 0x0B) == Z.cl_key(0x90, 0x0B)
-    assert Z.cl_key(0x83, 0x0B) == Z.cl_key(0x90, 0x0B)      # note off = note on
-    assert Z.cl_key(0xE5, 0x01) == (0xE0, 0)                # bend: no data in the key
+def controller_decks_told_apart_by_channel():
+    assert Z.cl_key(0x91, 0x00) != Z.cl_key(0x90, 0x00)      # Mixtrack Go: B PLAY is A PLAY on channel 2
+    assert Z.cl_key(0x83, 0x0B) == Z.cl_key(0x93, 0x0B)      # note off = note on
+    assert Z.cl_key(0xE5, 0x01) == (0xE5, 0)                # bend: no data in the key
+    both = {(0x90, 0): "play0", (0x91, 0): "play1"}
+    assert Z.cl_find(both, 0x90, 0) == "play0" and Z.cl_find(both, 0x81, 0) == "play1"
+    assert Z.cl_find(both, 0x95, 0) is None                 # two candidates: no guess
+    one = {(0x90, 0): "play0", (0x91, 1): "cue1"}
+    assert Z.cl_find(one, 0x91, 0) is None                  # a B button not learned is not A's
+    assert Z.cl_find(one, 0x95, 0) == "play0"               # an unused channel: the only match
+
+
+@test
+def setup_learns_the_same_note_on_both_decks():
+    f = Fake()
+    f.ctl = Fake()
+    f.ctl.go = False
+    ids = [x[0] for x in Z.CL_FUNCS]
+    f.cl = {"ui": "setup", "i": ids.index("play0"), "wait": True, "t": 0.0, "ign": set(), "map": {}, "log": []}
+    Z.App.cl_midi(f, 0x90, 0, 127)
+    f.cl["i"], f.cl["t"] = ids.index("play1"), 0.0
+    Z.App.cl_midi(f, 0x90, 0, 127)                          # A PLAY again: refused
+    assert "play1" not in f.cl["map"]
+    Z.App.cl_midi(f, 0x91, 0, 127)
+    assert f.cl["map"] == {"play0": [0x90, 0, "n", 0], "play1": [0x91, 0, "n", 0]}, f.cl["map"]
     assert Z.cl_status(0x83) == 0x93 and Z.cl_status(0xB5) == 0xB5
 
 
@@ -506,7 +527,7 @@ def learned_knob_uses_14bit_and_button_polarity():
     f.msb14 = {}
     sent = []
     f.ddj_handle = lambda now, st, d1, d2: sent.append((st, d1, d2))
-    f.shift = [False, False]
+    f.shift, f.go = [False, False], False
     f.lmap = {(0xB0, 0x13): "vol0", (0x90, 0x0B): "play0"}
     f.lprof = {"vol0": [0xB0, 0x13, "a", 0], "play0": [0x90, 0x0B, "n", 1]}
     old = Z.CL_BY_ID
@@ -526,6 +547,305 @@ def learned_knob_uses_14bit_and_button_polarity():
         assert sent == [(0x90, 0x0B, 0x7F)], sent
     finally:
         Z.CL_BY_ID = old
+
+
+@test
+def mixtrack_go_built_in_map():
+    app, log = Fake(), []
+    app.cfg = {}
+    app.fxpick, app.mode, app.decks = None, "mix", [Fake(), Fake()]
+    for d in app.decks:
+        d.filt, d.eq = 0.0, [0.5, 0.5, 0.5]
+    c = Z.Ctl(app)
+    c.card, c.go = (2, "Go"), True
+    c.load_prof()
+    assert c.builtin and len(c.lmap) == len(c.lprof) == 25, (len(c.lmap), len(c.lprof))
+    c.deck_button = lambda di, n, on: log.append(("btn", di, n, on))
+    c.knob = lambda di, what, v: log.append(("knob", di, what, round(v, 2)))
+    c.jog = lambda di, dl, top: log.append(("jog", di, dl))
+    c.pad = lambda di, n: log.append(("pad", di, n))
+    c.fx_button = lambda di, k, on=True: log.append(("fx", di, k, on))
+    c.pop = lambda *a, **k: None
+    app.mvol_step = lambda s: log.append(("mvol", s))
+
+    def got(*m):
+        log.clear()
+        c.learned(0.0, *m)
+        return list(log)
+    assert got(0x90, 0x00, 127) == [("btn", 0, 0x0B, True)]
+    assert got(0x91, 0x00, 127) == [("btn", 1, 0x0B, True)]
+    assert got(0x91, 0x20, 127) == [("btn", 1, 0x3F, True)]      # MODE held = SHIFT
+    assert got(0x91, 0x05, 0) == [("btn", 1, 0x0C, False)]       # SHIFT + CUE let go
+    assert got(0x90, 0x54, 127) == [("btn", 0, 0x54, True)]
+    assert got(0xB1, 0x2B, 127) == [("jog", 1, -1)]
+    assert got(0xBF, 0x01, 1) == [("mvol", 1)]
+    assert got(0xB0, 0x09, 127)[-1] == ("knob", 0, "tempo", 0.0) and got(0xB1, 0x09, 0)[-1] == ("knob", 1, "tempo", 1.0)
+    app.save_cfg = lambda: log.append(("saved",))
+    app.track_start = lambda d: log.append(("start", app.decks.index(d)))
+    assert got(0x91, 0x05, 127) == [("start", 1)]                # SHIFT + CUE: the start of the track
+    assert got(0xB1, 0x1A, 64)[-1][:3] == ("knob", 1, "filt")    # FILTER/LOW: filter first, as in its manual
+    c.shift = [True, False]                                      # MODE held alone changes nothing
+    assert got(0xB1, 0x1A, 127)[-1] == ("knob", 1, "filt", 1.0)
+    assert got(0xB1, 0x3A, 64)[-1][:3] == ("knob", 1, "filt")    # a low half goes to the same function
+    assert got(0xB0, 0x1A, 127)[-1] == ("knob", 0, "filt", 1.0)
+    assert got(0x9F, 0x48, 127) == [("saved",)] and app.cfg["go_low0"] is True    # SHIFT + LOAD 1: low, kept
+    c.shift = [False, False]
+    assert got(0xB0, 0x1A, 120) == []                            # not at the bass's value yet
+    assert got(0xB0, 0x1A, 60)[-1] == ("knob", 0, 0, 0.47)
+    assert got(0xB1, 0x1A, 120)[-1][:3] == ("knob", 1, "filt")   # deck B keeps its own
+    assert got(0x9F, 0x48, 0) == [] and app.cfg["go_low0"] is True
+    got(0x9F, 0x48, 127)
+    app.decks[0].filt = 0.98
+    assert app.cfg["go_low0"] is False and got(0xB0, 0x1A, 126)[-1] == ("knob", 0, "filt", 0.99)
+    assert got(0x95, 0x15, 127) == [("pad", 1, 0x01)]
+    assert got(0x95, 0x1D, 127) == [("pad", 1, 0x09)]            # SHIFT + pad: clears
+    got(0x95, 0x00, 127)
+    assert got(0x95, 0x15, 127) == [("pad", 1, 0x11)]            # LOOPS, B only
+    assert got(0x94, 0x15, 127) == [("pad", 0, 0x01)]
+    got(0x95, 0x00, 127)
+    assert got(0x95, 0x15, 127) == [("fx", 1, 2, True)] and got(0x95, 0x15, 0) == [("fx", 1, 2, False)]
+    assert Z.go_text(0x94, 0x1F) == "SHIFT + A PAD 4"
+
+
+@test
+def mixtrack_go_light_show_is_stopped_on_connect():
+    app, sent = Fake(), []
+    app.cfg, app.aud, app.toast = {}, {"master": "auto", "phones": "auto"}, lambda *a, **k: None
+    app.eng = Fake()
+    app.eng.test = True
+    c = Z.Ctl(app)
+    c.send = lambda *b: sent.append(b)
+    old = Z.ctl_card, Z.card_usb, Z.os.open, Z.CTL_AUDIO, getattr(Z.os, "O_NONBLOCK", None)
+    Z.ctl_card, Z.CTL_AUDIO = lambda *a: (2, "Go"), False
+    Z.os.open = lambda *a, **k: 99
+    Z.os.O_NONBLOCK = old[4] or 0
+    try:
+        for usb, want in ((Z.GO_USB, [Z.GO_HELLO]), ("1234:5678", [])):
+            sent.clear()
+            c.fd, c.next_scan = -1, 0.0
+            Z.card_usb = lambda n, u=usb: u
+            c.scan(10.0)
+            assert c.fd == 99 and sent == want, (usb, sent)
+    finally:
+        c.fd = -1
+        Z.ctl_card, Z.card_usb, Z.os.open, Z.CTL_AUDIO = old[:4]
+        if old[4] is None:
+            del Z.os.O_NONBLOCK
+    # its answer (as received 2026-12-21, serial number blanked) is no button press, whole or in two reads
+    ans = bytes.fromhex("f07e00060200013f5b0019020003080000000000") + b"0" * 14 + b"\x00\xf7"
+    for cut in range(len(ans) + 1):
+        m1, buf, run = Z.ctl_msgs(ans[:cut], 0)
+        m2, buf, run = Z.ctl_msgs(buf + ans[cut:] + b"\x90\x00\x7f", run)
+        assert list(m1) + list(m2) == [(0x90, 0x00, 0x7F)], (cut, m1, m2)
+
+
+def go_ctl():
+    app, sent = Fake(), []
+    app.cfg, app.save_cfg, app.auto, app.fx_buttons = {}, lambda: None, None, [1, 5, 9]
+    app.fxpick, app.eng, app.decks = None, Fake(), [Fake(), Fake()]
+    app.eng.xf = 0.0
+    for d, n in zip(app.decks, "AB"):
+        d.name, d.loaded, d.hot, d.loop, d.c = n, True, [None] * 8, None, Z.DjDeck()
+        d.playing = d.preview = d.sync = d.pfl = False
+        d.level = 0.0
+    c = Z.Ctl(app)
+    c.go, c.pop, c.send = True, lambda *a, **k: None, lambda *b: sent.append(b)
+    return app, c, sent
+
+
+@test
+def mixtrack_go_mode_and_button_lights():
+    app, c, sent = go_ctl()
+    c.lights()
+    assert (0x94, 1, 127) in sent and (0x95, 1, 127) in sent and (0x94, 2, 0) in sent
+    for want in (2, 3, 1):
+        sent.clear()
+        c.go_msg(0.0, 0x95, 0x00, 127)
+        c.lights()
+        assert [b[1] for b in sent if b[0] == 0x95 and b[1] in (1, 2, 3, 4) and b[2]] == [want], sent
+        assert not [b for b in sent if b[0] == 0x94]             # the other deck's stay
+    sent.clear()
+    for v in (127, 0):
+        assert c.go_msg(0.0, 0x91, 0x48, v)
+        c.lights()
+    assert sent == [(0x91, 0x48, 127), (0x91, 0x48, 0)], sent
+    sent.clear()
+    c.go_msg(0.0, 0x9F, 0x46, 127)
+    c.go_msg(0.0, 0x9F, 0x46, 0)
+    c.lights()
+    assert sent == [(0x9F, 0x46, 127)] and c.fade
+
+
+@test
+def shift_browse_closes_the_library():
+    app, c, _ = go_ctl()
+    app.mode, app.rec_view, app.net_path, app.rb, app.entries, app.cfg_dirty = "lib", False, None, None, [], 0.0
+    top, log = [False], []
+    app.at_top, app.go_up = lambda: top[0], lambda: log.append("up")
+    app.set_mode = lambda m: log.append(m)
+    app.lib_key = lambda k: Z.App.lib_key(app, k)
+    c.card = (2, "Go")
+    c.load_prof()
+    c.shift[0] = True
+    for top[0] in (False, True):
+        for v in (127, 0):
+            c.learned(0.0, 0x9F, 0x07, v)
+    assert log == ["mix", "mix"], log
+
+
+@test
+def mixtrack_go_load_swaps_the_knobs():
+    app, c, _ = go_ctl()
+    keys = []
+    app.lib_key, app.mode = keys.append, "mix"
+    c.card = (2, "Go")
+    c.load_prof()
+    for d in app.decks:
+        d.filt, d.eq = 0.0, [0.5, 0.5, 0.5]
+    got = []
+    c.ddj_handle = lambda now, st, d1, d2, real=c.ddj_handle: got.append((st, d1)) if st & 0xF0 == 0xB0 else real(now, st, d1, d2)
+
+    def knob(di=0):
+        got.clear()
+        for v in (0, 127):                                       # sweeps past the value set
+            c.learned(0.0, 0xB0 + di, 0x1A, v)
+        return got[-2][:2]
+
+    def load(n):
+        for v in (127, 0):
+            c.learned(0.0, 0x9F, n, v)
+    want = lambda a, b: (knob(0), knob(1)) == (Z.CL_BY_ID[a][3], Z.CL_BY_ID[b][3])
+    assert want("filt0", "filt1"), got
+    load(0x02)
+    assert want("low0", "filt1"), got                            # only its own deck's
+    load(0x03)
+    assert want("low0", "low1"), got
+    load(0x02)
+    assert want("filt0", "low1"), got
+    c.go_msg(0.0, 0x9F, 0x48, 127)                               # SHIFT + LOAD 1
+    assert want("low0", "low1"), got
+    was = dict(app.cfg)
+    app.mode = "lib"
+    load(0x02)
+    load(0x03)
+    assert keys == ["z", "c"] and app.cfg == was     # the library: loads
+
+
+@test
+def a_cued_decks_meter_ignores_the_faders():
+    C, np = Z.C, Z.np
+    L = C.CDLL(os.path.join(APP, "bin", "djeng.dll" if sys.platform == "win32" else "libdjeng.so"))
+    pcm = (np.sin(np.arange(44100 * 2) // 2 * 0.06) * 16000).astype(np.int16)
+
+    def run(pfl, vol, xf, db=0.0):
+        m = Z.DjMix()
+        assert L.djeng_sizeof() == C.sizeof(m)
+        d = m.d[1]
+        d.pcm = pcm.ctypes.data_as(type(d.pcm)) if not isinstance(d.pcm, (int, type(None))) else pcm.ctypes.data
+        d.n, d.bpm, d.gain, d.sync_mult, d.vol, d.pfl, d.playing = 44100, 120.0, 1.0, 1.0, vol, pfl, 1
+        d.eq[:] = [0.5] * 3
+        m.xf, m.mvol, m.lim, m.pvol, m.deck_db[1] = xf, 1.0, 1.0, 1.0, db
+        out = np.zeros(1024 * 2, np.int16)
+        L.djeng_reset(C.byref(m), 1)
+        for _ in range(20):
+            L.djeng_mix(C.byref(m), 1024, out.ctypes.data_as(C.c_void_p))
+        return d.level, int(np.abs(out.astype(int)).max())
+    full = run(0, 1.0, 0.5)
+    assert full[0] > 0.3 and full[1] > 1000, full
+    assert run(0, 0.0, 0.5)[0] < 0.01 and run(0, 1.0, 0.0)[0] < 0.01      # not cued: what goes to the master
+    for vol, xf in ((0.0, 0.5), (1.0, 0.0), (0.0, 0.0)):
+        lv, snd = run(1, vol, xf)
+        assert abs(lv - full[0]) < 0.02 and snd < 20, (vol, xf, lv, snd)     # cued: the level, nothing in the master
+    assert abs(run(1, 0.0, 0.5, 6.0)[0] / full[0] - 2.0) < 0.05              # the gain moves it
+
+
+@test
+def mixtrack_go_level_knobs():
+    app, c, _ = go_ctl()
+    app.cfg["gains"], app.cfg_dirty, app.adj_text = [0.0, 0.0], 0, lambda *a: ""
+    for d in app.decks:
+        d.vol = 1.0
+    c.card = (2, "Go")
+    c.load_prof()
+    old = list(Z.MIX.deck_db)
+    try:
+        Z.MIX.deck_db[0] = Z.MIX.deck_db[1] = 0.0
+
+        def at(cc, di=1):
+            c.learned(0.0, 0xB0 + di, 0x16, cc)
+            return round(Z.MIX.deck_db[di] / Z.GAIN_MAX, 1), round(app.decks[di].vol, 1)
+        assert at(127) == (0.0, 1.0)                             # no jump at the first touch
+        assert at(50) == (-0.2, 1.0) and at(127) == (1.0, 1.0) and at(100) == (0.6, 1.0)
+        assert Z.MIX.deck_db[0] == 0.0
+        c.shift[1] = True                                        # MODE held: the volume fader
+        assert at(60) == (0.6, 1.0) and at(126) == (0.6, 1.0) and at(64) == (0.6, 0.5)
+        c.shift[1] = False
+        assert at(70) == (0.6, 0.5) and at(127) == (1.0, 0.5) and at(0) == (-1.0, 0.5)
+        Z.MIX.deck_db[1] = 0.0                                   # changed with the keys
+        assert at(10) == (0.0, 0.5) and at(64)[0] == 0.0 and at(95)[0] == 0.5
+    finally:
+        Z.MIX.deck_db[0], Z.MIX.deck_db[1] = old
+
+
+@test
+def mixtrack_go_main_level():
+    app, c, _ = go_ctl()
+    app.cfg_dirty, app.mvol_text, old = 0, lambda: "", Z.MIX.mvol
+    try:
+        Z.MIX.mvol = 0.4
+
+        def at(cc):
+            assert c.go_msg(0.0, 0xBF, 0x0A, cc)
+            return round(Z.MIX.mvol, 2)
+        assert at(127) == 0.4 and at(100) == 0.4                 # no jump
+        assert at(40) == 0.31 and app.cfg_dirty                  # passed it: acts
+        assert at(127) == 1.0 and at(0) == 0.0
+        Z.MIX.mvol = 0.5                                         # changed with the keys
+        assert at(5) == 0.5 and at(70) == 0.55
+    finally:
+        Z.MIX.mvol = old
+
+
+@test
+def mixtrack_go_fade_fx():
+    app, c, _ = go_ctl()
+    a, b = app.decks[0].c, app.decks[1].c
+
+    def at(xf):
+        app.eng.xf = xf
+        if c.fade:
+            c.fade_tick()
+    c.go_msg(0.0, 0x9F, 0x46, 127)
+    at(0.0)
+    assert (a.fx, b.fx) == (0, 0)
+    at(0.35)
+    assert (a.fx, b.fx, a.fx_k_on) == (4, 0, 1) and abs(a.fx_k - 0.5) < 0.01
+    at(0.8)
+    assert a.fx_k == 1.0 and b.fx == 0
+    at(1.0)                                                      # across: B is the deck to leave now
+    assert (a.fx, b.fx) == (0, 0)
+    at(0.65)
+    assert (a.fx, b.fx) == (0, 4)
+    c.fx_button(1, 1)                                            # an effect from the pads wins, at full
+    at(0.6)
+    assert (b.fx, b.fx_k_on) == (1, 0)
+    c.fx_button(1, 1, False)
+    c.fx_button(1, 1)
+    at(0.6)
+    assert (b.fx, b.fx_k_on) == (4, 1)
+    c.go_msg(0.0, 0x9F, 0x47, 127)                               # SHIFT: the next effect, at once
+    at(0.6)
+    assert b.fx == 22 and app.cfg["go_fade"] == 22 and c.fade
+    app.auto = {}
+    app.auto["o"] = 1                                            # auto mix has its own
+    at(0.6)
+    assert b.fx == 0
+    app.auto = None
+    at(0.6)
+    c.go_msg(0.0, 0x9F, 0x46, 127)
+    assert (b.fx, c.fade) == (0, False)
+    at(0.3)
+    assert (a.fx, b.fx) == (0, 0)
 
 
 @test

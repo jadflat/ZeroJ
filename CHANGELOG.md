@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.8.111
+
+- An update always starts its own code: the start-up cache could keep the last version when the new file had the same size.
+
+## 0.8.110
+
+- A cued deck's level meter shows its level before the volume fader and crossfader, so its gain can be set by ear and
+  eye before it is mixed in.
+
+## 0.8.109
+
+- Numark Mixtrack Go: LOAD 1 and LOAD 2 change the FILTER/LOW knob of their own deck.
+
+## 0.8.108
+
+- Numark Mixtrack Go: LOAD on the mix screen changes the FILTER/LOW knobs between filter and low.
+
+## 0.8.107
+
+- Controllers: SHIFT + BROWSE press closes the library, from any folder.
+
+## 0.8.106
+
+- Numark Mixtrack Go: the LEVEL knobs are the gain, and the volume faders while MODE is held. They act once they pass
+  the value set, so nothing jumps.
+- The tempo faders on the screen move the right way: down is faster, as on the decks and controllers.
+
+## 0.8.105
+
+- Numark Mixtrack Go: MAIN LEVEL sets the master level, from the moment it passes the level set.
+- Numark Mixtrack Go: the mode lights show what the pads do (hot cue, loops, FX).
+- Mixtrack Go FADE FX: while it is on, the crossfader brings in an effect on the deck it leaves. SHIFT + FADE FX
+  changes the effect.
+- Mixtrack Go ACAPEL and INSTRU light while pressed; they have no function yet.
+
+## 0.8.104
+
+- Numark Mixtrack Go: its idle light show is turned off when it connects.
+
+## 0.8.103
+
+- Numark Mixtrack Go, as in its manual: the FILTER/LOW knobs are filter, and SHIFT + LOAD 1 switches them to bass
+  and back (kept over a quit); SHIFT + CUE goes back to the start of the track.
+
+## 0.8.102
+
+- Numark Mixtrack Go: the FILTER/LOW knobs are bass, and filter while MODE is held; after a change a knob acts once
+  it passes the value set.
+
+## 0.8.101
+
+- Numark Mixtrack Go: the tempo faders went the wrong way.
+
+## 0.8.100
+
+- Numark Mixtrack Go: works when plugged in, no setup. Hold MODE for SHIFT; tap it to change the pads (hot cue,
+  loops, FX); SHIFT + LOAD 1 switches the FILTER/LOW knobs between filter and low.
+- Set up controller: the same button on deck A and B is now told apart (B was refused on controllers that send
+  the same notes for both decks on different channels).
+
 ## 0.8.99
 
 - Normalise (second code review): a mix can't be renamed while it is normalised; a quit or power cut part way can

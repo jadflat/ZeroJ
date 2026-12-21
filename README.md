@@ -188,7 +188,7 @@ switches by itself) or **Off** (the sound stays on the Cardputer).
 | Headphone CUE | That deck in the phones (SHIFT: the master in the phones) |
 | Pads, HOT CUE mode | Set / jump to hot cues A-D; SHIFT + pad clears |
 | Pads, AUTO or MANUAL LOOP mode | Loop on/off, half, double; SHIFT: back / forward 4 beats |
-| BROWSE turn / press | Open the library, move, open a folder (SHIFT: back) |
+| BROWSE turn / press | Open the library, move, open a folder (SHIFT + press: leave the library) |
 | SHIFT + BROWSE turn | Master level (the controller's MASTER LEVEL knob only works on its own outputs) |
 | Push + turn BROWSE | Phones volume |
 | Hold BROWSE | Leave the library |

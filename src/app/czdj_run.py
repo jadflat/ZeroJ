@@ -3,7 +3,7 @@
 A script named on the command line is always compiled from source; for czdj.py that took 3.6 s
 on the board and lifted the process to ~87 MB for a moment. glibc kept that heap, it went to swap,
 and the app faulted it back in while playing. This keeps czdj.py's code object in the user's
-cache (~1.4 MB), keyed on the source's size and mtime and on the Python version, and loads it in
+cache (~1.4 MB), keyed on the source's size, mtime and ctime and on the Python version, and loads it in
 about 50 ms. Nothing else changes: the module runs as "czdj" with its own __file__, then main().
 Running czdj.py directly still works (the old, slow way).
 
@@ -30,8 +30,10 @@ def _cache_path(name):
 
 def _key(path):
     st = os.stat(path)
-    return ("%s %d %d %s\n" % (importlib.util.MAGIC_NUMBER.hex(), st.st_size, st.st_mtime_ns,
-                              path)).encode()
+    # ctime too: the package gives every file the same date, so an update of the same size
+    # (0.8.109 -> 0.8.110) kept running the old code
+    return ("%s %d %d %d %s\n" % (importlib.util.MAGIC_NUMBER.hex(), st.st_size, st.st_mtime_ns,
+                                 st.st_ctime_ns, path)).encode()
 
 
 def _load(path, name):

@@ -2016,7 +2016,7 @@ API void djeng_mix(DjMix *m, int n, int16_t *out) {
             float a = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
             if (a > pk) pk = a;
         }
-        pk *= g1;
+        if (!d->pfl) pk *= g1;                      /* 0.8.110: cued: the level before the faders, to set the gain by */
         d->level = d->level * 0.85f > pk ? d->level * 0.85f : pk;
     }
     synth(m, mst, n);
