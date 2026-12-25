@@ -25,21 +25,42 @@ GET_PROTO = os.environ.get("CZDJ_SMB_GET", "SMB2_02")
 _LS = re.compile(r"^  (.+?)\s+([A-Z]*)\s+(\d+)\s+(\w{3} \w{3}\s+\d+ \d\d:\d\d:\d\d \d{4})$")
 
 
-def auth_path(host=None):
-    """0.8.117: an extra NAS can have its own login (czdj-nas-<host>.auth beside the main file);
-    without one the main login is used, as before"""
-    if host and _HOST.fullmatch(str(host)):
-        p = os.path.join(os.path.dirname(AUTH), "czdj-nas-" + host + ".auth")
-        if os.path.exists(p):
-            return p
+_KEY = re.compile(r"[0-9a-f]{8}")
+_EXTRA = {}                              # (host, share) of an extra NAS location -> its login key
+
+
+def set_extra(m):
+    """0.8.118: the app's extra NAS locations, {(host, share): key}, so a copy, a listing or a stream of one
+    of them logs in with that location's own login (the main NAS keeps the main file)"""
+    _EXTRA.clear()
+    _EXTRA.update({k: v for k, v in m.items() if _KEY.fullmatch(str(v))})
+
+
+def auth_path(host=None, share=None, key=None):
+    """0.8.117: an extra NAS location has its own login file (czdj-nas-<key>.auth beside the main one), kept
+    by location, not by host: a second share on the main NAS's server does not change the main login.
+    The file need not exist yet (no login: guest)."""
+    if key is None and host is not None:
+        key = _EXTRA.get((host, share))
+    if key and _KEY.fullmatch(str(key)):
+        return os.path.join(os.path.dirname(AUTH), "czdj-nas-" + key + ".auth")
     return AUTH
 
 
-def read_auth(host=None):
+def drop_auth(key):
+    """a removed location's login goes with it"""
+    if key and _KEY.fullmatch(str(key)):
+        try:
+            os.remove(auth_path(key=key))
+        except OSError:
+            pass
+
+
+def read_auth(host=None, share=None, key=None):
     """(user, password) from the auth file"""
     u = p = ""
     try:
-        for ln in open(auth_path(host)):
+        for ln in open(auth_path(host, share, key)):
             k, _, v = ln.rstrip("\n").partition("=")
             if k.strip() == "username":
                 u = v.strip()
@@ -50,11 +71,9 @@ def read_auth(host=None):
     return u, p
 
 
-def write_auth(user, password, host=None):
-    """host given: that NAS's own login file (0.8.117), else the main one"""
-    path = AUTH
-    if host and _HOST.fullmatch(str(host)):
-        path = os.path.join(os.path.dirname(AUTH), "czdj-nas-" + host + ".auth")
+def write_auth(user, password, key=None):
+    """key given: that location's own login file (0.8.117), else the main one"""
+    path = auth_path(key=key)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     user, password = (str(x).replace("\r", "").replace("\n", "") for x in (user, password))   # 0.8.92: one line each
@@ -69,10 +88,10 @@ LOWPRI = ["nice", "-n", "19", "ionice", "-c3"] if os.name == "posix" and os.path
 SOCK = ["--option=socket options=TCP_NODELAY SO_RCVBUF=65536"]
 
 
-def _base(host):
+def _base(host, share=None, key=None):
     a = LOWPRI + ["smbclient", "-m", "SMB3", "-t", str(TIMEOUT)] + SOCK
-    u, _ = read_auth(host)
-    return a + (["-A", auth_path(host)] if u else ["-N"])
+    u, _ = read_auth(host, share, key)
+    return a + (["-A", auth_path(host, share, key)] if u else ["-N"])
 
 
 class Unsafe(ValueError):
@@ -89,7 +108,7 @@ def safe(s):
     return not _BAD.search(s)
 
 
-def _cmd(host, share, verb, path, dest=None):
+def _cmd(host, share, verb, path, dest=None, key=None):
     """the one smbclient command line used for a share: only ls / get, only safe names"""
     if verb not in VERBS:
         raise Unsafe("not allowed: " + verb)
@@ -99,7 +118,7 @@ def _cmd(host, share, verb, path, dest=None):
             dest and dest != "-" and not safe(dest.replace(os.sep, "/")):
         raise Unsafe("unsafe name skipped")
     line = f"{verb} {_q(path)}"
-    a = _base(host)
+    a = _base(host, share, key)
     if verb == "get":
         line += " -" if dest == "-" else f' "{dest}"'
         # 0.3.51: -t is smbclient's limit for the WHOLE get, so a paced copy over 8 MB (20 s at 400 KB/s) died
@@ -114,13 +133,13 @@ def _cmd(host, share, verb, path, dest=None):
 _LOCKED = set()                          # logins the NAS refused: (host, user, sha1(password))
 
 
-def _login(host):
-    u, p = read_auth(host)
+def _login(host, share=None, key=None):
+    u, p = read_auth(host, share, key)
     return host, u, hashlib.sha1(p.encode()).hexdigest()
 
 
-def locked(host):
-    return _login(host) in _LOCKED
+def locked(host, share=None):
+    return _login(host, share) in _LOCKED
 
 
 LOCK_MSG = "wrong user or password (not retried: fix it in esc > Network)"
@@ -140,8 +159,8 @@ def _err(out):
             "NT_STATUS_OBJECT_PATH_NOT_FOUND": "not found"}.get(m.group(0), m.group(0)[10:].lower().replace("_", " "))
 
 
-def _run(host, args, force=False, timeout=TIMEOUT + 10):
-    k = _login(host)
+def _run(host, args, force=False, timeout=TIMEOUT + 10, share=None, key=None):
+    k = _login(host, share, key)
     if k in _LOCKED and not force:
         return None, LOCK_MSG
     try:
@@ -159,11 +178,11 @@ def _run(host, args, force=False, timeout=TIMEOUT + 10):
     return r.stdout, ""
 
 
-def shares(host, force=False):
+def shares(host, force=False, key=None):
     """the host's disk shares, or (None, error)"""
     if not _HOST.fullmatch(host or ""):
         return None, "bad host name"
-    out, err = _run(host, _base(host) + ["-L", "//" + host], force)
+    out, err = _run(host, _base(host, None, key) + ["-L", "//" + host], force, key=key)
     if out is None:
         return None, err
     s = []
@@ -179,14 +198,14 @@ def _q(path):
     return '"' + ("\\" + path.strip("/").replace("/", "\\") if path.strip("/") else "\\") + '"'
 
 
-def listdir(host, share, path, exts, force=False):
+def listdir(host, share, path, exts, force=False, key=None):
     """[(name, isdir, size, mtime)] of path ('' = the share's top), dirs first, or (None, error)"""
     p = path.strip("/")
     try:
-        args = _cmd(host, share, "ls", p + "/*" if p else "*")
+        args = _cmd(host, share, "ls", p + "/*" if p else "*", key=key)
     except Unsafe as e:
         return None, str(e)
-    out, err = _run(host, args, force)
+    out, err = _run(host, args, force, share=share, key=key)
     if out is None:
         return None, err
     dirs, files = [], []
@@ -209,10 +228,10 @@ def listdir(host, share, path, exts, force=False):
     return sorted(dirs, key=k) + sorted(files, key=k), ""
 
 
-def stream_cmd(host, share, path):
+def stream_cmd(host, share, path, key=None):
     """smbclient writing one remote file to stdout (its status goes to stderr; an error text to stdout, so
     the reader checks the byte count and the exit code)"""
-    return _cmd(host, share, "get", path, "-")
+    return _cmd(host, share, "get", path, "-", key=key)
 
 
 def local_path(cache, host, share, path):
@@ -245,7 +264,7 @@ class Fetch:
 
     def _copy(self, host, share, path):
         tmp = self.dest + ".part"
-        if locked(host):
+        if locked(host, share):
             self.err, self.done = LOCK_MSG, True
             return
         try:
@@ -285,7 +304,7 @@ class Fetch:
             self.prog = 1.0
         else:
             if "NT_STATUS_LOGON_FAILURE" in txt:
-                _LOCKED.add(_login(host))
+                _LOCKED.add(_login(host, share))
             self.err = _err(txt) if "NT_STATUS_" in txt or txt.strip() else "copy failed"
             try:
                 os.remove(tmp)

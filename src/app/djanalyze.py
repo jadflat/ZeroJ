@@ -477,7 +477,8 @@ if __name__ == "__main__":
         import djnet
         host, share, rp, size, mt = sys.argv[4:9]
         NET[track] = (int(size), float(mt))
-        stream = Stream(djnet.stream_cmd(host, share, rp), int(size))
+        key = sys.argv[9] if len(sys.argv) > 9 else None         # 0.8.118: an extra NAS location's login
+        stream = Stream(djnet.stream_cmd(host, share, rp, key), int(size))
     print("P 0.000", flush=True)
     try:
         out = relevel(track, cache) or analyse(track, cache, lambda x: print(f"P {x:.3f}", flush=True), stream)

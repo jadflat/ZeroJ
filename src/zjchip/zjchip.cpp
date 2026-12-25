@@ -200,12 +200,17 @@ static int do_sid(std::vector<unsigned char> &data, const char *path, bool pcm) 
     const unsigned long long fade = (unsigned long long)(SID_FADE * RATE);
     unsigned long long done = 0;
     std::vector<short> buf(1 << 16);
+    int idle = 0;                                          // calls in a row with no sound out
     while (done < total) {
         int n = eng.play(20000);                           // ~20 ms of C64 cycles
         if (n < 0) { fprintf(stderr, "zjchip: %s\n", eng.error()); return 5; }
-        if (n == 0) continue;
-        if ((size_t)n * 2 > buf.size()) buf.resize((size_t)n * 2);
-        unsigned got = eng.mix(buf.data(), (unsigned)n);   // stereo: samples*2 shorts
+        if (n > 0 && (size_t)n * 2 > buf.size()) buf.resize((size_t)n * 2);
+        unsigned got = n > 0 ? eng.mix(buf.data(), (unsigned)n) : 0;   // stereo: samples*2 shorts
+        if (got < 2) {                                     // nothing made: a tune that never plays ends here
+            if (++idle > 500) { fprintf(stderr, "zjchip: the tune makes no sound\n"); return 5; }
+            continue;
+        }
+        idle = 0;
         size_t frames = got / 2;
         if (done + frames > total) frames = (size_t)(total - done);
         for (size_t i = 0; i < frames; i++) {             // fade out over the last SID_FADE seconds

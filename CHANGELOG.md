@@ -3,6 +3,10 @@
 ## 0.8.118
 
 - Run the setup wizard again at any time: esc > Music locations > Run setup wizard.
+- Fixes from a code review: an extra NAS share keeps its own login by location (a second share on the main NAS's
+  server no longer changes the main login; a new share starts with no login; removing one deletes its login).
+  Add folder refuses a folder that holds the library (home, /) or another location, and Analyse all counts a
+  track once. A C64 tune that never makes a sound no longer stalls the analysis.
 
 ## 0.8.117
 

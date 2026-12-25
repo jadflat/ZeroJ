@@ -6693,7 +6693,7 @@ class CardCopy:
                     break
                 if kind == "nas":
                     nas_fails += 1
-                    if nas_fails >= 2 or N.locked(it["host"]):     # never hammer a NAS that refuses us
+                    if nas_fails >= 2 or N.locked(it["host"], it["share"]):     # never hammer a NAS that refuses us
                         self.err = "NAS: " + self.lasterr
                         break
             before += size
@@ -6812,6 +6812,8 @@ class Jobs:
 
         def scan():
             found = [t for r in (root if isinstance(root, list) else [root]) for t in local_tracks(r)]
+            seen = set()                    # 0.8.118: a track reached twice (a link, nested folders) counts once
+            found = [t for t in found if not ((k := os.path.realpath(t)) in seen or seen.add(k))]
             todo = [p for p in found if needs_bulk(p)]
             with self.cv:
                 if gen != self.bulk_gen:
@@ -9105,9 +9107,15 @@ def loc_clean(v):
             continue
         name = loc_unique(x["name"], [o["name"] for o in out])
         if x.get("kind") == "dir" and isinstance(x.get("path"), str) and os.path.isabs(x["path"]):
+            d, m = os.path.abspath(x["path"]), os.path.abspath(MUSIC)
+            if m == d or m.startswith(d.rstrip(os.sep) + os.sep) or d.startswith(m + os.sep):
+                continue                    # 0.8.118: the library itself, inside it or holding it
             out.append({"kind": "dir", "path": os.path.abspath(x["path"]), "name": name})
         elif x.get("kind") == "nas":
-            n = {"kind": "nas", "name": name}
+            aid = x.get("aid")
+            n = {"kind": "nas", "name": name,       # 0.8.118: the location's own login file goes by this id
+                 "aid": aid if isinstance(aid, str) and re.fullmatch(r"[0-9a-f]{8}", aid)
+                 and aid not in [o.get("aid") for o in out] else os.urandom(4).hex()}
             for k, d in NET_DEFAULT.items():
                 n[k] = x[k] if isinstance(x.get(k), str) else d
             if isinstance(x.get("start"), str):
@@ -11469,6 +11477,7 @@ class App:
                             or not math.isfinite(n["pace"])):
             n.pop("pace", None)
         self.cfg["net"] = n
+        self.net_auth_sync()
         self.net_last = None             # 0.3.53: the NAS folder a track was last loaded from (this session only)
         self.net_path = None             # browsing the NAS: the path in the share ("" = its top), else None
         self.net_list, self.net_err, self.net_busy = [], "", False
@@ -11617,6 +11626,7 @@ class App:
         self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
     def save_cfg(self):
+        self.net_auth_sync()
         last = []
         for d in self.decks:
             p = d.path or getattr(d, "pending", None)
@@ -11742,6 +11752,10 @@ class App:
         """0.8.80: a new screen starts without the last screen's pop up"""
         if getattr(self, "mode", None) != mode and not keep_toast:   # 0.8.83 ux: load path keeps its toast
             self.toast_msg, self.toast_t = "", 0.0
+        if mode != "menu" and getattr(self, "loc_ret", None):    # 0.8.118: left Network / BT another way
+            self.loc_return()
+        if mode != "menu":
+            self.loc_ui, self.wiz = None, False
         self.mode = mode
 
     def toast(self, msg, secs=None, kind=None):
@@ -12581,15 +12595,29 @@ class App:
                     best = l
         return best
 
-    def auth_host(self):
-        """an extra share keeps its own login (falls back to the main one)"""
-        return self.net.get("host") if self.net_sel is not None else None
+    def auth_key(self):
+        """0.8.118: an extra share keeps its own login, by location (none yet: guest), never the main one"""
+        return self.net.get("aid") if self.net_sel is not None else None
+
+    def auth_arg(self):
+        """djanalyze --smb: the extra location's login key after the five values"""
+        k = self.auth_key()
+        return [k] if k else []
+
+    def net_auth_sync(self):
+        """tell djnet which (host, share) is which extra location, for the copies, listings and streams that
+        only know the host and share; one the same as the main NAS uses the main login"""
+        net = self.cfg.get("net") or {}
+        main = (net.get("host", ""), net.get("share", ""))
+        N.set_extra({(l["host"], l["share"]): l["aid"] for l in self.cfg.get("locations", [])
+                     if l["kind"] == "nas" and l["host"] and l["share"] and (l["host"], l["share"]) != main})
 
     def net_switch(self, i):
         """browse another NAS: None = the main one, else a location index"""
         if i == self.net_sel:
             return
         self.net_sel, self.net_last, self.net_shares = i, None, []
+        self.net_auth_sync()
         self.cfg["net_sel"] = i
         if self.net_path is not None:
             self.net_path = None
@@ -12657,7 +12685,7 @@ class App:
         host, share = self.net["host"], self.net["share"]
 
         def job():
-            lst, err = N.listdir(host, share, path, A.EXTS)
+            lst, err = N.listdir(host, share, path, A.EXTS, key=self.auth_key())
             if self.net_path != path:
                 return
             if start and path and lst is None:
@@ -13100,7 +13128,7 @@ class App:
                         self.early_load(di, local, npz, quiet=True)
                         self.jobs.err.pop(local, None)
                         self.jobs.add(local, lambda p, z, di=di: self.finish_load(di, p, z), front=True,
-                                      extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)])
+                                      extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)] + self.auth_arg())
                     else:
                         threading.Thread(target=self.finish_load, args=(di, local, npz), daemon=True).start()
                 else:
@@ -13108,7 +13136,7 @@ class App:
                     self.jobs.add(local, lambda p, z, di=di: self.finish_load(di, p, z),
                                   early=lambda p, z, di=di: self.early_load(di, p, z),
                                   grow=lambda p, n, di=di: self.grow_load(di, p, n), front=True,
-                                  extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)])
+                                  extra=["--smb", self.net["host"], self.net["share"], rp, str(size), str(mt)] + self.auth_arg())
             if LOADBG:
                 threading.Thread(target=by_cache, daemon=True, name="load").start()
             else:
@@ -16178,8 +16206,12 @@ class App:
         self.menu, self.menu_i = MENU, MENU.index("Music locations")
         if ret == "list" and self.net_sel is not None:
             i, l = self.net_sel, self.cfg["locations"][self.net_sel]
-            if not l.get("host") and not l.get("share"):          # nothing set up: not kept
-                del self.cfg["locations"][i]
+            main = (self.cfg["net"].get("host", ""), self.cfg["net"].get("share", ""))
+            if not l.get("host") and not l.get("share") or (l.get("host"), l.get("share")) == main:
+                del self.cfg["locations"][i]                    # nothing set up, or the main NAS again: not kept
+                N.drop_auth(l.get("aid"))
+                if l.get("share"):
+                    self.toast("That is the main NAS", 2.0, kind="refuse")
             elif l.get("share") and l["name"].startswith("NAS share"):
                 l["name"] = loc_unique(l["share"], [x["name"] for j, x in enumerate(self.cfg["locations"])
                                                     if j != i])
@@ -16225,6 +16257,8 @@ class App:
                 if self.net_sel is not None:
                     self.net_switch(None)
                 lo = locs.pop(r)
+                if lo["kind"] == "nas":
+                    N.drop_auth(lo.get("aid"))
                 if lo["kind"] == "dir" and self.loc_of(self.dir) is None and \
                         not os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC)):
                     self.dir = MUSIC
@@ -16255,7 +16289,8 @@ class App:
             self.loc_ui = "pick"
             self.loc_list_dir(os.path.expanduser("~"))
         elif r == "+ Add NAS share":
-            locs.append(dict(NET_DEFAULT, kind="nas", name=loc_unique("NAS share", [x["name"] for x in locs])))
+            locs.append(dict(NET_DEFAULT, kind="nas", aid=os.urandom(4).hex(),
+                             name=loc_unique("NAS share", [x["name"] for x in locs])))
             self.net_switch(len(locs) - 1)
             self.loc_ret, self.loc_ui = "list", None
             self.menu, self.menu_i = NETMENU, 0
@@ -16275,9 +16310,12 @@ class App:
         elif k in ("enter", "space") and r == "[Use this folder]":
             d, locs = os.path.abspath(self.loc_dir), self.cfg["locations"]
             m = os.path.abspath(MUSIC)
-            if d == m or d.startswith(m + os.sep):
+            near = lambda a, b: a == b or a.startswith(b.rstrip(os.sep) + os.sep)    # a is b or inside it
+            if near(d, m):
                 self.toast("Already in the library", 2.0, kind="refuse")
-            elif any(l["kind"] == "dir" and l["path"] == d for l in locs):
+            elif near(m, d):                    # 0.8.118: home or / would hold the library twice (and /proc)
+                self.toast("Holds the library: pick a folder in it", 2.5, kind="refuse")
+            elif any(l["kind"] == "dir" and (near(d, l["path"]) or near(l["path"], d)) for l in locs):
                 self.toast("Already a location", 2.0, kind="refuse")
             else:
                 locs.append({"kind": "dir", "path": d,
@@ -17227,7 +17265,7 @@ class App:
             self.toast("Set the host first", 2.0, kind="refuse")    # 0.8.117: its login is kept by host
         elif m in ("Host", "User", "Password"):
             if k in ("enter", "space"):
-                cur = {"Host": self.net.get("host", ""), "User": N.read_auth(self.auth_host())[0], "Password": ""}[m]
+                cur = {"Host": self.net.get("host", ""), "User": N.read_auth(key=self.auth_key())[0], "Password": ""}[m]
                 self.edit = [m, cur]
         elif m == "Share":
             s = self.net_shares
@@ -17714,7 +17752,7 @@ class App:
 
         def job():
             if what == "shares":
-                s, err = N.shares(host, force=True)
+                s, err = N.shares(host, force=True, key=self.auth_key())
                 if s:
                     self.net_shares = s
                     if share not in s:
@@ -17724,7 +17762,7 @@ class App:
                 else:
                     self.net_msg = err or "no shares"
             else:
-                lst, err = N.listdir(host, share, "", A.EXTS, force=True)
+                lst, err = N.listdir(host, share, "", A.EXTS, force=True, key=self.auth_key())
                 if lst is None:
                     self.net_msg = err
                 else:
@@ -17822,7 +17860,7 @@ class App:
         if ip != self.net.get("host"):
             self.net["host"], self.net_shares = ip, []
         self.net_changed()
-        if N.read_auth(self.auth_host())[0]:
+        if N.read_auth(key=self.auth_key())[0]:
             self.menu_i = NETMENU.index("Share")
             self.net_task("shares")
         else:
@@ -18166,12 +18204,12 @@ class App:
             elif f == "Share":
                 self.net["share"] = t.strip().strip("/\\")
             else:
-                u, pw = N.read_auth(self.auth_host())
+                u, pw = N.read_auth(key=self.auth_key())
                 if f == "User":
                     u = t.strip()
                 else:
                     pw = t
-                N.write_auth(u, pw, self.auth_host())
+                N.write_auth(u, pw, self.auth_key())
             self.net_changed()
         elif k == "backspace":
             self.edit[1] = t[:-1]
@@ -18297,9 +18335,9 @@ class App:
             if m == "Share":
                 return self.net.get("share") or "not set"
             if m == "User":
-                return N.read_auth(self.auth_host())[0] or "guest"
+                return N.read_auth(key=self.auth_key())[0] or "guest"
             if m == "Password":
-                return "\u2022" * 6 if N.read_auth(self.auth_host())[1] else "not set"
+                return "\u2022" * 6 if N.read_auth(key=self.auth_key())[1] else "not set"
             if m == "Copy to card":
                 return NET_MODES.get(self.net.get("mode"), NET_MODES["copy"])
             if m == "Copy speed":

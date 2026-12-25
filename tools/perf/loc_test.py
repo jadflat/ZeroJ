@@ -68,6 +68,9 @@ c = mod.loc_clean([1, {"kind": "dir", "path": "rel"}, {"kind": "dir", "path": EX
 assert [x["kind"] for x in c] == ["dir", "nas"], c
 assert c[0]["name"] != "NAS" and c[1]["host"] == "" and "pace" not in c[1], c
 assert mod.loc_clean("x") == [] and mod.loc_unique("A", ["a", "A 2"]) == "A 3"
+assert len(c[1]["aid"]) == 8 and mod.loc_clean(c)[1]["aid"] == c[1]["aid"]      # a kept id stays
+assert mod.loc_clean([{"kind": "dir", "path": TMP, "name": "Home"},                 # holds the library
+                      {"kind": "dir", "path": os.path.join(MUSIC, "x"), "name": "In"}]) == []
 
 # the page from the menu
 app.mode = "menu"
@@ -92,6 +95,13 @@ assert app.loc_ui == "list" and locs == [{"kind": "dir", "path": os.path.abspath
 app.loc_i = app.loc_rows().index("+ Add folder")
 keys("enter")
 app.loc_list_dir(MUSIC)
+app.loc_i = 0
+keys("enter")
+assert len(locs) == 1 and app.loc_ui == "pick"
+app.loc_list_dir(TMP)                                    # home holds the library: refused
+app.loc_i = 0
+keys("enter")
+app.loc_list_dir(os.path.join(EXT, "Sets"))              # inside a location: refused
 app.loc_i = 0
 keys("enter")
 assert len(locs) == 1 and app.loc_ui == "pick"
@@ -130,11 +140,20 @@ app.menu_i = mod.NETMENU.index("User")
 app.net_menu_key("User", "enter")                   # no host yet: refused, the main login is safe
 assert app.edit is None
 app.net["host"], app.net["share"] = "nas2.local", "Music"
+app.cfg["net"].update(host="nas2.local", share="Main")   # the main NAS on the same server
 N.write_auth("main", "pw0")
-N.write_auth("bob", "pw2", app.auth_host())
-assert N.read_auth() == ("main", "pw0") and N.read_auth("nas2.local") == ("bob", "pw2")
-assert N.read_auth("other.host") == ("main", "pw0")
-assert N._base("nas2.local")[-1].endswith("czdj-nas-nas2.local.auth")
+key = app.auth_key()
+assert N.read_auth(key=key) == ("", "")                  # a new share starts with no login, not the main one
+N.write_auth("bob", "pw2", key)
+app.save_cfg()                                           # djnet learns the extra (host, share)
+assert N.read_auth() == ("main", "pw0") and N.read_auth(key=key) == ("bob", "pw2")
+assert N.read_auth("nas2.local", "Main") == ("main", "pw0")        # the main NAS keeps its login
+assert N.read_auth("nas2.local", "Music") == ("bob", "pw2")        # copies and streams of the extra share
+assert N._base("nas2.local", "Main")[-1] == os.environ["CZDJ_NET_AUTH"]
+assert N._base("nas2.local", "Music")[-1].endswith("czdj-nas-" + key + ".auth")
+assert N.stream_cmd("nas2.local", "Music", "a.mp3", key)[N.stream_cmd("nas2.local", "Music", "a.mp3", key).index("-A") + 1] \
+    .endswith(key + ".auth")
+assert app.auth_arg() == [key]
 assert mod.nas_keep_path(app.net, "a/b.mp3") != mod.nas_keep_path(app.cfg["net"], "a/b.mp3")
 app.menu_back("Network")                             # Back from the Network page
 assert app.loc_ui == "list" and app.net_sel is None and locs[1]["name"] == "Music", locs
@@ -168,6 +187,34 @@ keys("d")
 assert len(locs) == 2
 keys("d")
 assert [x["name"] for x in locs] == ["Music"]
+# removing the share drops its login file
+app.loc_i = 1
+keys("d")
+keys("d")
+assert locs == [] and not os.path.exists(N.auth_path(key=key))
+
+# a share left half way (esc out of the whole menu from its Network page) is tidied, and Network's back
+# from the main menu goes to the main menu
+app.mode = "menu"
+app.loc_open()
+app.loc_i = app.loc_rows().index("+ Add NAS share")
+keys("enter")
+assert app.loc_ret == "list" and len(locs) == 1
+app.set_mode("decks")
+assert app.loc_ret is None and locs == [] and app.net_sel is None and app.loc_ui is None
+app.set_mode("menu")
+app.menu, app.menu_i = mod.NETMENU, 0
+app.menu_back("Network")
+assert app.menu is mod.MENU and app.loc_ui is None
+# a share the same as the main NAS is not kept
+app.loc_open()
+app.loc_i = app.loc_rows().index("+ Add NAS share")
+keys("enter")
+app.net["host"], app.net["share"] = "nas2.local", "Main"
+app.menu_back("Network")
+assert locs == []
+# Ext again for the wizard below
+locs.append({"kind": "dir", "path": os.path.abspath(EXT), "name": "Ext"})
 
 # the wizard, run again later from the locations page: locations, then the output, then the library
 app.wiz = False
