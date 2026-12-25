@@ -80,8 +80,9 @@ def main():
         except Exception as e:
             bad += fail("cannot read icon %s: %s" % (icon_rel, e))
 
-    if not re.fullmatch(r"[A-Za-z0-9.+-]+", s.get("license", "")):
-        bad += fail("license must be an SPDX identifier")
+    lid = r"[A-Za-z0-9.+-]+"                      # an SPDX id, or an expression: "MIT AND GPL-2.0-or-later"
+    if not re.fullmatch(rf"{lid}( (AND|OR) {lid})*", s.get("license", "")):
+        bad += fail("license must be an SPDX identifier or expression")
     author = s.get("author") or {}
     if not author.get("display_name") or not author.get("github"):
         bad += fail("author.display_name and author.github are required")
