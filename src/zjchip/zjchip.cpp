@@ -1,10 +1,8 @@
 // zjchip: chip-music decoder helper for ZeroJ (a separate GPL program, see src/zjchip/README.md).
-//   zjchip info <file|-> [--type vgm|sid|mid]   one JSON line: {"duration": s, "title": "", "artist": ""}
-//   zjchip pcm  <file|-> [--type vgm|sid|mid] [--sf2 FILE]   raw s16le stereo 44100 Hz on stdout until the end
+//   zjchip info <file|-> [--type vgm|sid|gme]   one JSON line: {"duration": s, "title": "", "artist": ""}
+//   zjchip pcm  <file|-> [--type vgm|sid|gme]   raw s16le stereo 44100 Hz on stdout until the end
 // VGM/VGZ/S98/DRO/GYM through libvgm (looped tracks: 2 loops + 8 s fade), SID through libsidplayfp
-// with the SIDLite engine (length from HVSC Songlengths.md5 found above the file, else 180 s, 2 s fade),
-// MIDI (.mid/.midi/.kar) through TinySoundFont with a General MIDI SoundFont (--sf2, $ZJCHIP_SF2, else
-// the system's /usr/share/sounds/sf2: Debian's timgm6mb-soundfont; a system file over 32 MB is skipped).
+// with the SIDLite engine (length from HVSC Songlengths.md5 found above the file, else 180 s, 2 s fade).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,23 +38,9 @@ extern "C" {
 #include "kssplay.h"
 }
 
-#define TSF_IMPLEMENTATION
-#include "tsf.h"
-// SysEx kept for the MT-32 (its songs set up the synth with Roland SysEx): tml stores a handle into this table.
-// A copy: tml reads each track into a buffer it frees after parsing
-static std::vector<std::vector<unsigned char>> g_sysex;
-static unsigned short zj_sysex_hook(const unsigned char *p, int len, int status) {
-    if (status != 0xF0 || len <= 0 || len > 65536 || g_sysex.size() >= 65535) return 0xFFFF;
-    g_sysex.emplace_back(p, p + len);
-    return (unsigned short)(g_sysex.size() - 1);
-}
-#define TML_SYSEX_HOOK zj_sysex_hook
-#define TML_IMPLEMENTATION
-#include "tml.h"
-#include "mt32emu.h"
 
 static const unsigned RATE = 44100;
-static const double SID_DEFAULT = 180.0, SID_FADE = 2.0, VGM_FADE = 8.0, MID_TAIL = 2.0, GME_FADE = 8.0;
+static const double SID_DEFAULT = 180.0, SID_FADE = 2.0, VGM_FADE = 8.0, GME_FADE = 8.0;
 
 static bool read_all(const char *path, std::vector<unsigned char> &out) {
     FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
@@ -288,250 +272,6 @@ static int do_sid(std::vector<unsigned char> &data, const char *path, bool pcm) 
     return 0;
 }
 
-// ---------------------------------------------------------------- MIDI
-
-static std::string mid_title(const std::vector<unsigned char> &d) {
-    // the first track's name (meta FF 03) among the meta events at the head of the first MTrk chunk, as most
-    // sequencers write the song title; events are walked one by one so a delta time cannot pass for a meta
-    size_t i = 0;
-    while (i + 8 <= d.size() && memcmp(&d[i], "MTrk", 4)) {
-        size_t n = (size_t)d[i + 4] << 24 | d[i + 5] << 16 | d[i + 6] << 8 | d[i + 7];
-        if (n > d.size()) return "";
-        i += 8 + n;
-    }
-    if (i + 8 > d.size()) return "";
-    size_t end = i + 8 + ((size_t)d[i + 4] << 24 | d[i + 5] << 16 | d[i + 6] << 8 | d[i + 7]);
-    if (end > d.size()) end = d.size();
-    auto vlq = [&](size_t &k, size_t &v) {
-        v = 0;
-        for (int b = 0; b < 4; b++) {
-            if (k >= end) return false;
-            v = v << 7 | (d[k] & 0x7F);
-            if (!(d[k++] & 0x80)) return true;
-        }
-        return false;
-    };
-    for (size_t k = i + 8, v, len; k < end; ) {
-        if (!vlq(k, v) || k >= end) return "";                 // delta time
-        unsigned char st = d[k++];
-        if (st == 0xFF) {
-            if (k >= end) return "";
-            unsigned char type = d[k++];
-            if (!vlq(k, len) || k + len > end) return "";
-            if (type == 0x03 && len > 0 && len <= 200) {
-                std::string t((const char *)&d[k], len);
-                while (!t.empty() && (unsigned char)t.back() <= ' ') t.pop_back();
-                return latin1_to_utf8(t.c_str());
-            }
-            k += len;
-        } else if (st == 0xF0 || st == 0xF7) {
-            if (!vlq(k, len) || k + len > end) return "";
-            k += len;
-        } else {
-            return "";                                         // the notes start: no name at the head
-        }
-    }
-    return "";
-}
-
-static std::string find_sf2(const char *given) {
-    // a file named by --sf2 or $ZJCHIP_SF2 is used as it is; a system one only up to 32 MB, as tsf holds the
-    // samples as floats (twice the file) and a full-size GM set (FluidR3 is 141 MB) would starve the decks
-    const char *env = getenv("ZJCHIP_SF2");
-    const char *list[] = {given, env, "/usr/share/sounds/sf2/TimGM6mb.sf2", "/usr/share/sounds/sf2/default-GM.sf2",
-                          "/usr/share/soundfonts/default.sf2", "/usr/share/sounds/sf2/FluidR3_GM.sf2"};
-    for (int n = 0; n < (int)(sizeof list / sizeof *list); n++) {
-        const char *p = list[n];
-        if (!p || !*p) continue;
-        FILE *f = fopen(p, "rb");
-        if (!f) continue;
-        long size = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
-        fclose(f);
-        if (n < 2 || (size > 0 && size <= 32L * 1024 * 1024)) return p;
-    }
-    return "";
-}
-
-// ---------------------------------------------------------------- MT-32 (munt mt32emu)
-// Songs made for the Roland MT-32 / CM-32L (Sierra, LucasArts, the 1987-91 PC games) set the synth up with
-// Roland SysEx and sound wrong on a General MIDI SoundFont. Played through mt32emu with the user's own ROMs
-// (Roland's, not shipped), found where the OPL4's ROM is: beside the file, above it, ~/.config/cardputerzero/roms.
-
-static bool mt32_sysex(const std::vector<unsigned char> &x) {   // Roland, model MT-32/CM-32L (0x16)
-    return x.size() >= 4 && x[0] == 0x41 && x[1] <= 0x1F && x[2] == 0x16;
-}
-
-struct Mt32Roms {
-    std::vector<unsigned char> ctrl, pcm;
-    std::string name;
-};
-
-static bool read_small(const std::string &f, std::vector<unsigned char> &out) {
-    FILE *t = fopen(f.c_str(), "rb");
-    if (!t) return false;
-    out.clear();
-    unsigned char buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof buf, t)) > 0 && out.size() <= (2u << 20)) out.insert(out.end(), buf, buf + n);
-    fclose(t);
-    return out.size() >= 32768 && out.size() <= (2u << 20);
-}
-
-static bool find_mt32_roms(const char *path, Mt32Roms &r) {
-    static const char *pairs[][2] = {
-        {"ctrl_mt32_1_07.rom", "pcm_mt32.rom"}, {"ctrl_mt32_1_06.rom", "pcm_mt32.rom"},
-        {"ctrl_mt32_1_05.rom", "pcm_mt32.rom"}, {"ctrl_mt32_1_04.rom", "pcm_mt32.rom"},
-        {"MT32_CONTROL.ROM", "MT32_PCM.ROM"}, {"mt32_control.rom", "mt32_pcm.rom"},
-        {"ctrl_cm32l_1_02.rom", "pcm_cm32l.rom"}, {"ctrl_cm32l_1_00.rom", "pcm_cm32l.rom"},
-        {"CM32L_CONTROL.ROM", "CM32L_PCM.ROM"}, {"cm32l_control.rom", "cm32l_pcm.rom"},
-    };
-    for (const std::string &d : rom_dirs(path))
-        for (auto &pr : pairs)
-            if (read_small(d + "/" + pr[0], r.ctrl) && read_small(d + "/" + pr[1], r.pcm)) {
-                r.name = pr[0];
-                return true;
-            }
-    return false;
-}
-
-struct QuietReport : MT32Emu::ReportHandler {   // the default one prints to stdout: the PCM goes there
-    void printDebug(const char *, va_list) override {}
-    void showLCDMessage(const char *) override {}
-};
-
-static int play_mt32(tml_message *first, Mt32Roms &roms, double dur) {
-    using namespace MT32Emu;
-    QuietReport quiet;
-    ArrayFile cf(roms.ctrl.data(), roms.ctrl.size()), pf(roms.pcm.data(), roms.pcm.size());
-    const ROMImage *ci = ROMImage::makeROMImage(&cf), *pi = ROMImage::makeROMImage(&pf);
-    Synth synth(&quiet);
-    bool ok = ci && pi && ci->getROMInfo() && pi->getROMInfo() && synth.open(*ci, *pi, AnalogOutputMode_COARSE);
-    if (!ok) {
-        fprintf(stderr, "zjchip: MT-32 ROMs not usable: %s\n", roms.name.c_str());
-        if (ci) ROMImage::freeROMImage(ci);
-        if (pi) ROMImage::freeROMImage(pi);
-        return 6;
-    }
-    synth.setOutputGain(1.41f);                            // +3 dB: as it comes, -22 LUFS / -9 dBFS peak on a full song;
-    synth.setReverbOutputGain(1.41f);                      // +6 dB clipped some (0 dBFS)
-    {
-        SampleRateConverter src(synth, RATE, SamplerateConversionQuality_FAST);
-#ifdef _WIN32
-        _setmode(_fileno(stdout), _O_BINARY);
-#endif
-        const unsigned long long total = (unsigned long long)(dur * RATE);
-        const int BLOCK = 64;
-        std::vector<short> out(2048 * 2);
-        std::vector<unsigned char> sx;
-        size_t fill = 0;
-        tml_message *m = first;
-        double ms = 0;
-        auto msg = [&](unsigned int w) { if (!synth.playMsg(w)) { synth.flushMIDIQueue(); synth.playMsg(w); } };
-        for (unsigned long long done = 0; done < total; ) {
-            int n = (int)(total - done < (unsigned long long)BLOCK ? total - done : BLOCK);
-            for (ms += n * (1000.0 / RATE); m && ms >= m->time; m = m->next) {
-                unsigned int ch = m->channel & 15;
-                switch ((unsigned char)m->type) {
-                case TML_NOTE_ON: msg(0x90 | ch | (m->key & 127) << 8 | (m->velocity & 127) << 16); break;
-                case TML_NOTE_OFF: msg(0x80 | ch | (m->key & 127) << 8); break;
-                case TML_KEY_PRESSURE: msg(0xA0 | ch | (m->key & 127) << 8 | (m->key_pressure & 127) << 16); break;
-                case TML_CONTROL_CHANGE: msg(0xB0 | ch | (m->control & 127) << 8 | (m->control_value & 127) << 16); break;
-                case TML_PROGRAM_CHANGE: msg(0xC0 | ch | (m->program & 127) << 8); break;
-                case TML_CHANNEL_PRESSURE: msg(0xD0 | ch | (m->channel_pressure & 127) << 8); break;
-                case TML_PITCH_BEND: msg(0xE0 | ch | (m->pitch_bend & 127) << 8 | (m->pitch_bend >> 7 & 127) << 16); break;
-                case 0xF0:
-                    if (m->pitch_bend < g_sysex.size()) {
-                        auto &x = g_sysex[m->pitch_bend];
-                        sx.assign(1, 0xF0);
-                        sx.insert(sx.end(), x.begin(), x.end());
-                        if (sx.back() != 0xF7) sx.push_back(0xF7);
-                        if (!synth.playSysex(sx.data(), (Bit32u)sx.size())) { synth.flushMIDIQueue(); synth.playSysex(sx.data(), (Bit32u)sx.size()); }
-                    }
-                    break;
-                }
-            }
-            src.getOutputSamples(&out[fill], n);
-            fill += n * 2;
-            done += n;
-            if (fill + BLOCK * 2 > out.size() || done == total) {
-                if (!write_out(out.data(), fill / 2)) break;
-                fill = 0;
-            }
-        }
-    }
-    synth.close();
-    ROMImage::freeROMImage(ci);
-    ROMImage::freeROMImage(pi);
-    fflush(stdout);
-    return 0;
-}
-
-static int do_mid(std::vector<unsigned char> &data, const char *path, const char *sf2arg, const std::string &synth, bool pcm) {
-    g_sysex.clear();
-    tml_message *first = tml_load_memory(data.data(), (int)data.size());
-    if (!first) return 4;
-    unsigned int len_ms = 0;
-    int notes = 0;
-    tml_get_info(first, NULL, NULL, &notes, NULL, &len_ms);
-    if (notes <= 0) { tml_free(first); return 4; }
-    double dur = len_ms / 1000.0 + MID_TAIL;
-    put_info(dur, mid_title(data), "", pcm);
-    if (!pcm) { tml_free(first); return 0; }
-    // auto: the MT-32 when the song talks to one (Roland MT-32 SysEx) and the ROMs are there, else General MIDI
-    bool want = synth == "mt32" || (synth != "gm" && std::any_of(g_sysex.begin(), g_sysex.end(), mt32_sysex));
-    Mt32Roms roms;
-    if (want && find_mt32_roms(path, roms)) {
-        int r = play_mt32(first, roms, dur);
-        if (r != 6) { tml_free(first); return r; }
-    }
-    std::string sf2 = find_sf2(sf2arg);
-    tsf *f = sf2.empty() ? NULL : tsf_load_filename(sf2.c_str());
-    if (!f) {
-        fprintf(stderr, "zjchip: no General MIDI SoundFont (install timgm6mb-soundfont)\n");
-        tml_free(first);
-        return 6;
-    }
-    tsf_set_output(f, TSF_STEREO_INTERLEAVED, RATE, -12.0f);  // GM songs stack many voices (ZeroJ levels each track)
-    tsf_set_max_voices(f, 96);
-    for (int ch = 0; ch < 16; ch++) tsf_channel_set_presetnumber(f, ch, 0, ch == 9);
-#ifdef _WIN32
-    _setmode(_fileno(stdout), _O_BINARY);
-#endif
-    const unsigned long long total = (unsigned long long)(dur * RATE);
-    const int BLOCK = 64;                                  // events land on 1.5 ms steps, as the tsf example
-    std::vector<float> fb(BLOCK * 2);
-    std::vector<short> out(2048 * 2);
-    size_t fill = 0;
-    tml_message *m = first;
-    double ms = 0;
-    for (unsigned long long done = 0; done < total; ) {
-        int n = (int)(total - done < (unsigned long long)BLOCK ? total - done : BLOCK);
-        for (ms += n * (1000.0 / RATE); m && ms >= m->time; m = m->next) {
-            switch (m->type) {
-            case TML_PROGRAM_CHANGE: tsf_channel_set_presetnumber(f, m->channel, m->program, m->channel == 9); break;
-            case TML_NOTE_ON: tsf_channel_note_on(f, m->channel, m->key, m->velocity / 127.0f); break;
-            case TML_NOTE_OFF: tsf_channel_note_off(f, m->channel, m->key); break;
-            case TML_PITCH_BEND: tsf_channel_set_pitchwheel(f, m->channel, m->pitch_bend); break;
-            case TML_CONTROL_CHANGE: tsf_channel_midi_control(f, m->channel, m->control, m->control_value); break;
-            }
-        }
-        tsf_render_float(f, fb.data(), n, 0);
-        for (int i = 0; i < n * 2; i++) {
-            float v = fb[i] * 32767.0f;
-            out[fill++] = (short)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
-        }
-        done += n;
-        if (fill == out.size() || done == total) {
-            if (!write_out(out.data(), fill / 2)) break;
-            fill = 0;
-        }
-    }
-    tsf_close(f);
-    tml_free(first);
-    fflush(stdout);
-    return 0;
-}
-
 // ---------------------------------------------------------------- game-music-emu (multi-tune files)
 // NSF/NSFE (NES), KSS (MSX, Game Gear, SMS: played by libkss, below), GBS (Game Boy), HES (PC Engine), SPC (SNES), AY, SAP. One file holds
 // many tunes: --track picks one (0-based). --len/--fade (s) come from the tune's NEZplug .m3u line when ZeroJ has
@@ -747,20 +487,16 @@ static std::string ext_of(const char *path) {
 
 int main(int argc, char **argv) {
     if (argc < 3 || (strcmp(argv[1], "info") && strcmp(argv[1], "pcm") && strcmp(argv[1], "tunes"))) {
-        fprintf(stderr, "usage: zjchip info|pcm|tunes <file|-> [--type vgm|sid|mid|gme] [--sf2 FILE] [--synth auto|gm|mt32]"
+        fprintf(stderr, "usage: zjchip info|pcm|tunes <file|-> [--type vgm|sid|gme]"
                         " [--track N] [--len S] [--fade S]\n");
         return 2;
     }
     const char *path = argv[2];
     std::string type;
-    const char *sf2 = NULL;
-    std::string synth = "auto";
     int track = 0;
     double len = 0, fade = -1;
     for (int i = 3; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--type")) type = argv[i + 1];
-        else if (!strcmp(argv[i], "--sf2")) sf2 = argv[i + 1];
-        else if (!strcmp(argv[i], "--synth")) synth = argv[i + 1];
         else if (!strcmp(argv[i], "--track")) track = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--len")) len = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--fade")) fade = atof(argv[i + 1]);
@@ -772,13 +508,12 @@ int main(int argc, char **argv) {
     if (type.empty()) {
         std::string e = ext_of(path);
         if (data.size() >= 4 && (!memcmp(data.data(), "PSID", 4) || !memcmp(data.data(), "RSID", 4))) type = "sid";
-        else if (data.size() >= 4 && !memcmp(data.data(), "MThd", 4)) type = "mid";
         else if (is_gme(data)) type = "gme";
-        else type = e == "sid" ? "sid" : (e == "mid" || e == "midi" || e == "kar") ? "mid" : "vgm";
+        else type = e == "sid" ? "sid" : "vgm";
     }
     bool pcm = !strcmp(argv[1], "pcm"), list = !strcmp(argv[1], "tunes");
     if (list && type != "gme") { fprintf(stderr, "zjchip: tunes is for multi-tune files: %s\n", path); return 4; }
-    int r = type == "sid" ? do_sid(data, path, pcm) : type == "mid" ? do_mid(data, path, sf2, synth, pcm) :
+    int r = type == "sid" ? do_sid(data, path, pcm) :
             type == "gme" ? do_gme(data, pcm, list, track, len, fade) : do_vgm(data, path, pcm);
     if (r == 4) fprintf(stderr, "zjchip: not a playable %s file: %s\n", type.c_str(), path);
     return r;

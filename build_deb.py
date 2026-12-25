@@ -41,7 +41,6 @@ FILES = ([(f"{LIB_DIR}/{n}", f"app/{n}", 0o644) for n in APP_FILES] +
           (f"{LIB_DIR}/zjchip-licences/README.md", "zjchip/README.md", 0o644),
           (f"{LIB_DIR}/zjchip-licences/libsidplayfp-COPYING", "zjchip/third_party/libsidplayfp/COPYING", 0o644),
           (f"{LIB_DIR}/zjchip-licences/zlib-LICENSE", "zjchip/third_party/zlib/LICENSE", 0o644),
-          (f"{LIB_DIR}/zjchip-licences/TinySoundFont-LICENSE", "zjchip/third_party/tsf/LICENSE", 0o644),
           (f"{LIB_DIR}/zjchip-licences/game-music-emu-LICENSE", "zjchip/third_party/gme/LICENSE", 0o644),
           (f"{LIB_DIR}/zjchip-licences/libkss-LICENSE.md", "zjchip/third_party/libkss/LICENSE.md", 0o644),
           (f"{LIB_DIR}/zjchip-licences/emu2149-LICENSE", "zjchip/third_party/libkss/modules/emu2149/LICENSE", 0o644),
@@ -49,10 +48,7 @@ FILES = ([(f"{LIB_DIR}/{n}", f"app/{n}", 0o644) for n in APP_FILES] +
           (f"{LIB_DIR}/zjchip-licences/emu2413-LICENSE", "zjchip/third_party/libkss/modules/emu2413/LICENSE", 0o644),
           (f"{LIB_DIR}/zjchip-licences/emu76489-LICENSE", "zjchip/third_party/libkss/modules/emu76489/LICENSE", 0o644),
           (f"{LIB_DIR}/zjchip-licences/emu8950-LICENSE", "zjchip/third_party/libkss/modules/emu8950/LICENSE", 0o644),
-          (f"{LIB_DIR}/zjchip-licences/kmz80.txt", "zjchip/third_party/libkss/modules/kmz80/kmz80.txt", 0o644),
-          (f"{LIB_DIR}/zjchip-licences/mt32emu-COPYING.LESSER.txt", "zjchip/third_party/mt32emu/COPYING.LESSER.txt", 0o644),
-          (f"{LIB_DIR}/zjchip-licences/mt32emu-COPYING.txt", "zjchip/third_party/mt32emu/COPYING.txt", 0o644),
-          (f"{LIB_DIR}/zjchip-licences/mt32emu-sha1-LICENSE.txt", "zjchip/third_party/mt32emu/sha1-LICENSE.txt", 0o644)])
+          (f"{LIB_DIR}/zjchip-licences/kmz80.txt", "zjchip/third_party/libkss/modules/kmz80/kmz80.txt", 0o644)])
 # the store accepts only /usr/bin/cz-dj, /usr/lib/cz-dj, the desktop entry and the APPLaunch icon
 ALLOWED = (r"usr/bin/cz[-_.]?dj[^/]*", r"usr/(share|lib)/cz[-_.]?dj[^/]*/.+", r"usr/share/APPLaunch/.+")
 

@@ -15,17 +15,17 @@ WIN = 1024
 BLOCK = 256                  # beat_score: frames per block
 CACHE = os.path.expanduser("~/.cache/czdj")
 EXTS = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".alac", ".mp4",
-        ".vgm", ".vgz", ".sid", ".mid", ".midi", ".kar",
+        ".vgm", ".vgz", ".sid",
         ".s98", ".gym", ".spc", ".nsf", ".nsfe", ".kss", ".gbs", ".hes", ".ay", ".sap",
         ".mod", ".xm", ".it", ".s3m")
 # 0.8.116: chip music (VGM/VGZ through libvgm, C64 SID through libsidplayfp) is played by zjchip, a separate
 # GPL program beside this file: it renders s16le stereo 44.1 kHz, which goes through the same ffmpeg chain
-# 0.8.119: MIDI too, through TinySoundFont and the system's General MIDI SoundFont (timgm6mb-soundfont)
+# (0.8.119-0.8.123 also played MIDI files; removed in 0.8.124)
 # 0.8.121: S98 (PC-88/98, X1) and GYM through libvgm too; SNES SPC and the multi-tune game rips (NSF/NSFE,
 # KSS, GBS, HES, AY, SAP) through game-music-emu in zjchip. MOD/XM/IT/S3M are plain ffmpeg (libopenmpt).
 # A multi-tune file shows as a folder of its tunes; each tune is a small stub file (.zjt, JSON) under
 # <cache>/tunes, so a tune is a real file to the rest of the app (cache key, deck, bulk run)
-CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid", ".mid": "mid", ".midi": "mid", ".kar": "mid",
+CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid",
         ".s98": "vgm", ".gym": "vgm", ".spc": "gme", ".zjt": "tune"}
 # 0.8.123: a tracker file played with every subsong in a row (-subsong all): Amiga game rips hold several
 # tunes, and the first is often a silent pattern looping on itself (Legend, Klax, Outrun Europa played 0-8 s)
@@ -256,10 +256,7 @@ def chip_cmd(path, stream=False):
     """zjchip's arguments (after "pcm"/"info") for a chip track or a tune stub"""
     ct = chip_type(path)
     if ct != "tune":
-        a = ["-" if stream else path, "--type", ct]
-        if ct == "mid" and os.environ.get("CZDJ_MIDI_SYNTH", "auto") != "auto":   # 0.8.123: Sound > MIDI synth
-            a += ["--synth", os.environ["CZDJ_MIDI_SYNTH"]]
-        return a
+        return ["-" if stream else path, "--type", ct]
     s = read_stub(path)
     a = [s["src"], "--type", "gme", "--track", str(int(s["track"]))]
     if s.get("len"):
@@ -329,8 +326,6 @@ def key_of(path):
     # surrogateescape: a name that is not UTF-8 (from a Windows/FAT stick) still has a stable key
     ext = os.path.splitext(path)[1].lower()
     tag = "|sub" if ext in TRACKER else ""         # 0.8.123: all subsongs: the older, shorter analyses are redone
-    if CHIP.get(ext) == "mid" and os.environ.get("CZDJ_MIDI_SYNTH", "auto") != "auto":
-        tag = "|" + os.environ["CZDJ_MIDI_SYNTH"]   # 0.8.123: each forced MIDI synth has its own analysis
     return hashlib.sha1(f"{os.path.abspath(path)}|{size}|{int(mt)}{tag}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
@@ -660,8 +655,6 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
                 os.remove(tmp)
             except OSError:
                 pass
-        if chip and chip.returncode == 6:      # zjchip: no SoundFont for a MIDI file
-            raise SystemExit("E MIDI needs a SoundFont: install timgm6mb-soundfont")
         raise SystemExit("no audio" if total == 0 else "E the file could not be decoded to its end")
     if not inplace:
         os.replace(tmp, pcm)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.124
+
+- MIDI files (.mid, .midi, .kar) are no longer played: the SoundFont and MT-32 players and Sound > MIDI synth
+  are gone. USB MIDI controllers work as before.
+
 ## 0.8.123
 
 - MIDI on a Roland MT-32: songs written for the MT-32 (they set it up with Roland SysEx) play through munt's
