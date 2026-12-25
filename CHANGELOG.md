@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.122
+
+- Fix: VGZ files played nothing on the Cardputer Zero (zjchip used a CPU instruction the Pi's chip lacks).
+- Fix: OPL4 (YMF278B) VGMs with their own samples were silent (Daytona USA, Virtua Cop, Wing War, Dragon
+  Half...). OPL4 music that uses the MoonSound's built-in sounds needs the user's own `yrw801.rom`, beside
+  the music or in a folder above it, or in ~/.config/cardputerzero/roms.
+- MSX KSS plays through libkss, so the FM tunes (MSX-MUSIC, MSX-AUDIO) are no longer silent.
+- A KSS rip without an .m3u lists only the tunes that make a sound, not all 256 slots, and the tune list of
+  every rip is kept beside its analysis, so a folder opens at once the second time.
+
 ## 0.8.121
 
 - More music formats: S98 (PC-88/PC-98/X1) and GYM through libvgm; SNES SPC and the game rips NSF/NSFE, KSS,

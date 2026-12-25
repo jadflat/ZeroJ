@@ -3,6 +3,7 @@
 # sample files under ZJCHIP_SAMPLES (default M:/MegaVGMDrive); skips when they are not there.
 # 0.8.119: MIDI, from a file made here, with the SoundFont in ZJCHIP_SF2 (skipped when it is not set).
 # 0.8.121: NEZplug m3u reading (always), and game-music-emu rips from the folder ZJCHIP_GME (skipped if not set).
+# 0.8.122: KSS through libkss: an FM KSS sounds, a KSS lists only the slots that play.
 import json, os, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -145,14 +146,26 @@ def gme(exe, bad):
         if not t:
             bad.append(f"{f}: no tunes")
             continue
-        pcm = subprocess.run([exe, "pcm", p, "--track", str(len(t) - 1), "--len", "10", "--fade", "2"],
-                             capture_output=True).stdout
+        kss = f.lower().endswith(".kss")
+        if kss and len(t) >= 256:                 # 0.8.122: the empty slots of a KSS are left out
+            bad.append(f"{f}: {len(t)} tunes listed, the empty slots too")
         import numpy as np
-        a = np.frombuffer(pcm, np.int16)
-        if len(pcm) != 12 * 44100 * 4:
-            bad.append(f"{f}: {len(pcm)} bytes for 12 s")
-        elif np.abs(a).max() < 32768 * 10 ** (-40 / 20) and A.is_multi(p) is False:
+        loud = False                              # 0.8.122: every rip plays (was SPC only); a rip's first
+        for tune in t[:3]:                        # tune may be a silent one (HES track 0): one of three
+            pcm = subprocess.run([exe, "pcm", p, "--track", str(tune["track"]), "--len", "10", "--fade", "2"],
+                                 capture_output=True).stdout
+            if len(pcm) != 12 * 44100 * 4:
+                bad.append(f"{f}: {len(pcm)} bytes for 12 s (tune {tune['track']})")
+                break
+            if np.abs(np.frombuffer(pcm, np.int16)).max() >= 32768 * 10 ** (-40 / 20):
+                loud = True
+                break
+        else:
             bad.append(f"{f}: silent")
+        if kss:                                   # 0.8.122: libkss plays MSX FM (gme gave silence)
+            pf = subprocess.run([exe, "pcm", p, "--track", "17", "--len", "4", "--fade", "0"], capture_output=True).stdout
+            if "Aleste 2" in f and np.abs(np.frombuffer(pf, np.int16)).max() < 32768 * 10 ** (-40 / 20):
+                bad.append(f"{f}: the FM (OPLL) tune 17 is silent")
         n += 1
     return n
 

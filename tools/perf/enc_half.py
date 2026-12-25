@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 NATIVE = os.path.join(ROOT, "src", "native")
 ZIG = os.environ.get("ZIG") or "zig"
-BOARD = ["-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53", "-O2", "-std=gnu99", "-Wall",
+BOARD = ["-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53-crypto-aes-sha2", "-O2", "-std=gnu99", "-Wall",
          "-Wno-nan-infinity-disabled"]
 X86 = ["-target", "x86_64-windows-gnu", "-O2", "-std=gnu99", "-Wall", "-Wno-nan-infinity-disabled"]
 

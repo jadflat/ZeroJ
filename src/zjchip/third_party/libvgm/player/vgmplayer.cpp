@@ -1539,6 +1539,14 @@ void VGMPlayer::InitDevices(void)
 			SndEmu_GetDeviceFunc(devInf->devDef, RWF_MEMORY | RWF_WRITE, DEVRW_BLOCK, 0x524F, (void**)&chipDev.romWrite);
 			SndEmu_GetDeviceFunc(devInf->devDef, RWF_MEMORY | RWF_WRITE, DEVRW_MEMSIZE, 0x5241, (void**)&chipDev.romSizeB);
 			SndEmu_GetDeviceFunc(devInf->devDef, RWF_MEMORY | RWF_WRITE, DEVRW_BLOCK, 0x5241, (void**)&chipDev.romWriteB);
+			// ZeroJ: the core maps the RAM after the ROM, so without a ROM the RAM samples (0x200000 on) were
+			// unmapped and silent. Always reserve the 2 MB ROM area, empty, before any yrw801.rom goes in.
+			if (chipDev.romSize != NULL && chipDev.romWrite != NULL)
+			{
+				std::vector<UINT8> blank(0x200000, 0x00);
+				chipDev.romSize(chipDev.base.defInf.dataPtr, (UINT32)blank.size());
+				chipDev.romWrite(chipDev.base.defInf.dataPtr, 0x00, (UINT32)blank.size(), &blank[0]);
+			}
 			if (_opl4YRW801Req & (1 << chipID))
 				LoadOPL4ROM(&chipDev);
 			break;

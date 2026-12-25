@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <algorithm>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -23,6 +25,7 @@
 #include "player/playera.hpp"
 #include "utils/DataLoader.h"
 #include "utils/MemoryLoader.h"
+#include "utils/FileLoader.h"
 
 #include "sidplayfp/sidplayfp.h"
 #include "sidplayfp/SidTune.h"
@@ -33,6 +36,9 @@
 #include "builders/sidlite-builder/sidlite.h"
 
 #include "gme/gme.h"
+extern "C" {
+#include "kssplay.h"
+}
 
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
@@ -91,12 +97,43 @@ static int write_out(const short *s, size_t frames) {   // 0 when stdout is gone
 
 // ---------------------------------------------------------------- VGM
 
-static int do_vgm(std::vector<unsigned char> &data, bool pcm) {
+// A sample ROM a chip needs that the file does not carry (the OPL4's yrw801.rom): the user's own copy,
+// beside the file or in a folder above it, else in ~/.config/cardputerzero/roms. Not shipped (Yamaha's).
+static DATA_LOADER *rom_request(void *param, PlayerBase *, const char *name) {
+    std::vector<std::string> dirs;
+    const char *path = (const char *)param;
+    if (path && strcmp(path, "-")) {
+        std::string d = path;
+        for (char &ch : d) if (ch == '\\') ch = '/';
+        for (int up = 0; up < 12; up++) {
+            size_t k = d.find_last_of('/');
+            if (k == std::string::npos) break;
+            d.resize(k);
+            dirs.push_back(d);
+        }
+    }
+    if (const char *h = getenv("HOME")) dirs.push_back(std::string(h) + "/.config/cardputerzero/roms");
+    for (const std::string &d : dirs) {
+        std::string f = d + "/" + name;
+        FILE *t = fopen(f.c_str(), "rb");
+        if (!t) continue;
+        fclose(t);
+        DATA_LOADER *dl = FileLoader_Init(f.c_str());
+        if (!dl) continue;
+        DataLoader_SetPreloadBytes(dl, 0);
+        if (DataLoader_Load(dl)) { DataLoader_Deinit(dl); continue; }
+        return dl;
+    }
+    return NULL;
+}
+
+static int do_vgm(std::vector<unsigned char> &data, const char *path, bool pcm) {
     PlayerA player;
     player.RegisterPlayerEngine(new VGMPlayer);
     player.RegisterPlayerEngine(new S98Player);
     player.RegisterPlayerEngine(new DROPlayer);
     player.RegisterPlayerEngine(new GYMPlayer);
+    player.SetFileReqCallback(rom_request, (void *)path);
     if (player.SetOutputSettings(RATE, 2, 16, 2048)) return 3;
     PlayerA::Config c = player.GetConfiguration();
     c.masterVol = 0x10000;
@@ -360,7 +397,7 @@ static int do_mid(std::vector<unsigned char> &data, const char *sf2arg, bool pcm
 }
 
 // ---------------------------------------------------------------- game-music-emu (multi-tune files)
-// NSF/NSFE (NES), KSS (MSX, Game Gear, SMS), GBS (Game Boy), HES (PC Engine), SPC (SNES), AY, SAP. One file holds
+// NSF/NSFE (NES), KSS (MSX, Game Gear, SMS: played by libkss, below), GBS (Game Boy), HES (PC Engine), SPC (SNES), AY, SAP. One file holds
 // many tunes: --track picks one (0-based). --len/--fade (s) come from the tune's NEZplug .m3u line when ZeroJ has
 // one; else the file's own length, else 150 s; then an 8 s fade.
 
@@ -381,21 +418,155 @@ static bool is_gme(const std::vector<unsigned char> &d) {   // the formats built
     return t == "AY" || t == "GBS" || t == "HES" || t == "KSS" || t == "NSF" || t == "NSFE" || t == "SAP" || t == "SPC";
 }
 
+// KSS plays through libkss, not game-music-emu: gme has no MSX FM (MSX-MUSIC OPLL, MSX-AUDIO), and a quarter of
+// KSS rips use it. gme still lists a KSS's tunes (its count rules match NEZplug's).
+static int do_kss(std::vector<unsigned char> &data, bool pcm, int track, double len, double fade) {
+    KSS *kss = KSS_bin2kss(data.data(), (uint32_t)data.size(), "zjchip.kss");
+    if (!kss) return 4;
+    if (track < 0 || track > 255) { KSS_delete(kss); return 4; }
+    if (len <= 0) len = 150.0;                    // gme's default for a tune with no length
+    if (fade < 0) fade = GME_FADE;
+    double dur = len + fade;
+    put_info(dur, "", "", pcm);
+    if (!pcm) { KSS_delete(kss); return 0; }
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    KSSPLAY *kp = KSSPLAY_new(RATE, 2, 16);
+    if (!kp) { KSS_delete(kss); return 4; }
+    KSSPLAY_set_data(kp, kss);
+    KSSPLAY_reset(kp, (uint32_t)track, 0);
+    KSSPLAY_set_silent_limit(kp, 0xFFFFFFFFu);    // the length is ours: a quiet bar is not the end
+    const unsigned long long total = (unsigned long long)(dur * RATE), fade_at = (unsigned long long)(len * RATE);
+    std::vector<short> buf(2048 * 2);
+    bool fading = false;
+    for (unsigned long long done = 0; done < total; ) {
+        if (!fading && done >= fade_at) { KSSPLAY_fade_start(kp, (uint32_t)(fade * 1000)); fading = true; }
+        unsigned long long left = (fading ? total : fade_at) - done;
+        int n = (int)(left < 2048 ? left : 2048);
+        KSSPLAY_calc(kp, buf.data(), (uint32_t)n);
+        if (!write_out(buf.data(), n)) break;
+        done += n;
+    }
+    KSSPLAY_delete(kp);
+    KSS_delete(kss);
+    fflush(stdout);
+    return 0;
+}
+
+// A KSS has no tune count (a KSSX may): its 256 slots are mostly empty. kss_heard() runs a tune's first seconds
+// on the Z80 alone (no sound rendered, so it is quick) and watches the chip writes for a note or a volume
+// going on: PSG volume, SN76489 volume, SCC volume, OPLL / MSX-AUDIO / SMS FM key-on.
+struct KssProbe {
+    int psg_reg = 0, opll_reg = 0, opl_reg = 0, smsfm_reg = 0;
+    unsigned char psg[16] = {0, 0, 0, 0, 0, 0, 0, 0x3F}, scc_vol[5] = {0}, scc_on = 0;
+    bool heard = false;
+    void psg_check() {                            // a channel with a volume and its tone or noise on (reg 7: 0 = on)
+        for (int c = 0; c < 3; c++)
+            if ((psg[8 + c] & 0x1F) && ((~psg[7] >> c) & 1 || (~psg[7] >> (c + 3)) & 1)) heard = true;
+    }
+    void scc_check() {
+        for (int c = 0; c < 5; c++) if (scc_vol[c] && (scc_on >> c & 1)) heard = true;
+    }
+};
+
+static void kss_io(void *ctx, uint32_t a, uint32_t d) {
+    KssProbe &p = *(KssProbe *)ctx;
+    switch (a & 0xFF) {
+    case 0xA0: p.psg_reg = d & 0x0F; break;
+    case 0xA1: p.psg[p.psg_reg] = (unsigned char)d; p.psg_check(); break;
+    case 0x7C: p.opll_reg = d & 0x3F; break;
+    case 0x7D: if ((p.opll_reg >= 0x20 && p.opll_reg <= 0x28 && (d & 0x10)) || (p.opll_reg == 0x0E && (d & 0x20) && (d & 0x1F)))
+                   p.heard = true; break;
+    case 0xF0: p.smsfm_reg = d & 0x3F; break;
+    case 0xF1: if ((p.smsfm_reg >= 0x20 && p.smsfm_reg <= 0x28 && (d & 0x10)) || (p.smsfm_reg == 0x0E && (d & 0x20) && (d & 0x1F)))
+                   p.heard = true; break;
+    case 0xC0: p.opl_reg = d & 0xFF; break;
+    case 0xC1: if ((p.opl_reg >= 0xB0 && p.opl_reg <= 0xB8 && (d & 0x20)) || (p.opl_reg == 0xBD && (d & 0x20) && (d & 0x1F)))
+                   p.heard = true; break;
+    case 0x7E: case 0x7F: if ((d & 0x90) == 0x90 && (d & 0x0F) != 0x0F) p.heard = true; break;   // SN76489 volume < off
+    }
+}
+
+static void kss_mem(void *ctx, uint32_t a, uint32_t d) {
+    KssProbe &p = *(KssProbe *)ctx;
+    if (a >= 0x988A && a <= 0x988E) { p.scc_vol[a - 0x988A] = d & 0x0F; p.scc_check(); }            // SCC
+    else if (a == 0x988F) { p.scc_on = (unsigned char)d; p.scc_check(); }
+    else if (a >= 0xB8AA && a <= 0xB8AE) { p.scc_vol[a - 0xB8AA] = d & 0x0F; p.scc_check(); }      // SCC+
+    else if (a == 0xB8AF) { p.scc_on = (unsigned char)d; p.scc_check(); }
+}
+
+// Which slots make a sound in their first 3 s. Fast pass (loud = false): only watch the chip writes.
+// Slow pass (loud = true): also synthesize and want a swing in the output, for drivers that set every
+// voice up even in an empty slot (Aleste 2).
+static void kss_probe_range(std::vector<unsigned char> data, int from, int step, bool loud, std::vector<char> *out) {
+    KSS *kss = KSS_bin2kss(data.data(), (uint32_t)data.size(), "zjchip.kss");   // each thread its own copy
+    if (!kss) return;
+    const unsigned PROBE_RATE = 2000;             // the Z80 runs in steps of one sample: few samples, few steps
+    KSSPLAY *kp = KSSPLAY_new(PROBE_RATE, 1, 16);
+    if (!kp) { KSS_delete(kss); return; }
+    KSSPLAY_set_data(kp, kss);
+    for (int i = from; i < (int)out->size(); i += step) {
+        KssProbe p;
+        KSSPLAY_set_iowrite_handler(kp, &p, kss_io);    // kept over the reset: the tune's init counts too
+        KSSPLAY_set_memwrite_handler(kp, &p, kss_mem);
+        KSSPLAY_reset(kp, (uint32_t)i, 0);
+        bool yes = false;
+        for (int t = 0; t < 6 && !yes; t++) {     // up to 3 s
+            if (!loud) { KSSPLAY_calc_silent(kp, PROBE_RATE / 2); yes = p.heard; continue; }
+            int16_t buf[PROBE_RATE / 2];
+            KSSPLAY_calc(kp, buf, PROBE_RATE / 2);
+            if (!p.heard) continue;
+            int lo = 32767, hi = -32768;
+            for (int16_t v : buf) { lo = v < lo ? v : lo; hi = v > hi ? v : hi; }
+            yes = hi - lo > 256;
+        }
+        (*out)[i] = yes;
+    }
+    KSSPLAY_delete(kp);
+    KSS_delete(kss);
+}
+
+static std::vector<char> kss_probe(std::vector<unsigned char> &data, int count, bool loud) {
+    std::vector<char> h(count, 0);                // the Z80 runs for up to 3 s of every slot: 4 cores
+    std::vector<std::thread> th;
+    for (int k = 0; k < 4; k++) th.emplace_back(kss_probe_range, data, k, 4, loud, &h);
+    for (auto &t : th) t.join();
+    return h;
+}
+
+static std::vector<bool> kss_heard(std::vector<unsigned char> &data, int count) {
+    KSSPLAY *warm = KSSPLAY_new(2000, 1, 16);     // the chip cores' shared tables, made before the threads
+    if (warm) KSSPLAY_delete(warm);
+    std::vector<char> h = kss_probe(data, count, false);
+    if (count >= 64 && std::count(h.begin(), h.end(), 1) * 10 >= count * 9)
+        h = kss_probe(data, count, true);         // nearly every slot "plays": listen to the output instead
+    std::vector<bool> r(h.begin(), h.end());
+    if (std::find(r.begin(), r.end(), true) == r.end())
+        r.assign(count, true);                    // nothing seen: a driver this does not understand; list all
+    return r;
+}
+
 static int do_gme(std::vector<unsigned char> &data, bool pcm, bool list, int track, double len, double fade) {
+    if (!list && (!memcmp(data.data(), "KSCC", 4) || !memcmp(data.data(), "KSSX", 4)))
+        return do_kss(data, pcm, track, len, fade);
     Music_Emu *emu = NULL;
     if (gme_open_data(data.data(), (long)data.size(), &emu, RATE) || !emu) return 4;
     int count = gme_track_count(emu);
     if (list) {                                   // one line: {"tunes": [{"title", "artist", "duration"}, ...]}
         std::string o = "{\"tunes\": [";
+        bool kss = !memcmp(data.data(), "KSCC", 4) || !memcmp(data.data(), "KSSX", 4), first = true;
+        std::vector<bool> heard = kss ? kss_heard(data, count) : std::vector<bool>(count, true);
         for (int i = 0; i < count; i++) {
             gme_info_t *in = NULL;
-            if (gme_track_info(emu, &in, i)) continue;
+            if (!heard[i] || gme_track_info(emu, &in, i)) continue;
             char b[64];
             snprintf(b, sizeof b, "%.3f", in->play_length / 1000.0 + (in->fade_length > 0 ? in->fade_length / 1000.0 : GME_FADE));
-            o += std::string(i ? ", " : "") + "{\"track\": " + std::to_string(i) + ", \"title\": " +
+            o += std::string(first ? "" : ", ") + "{\"track\": " + std::to_string(i) + ", \"title\": " +
                  json_str(gme_text(in->song)) + ", \"game\": " + json_str(gme_text(in->game)) +
                  ", \"artist\": " + json_str(gme_text(in->author)) + ", \"duration\": " + b + "}";
             gme_free_info(in);
+            first = false;
         }
         printf("%s]}\n", o.c_str());
         gme_delete(emu);
@@ -470,7 +641,7 @@ int main(int argc, char **argv) {
     bool pcm = !strcmp(argv[1], "pcm"), list = !strcmp(argv[1], "tunes");
     if (list && type != "gme") { fprintf(stderr, "zjchip: tunes is for multi-tune files: %s\n", path); return 4; }
     int r = type == "sid" ? do_sid(data, path, pcm) : type == "mid" ? do_mid(data, sf2, pcm) :
-            type == "gme" ? do_gme(data, pcm, list, track, len, fade) : do_vgm(data, pcm);
+            type == "gme" ? do_gme(data, pcm, list, track, len, fade) : do_vgm(data, path, pcm);
     if (r == 4) fprintf(stderr, "zjchip: not a playable %s file: %s\n", type.c_str(), path);
     return r;
 }

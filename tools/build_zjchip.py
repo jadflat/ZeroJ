@@ -3,7 +3,7 @@
 
     python tools/build_zjchip.py --zig ZIG [--target pi|win] [-j N]
 
-Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zlib,tsf,gme}
+Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zlib,tsf,gme,libkss}
 (see src/zjchip/README.md). Objects are cached in build/zjchip-<target>/ and rebuilt when the source is newer.
 """
 import glob
@@ -17,10 +17,25 @@ ZJ = os.path.join(ROOT, "src", "zjchip")
 TP = os.path.join(ZJ, "third_party")
 VGM, SID, ZLIB = (os.path.join(TP, n) for n in ("libvgm", "libsidplayfp", "zlib"))
 TARGETS = {
-    "pi": (["-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53"], os.path.join("bin", "zjchip")),
+    "pi": (["-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53-crypto-aes-sha2"], os.path.join("bin", "zjchip")),
     "win": (["-target", "x86_64-windows-gnu"], os.path.join("bin", "zjchip.exe")),
 }
 ZLIB_C = "adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil"
+
+
+KSS = os.path.join(TP, "libkss")                               # libkss (KSS with MSX FM: OPLL, MSX-AUDIO)
+KSS_FLAGS = ["-DEXCLUDE_DRIVER_ALL", "-include", os.path.join(KSS, "zjkss_prefix.h"),
+             "-I", os.path.join(KSS, "src"), "-I", os.path.join(KSS, "modules"), "-I", os.path.join(KSS, "modules", "kmz80")]
+
+
+def kss_sources():
+    s = [os.path.join(KSS, "src", "kssplay.c")]
+    for sub in ("kss", "vm", "filters", "rconv"):
+        s += sorted(glob.glob(os.path.join(KSS, "src", sub, "*.c")))
+    for m in ("emu2149", "emu2212", "emu2413", "emu76489", "emu8950"):
+        s += sorted(glob.glob(os.path.join(KSS, "modules", m, "*.c")))
+    s += [os.path.join(KSS, "modules", "kmz80", n + ".c") for n in ("kmdmg", "kmevent", "kmr800", "kmz80", "kmz80c", "kmz80t")]
+    return s
 
 
 def sources(target):
@@ -45,6 +60,7 @@ def sources(target):
     gme = os.path.join(TP, "gme", "gme")                        # game-music-emu (NSF/KSS/GBS/HES/SPC/AY/SAP)
     c.append(os.path.join(gme, "ext", "emu2413.c"))
     cpp += sorted(glob.glob(os.path.join(gme, "*.cpp")))
+    c += kss_sources()
     cpp.append(os.path.join(ZJ, "zjchip.cpp"))
     return c, cpp
 
@@ -70,7 +86,8 @@ def main():
         obj = os.path.join(obj_dir, rel + ".o")
         if os.path.exists(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
             return obj, None
-        cmd = [zig, "cc" if lang == "c" else "c++", *common, "-std=gnu11" if lang == "c" else "-std=gnu++17",
+        extra = KSS_FLAGS if src.startswith(KSS + os.sep) or src.endswith("zjchip.cpp") else []
+        cmd = [zig, "cc" if lang == "c" else "c++", *common, *extra, "-std=gnu11" if lang == "c" else "-std=gnu++17",
                "-c", src, "-o", obj]
         r = subprocess.run(cmd, capture_output=True, text=True)
         return obj, (r.stderr if r.returncode else None)
@@ -82,7 +99,7 @@ def main():
         sys.stderr.write("\n".join(errs[:5]))
         sys.exit(f"zjchip: {len(errs)} file(s) failed")
     link = [zig, "c++", *tflags, "-O2", "-o", os.path.join(ROOT, out), *[o for o, _ in res]]
-    link += ["-s"] if target == "pi" else []
+    link += ["-s"] if target == "pi" and not os.environ.get("ZJCHIP_NOSTRIP") else []
     r = subprocess.run(link, capture_output=True, text=True)
     if r.returncode:
         sys.exit("zjchip link failed:\n" + r.stderr[:4000])

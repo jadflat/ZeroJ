@@ -149,7 +149,7 @@ def main():
             return 1
 
     # 1. the board binary, warning-free at -Wall
-    p = run(["zig", "cc", "-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53", "-O2", "-s",
+    p = run(["zig", "cc", "-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53-crypto-aes-sha2", "-O2", "-s",
              "-std=gnu99", "-Wall", "-o", BOARD, SRC, "-ldl"])
     check("board build (aarch64)", p.returncode == 0 and "warning:" not in p.stderr,
           p.stderr.strip()[:400])

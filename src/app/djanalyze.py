@@ -162,18 +162,45 @@ def m3u_tunes(container):
     return out
 
 
-def tunes(container):
-    """every tune of a multi-tune file: the m3us' list, else the file's own (zjchip tunes)"""
+TUNES_LIST = 1      # the cached zjchip tune list's version (0.8.122: a KSS's empty slots are left out)
+
+
+def tunes(container, cache_dir=None):
+    """every tune of a multi-tune file: the m3us' list, else the file's own (zjchip tunes). The file's own list
+    is kept in cache_dir/list.json: for a KSS without an m3u zjchip runs every one of its 256 slots to find the
+    tunes, which takes seconds"""
     t = m3u_tunes(container)
     if t:
         return t
     try:
-        r = subprocess.run([zjchip_bin(), "tunes", container], capture_output=True, text=True, timeout=20)
+        st = os.stat(container)
+    except OSError:
+        return []
+    key = {"v": TUNES_LIST, "size": st.st_size, "mtime": int(st.st_mtime)}
+    lp = os.path.join(cache_dir, "list.json") if cache_dir else None
+    if lp:
+        try:
+            with open(lp, encoding="utf-8") as f:
+                c = json.load(f)
+            if all(c.get(k) == v for k, v in key.items()):
+                return c["tunes"]
+        except (OSError, ValueError, KeyError, AttributeError):
+            pass
+    try:
+        r = subprocess.run([zjchip_bin(), "tunes", container], capture_output=True, text=True, timeout=90)
         j = json.loads(r.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
-    return [{"track": int(x["track"]), "title": x.get("title") or "", "artist": x.get("artist") or "",
-             "len": None, "fade": None} for x in j.get("tunes", [])]
+    out = [{"track": int(x["track"]), "title": x.get("title") or "", "artist": x.get("artist") or "",
+            "len": None, "fade": None} for x in j.get("tunes", [])]
+    if lp and out:
+        try:
+            with open(lp + ".tmp", "w", encoding="utf-8", newline="") as f:
+                json.dump(dict(key, tunes=out), f, ensure_ascii=False)
+            os.replace(lp + ".tmp", lp)
+        except OSError:
+            pass
+    return out
 
 
 def tune_stubs(container, cache=CACHE):
@@ -186,7 +213,7 @@ def tune_stubs(container, cache=CACHE):
         return {}
     d = os.path.join(cache, "tunes", hashlib.sha1(container.encode("utf-8", "surrogateescape")).hexdigest()[:16])
     os.makedirs(d, exist_ok=True)
-    ts = tunes(container)
+    ts = tunes(container, d)
     w = 3 if len(ts) > 99 else 2
     game = os.path.splitext(os.path.basename(container))[0]
     out = {}
@@ -209,7 +236,7 @@ def tune_stubs(container, cache=CACHE):
         out[name] = p
     keep = set(out.values())
     for n in os.listdir(d):                              # tunes no longer listed (an m3u changed)
-        if os.path.join(d, n) not in keep:
+        if n.endswith((".zjt", ".zjt.tmp")) and os.path.join(d, n) not in keep:
             try:
                 os.remove(os.path.join(d, n))
             except OSError:
