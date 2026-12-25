@@ -15,15 +15,225 @@ WIN = 1024
 BLOCK = 256                  # beat_score: frames per block
 CACHE = os.path.expanduser("~/.cache/czdj")
 EXTS = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".alac", ".mp4",
-        ".vgm", ".vgz", ".sid", ".mid", ".midi", ".kar")
+        ".vgm", ".vgz", ".sid", ".mid", ".midi", ".kar",
+        ".s98", ".gym", ".spc", ".nsf", ".nsfe", ".kss", ".gbs", ".hes", ".ay", ".sap",
+        ".mod", ".xm", ".it", ".s3m")
 # 0.8.116: chip music (VGM/VGZ through libvgm, C64 SID through libsidplayfp) is played by zjchip, a separate
 # GPL program beside this file: it renders s16le stereo 44.1 kHz, which goes through the same ffmpeg chain
 # 0.8.119: MIDI too, through TinySoundFont and the system's General MIDI SoundFont (timgm6mb-soundfont)
-CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid", ".mid": "mid", ".midi": "mid", ".kar": "mid"}
+# 0.8.121: S98 (PC-88/98, X1) and GYM through libvgm too; SNES SPC and the multi-tune game rips (NSF/NSFE,
+# KSS, GBS, HES, AY, SAP) through game-music-emu in zjchip. MOD/XM/IT/S3M are plain ffmpeg (libopenmpt).
+# A multi-tune file shows as a folder of its tunes; each tune is a small stub file (.zjt, JSON) under
+# <cache>/tunes, so a tune is a real file to the rest of the app (cache key, deck, bulk run)
+CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid", ".mid": "mid", ".midi": "mid", ".kar": "mid",
+        ".s98": "vgm", ".gym": "vgm", ".spc": "gme", ".zjt": "tune"}
+MULTI = (".nsf", ".nsfe", ".kss", ".gbs", ".hes", ".ay", ".sap")
+for _e in MULTI:
+    CHIP[_e] = "gme"
 
 
 def chip_type(path):
     return CHIP.get(os.path.splitext(path)[1].lower())
+
+
+def is_multi(path):
+    """a multi-tune file (listed as a folder of its tunes)"""
+    return path.lower().endswith(MULTI)
+
+
+def _m3u_text(b):
+    """NEZplug m3u bytes: UTF-8, Shift-JIS (if it gives Japanese) or Latin-1"""
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        t = b.decode("cp932")
+        if re.search("[\u3000-\u30ff\u4e00-\u9fff\uff01-\uff5e]", t):
+            return t
+    except UnicodeDecodeError:
+        pass
+    return b.decode("latin-1")
+
+
+def _secs(t):
+    """an m3u time ("1:29", "0:03", "45", "1:02:03") in seconds, or None"""
+    t = t.strip()
+    if not re.fullmatch(r"\d+(:\d+){0,2}(\.\d+)?", t):
+        return None
+    v = 0.0
+    for x in t.split(":"):
+        v = v * 60 + float(x)
+    return v
+
+
+def _fields(line):
+    """split on commas not escaped by a backslash"""
+    out, cur, i = [], "", 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and i + 1 < len(line):
+            cur += line[i + 1]
+            i += 2
+            continue
+        if c == ",":
+            out.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    return out + [cur]
+
+
+def m3u_tunes(container):
+    """the tunes the NEZplug m3us beside a multi-tune file give it, in playlist order:
+    [{track (0-based, as the emulator counts), title, artist, len, fade}]. Album playlists (several lines)
+    come first, then the one-line ones; a tune listed twice keeps its first entry, with a length if any"""
+    d, base = os.path.split(os.path.abspath(container))
+    try:
+        names = [n for n in os.listdir(d) if n.lower().endswith(".m3u")]
+    except OSError:
+        return []
+    found = []
+    for n in names:
+        try:
+            with open(os.path.join(d, n), "rb") as f:
+                txt = _m3u_text(f.read(1 << 20))
+        except OSError:
+            continue
+        head, rows = {}, []
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            m = re.match(r"#\s*@(\w+)\s+(.*)", ln)
+            if m:
+                head[m.group(1).upper()] = m.group(2).strip()
+                continue
+            if ln.startswith("#") or "::" not in ln:
+                continue
+            fn, rest = ln.split("::", 1)
+            if fn.strip().lower() != base.lower():
+                continue
+            f = _fields(rest)
+            if len(f) < 2:
+                continue
+            num = f[1].strip()
+            if num.startswith("$"):
+                try:
+                    tr, dec = int(num[1:], 16), False
+                except ValueError:
+                    continue
+            elif num.isdigit():
+                tr, dec = int(num), True
+            else:
+                continue
+            title = f[2].strip() if len(f) > 2 else ""
+            ln_s = _secs(f[3]) if len(f) > 3 else None
+            fade = _secs(f[5]) if len(f) > 5 else None
+            rows.append({"n": tr, "dec": dec, "title": title, "len": ln_s, "fade": fade})
+        if rows:
+            found.append((head, rows))
+    if not found:
+        return []
+    found.sort(key=lambda x: -len(x[1]))
+    # decimal numbers: NSF/GBS/HES/AY/SAP count from 1, KSS from 0, as game-music-emu reads them; a rip set
+    # that uses 0 anywhere counts from 0
+    zero = base.lower().endswith(".kss") or any(r["dec"] and r["n"] == 0 for _, rows in found for r in rows)
+    out, seen = [], {}
+    for head, rows in found:
+        art = head.get("COMPOSER") or head.get("ARTIST") or ""
+        for r in rows:
+            tr = r["n"] - (1 if r["dec"] and not zero else 0)
+            if tr < 0:
+                continue
+            title, artist = r["title"], art
+            parts = title.split(" - ")              # "Title - composer - game - (c)date maker" (KSS/GBS sets)
+            if len(parts) >= 3:
+                title = parts[0].strip()
+                if parts[1].strip() not in ("", "?"):
+                    artist = parts[1].strip()
+            e = {"track": tr, "title": title, "artist": artist, "len": r["len"], "fade": r["fade"]}
+            if tr in seen:
+                o = seen[tr]
+                if o["len"] is None and e["len"] is not None:
+                    o["len"], o["fade"] = e["len"], e["fade"]
+                continue
+            seen[tr] = e
+            out.append(e)
+    return out
+
+
+def tunes(container):
+    """every tune of a multi-tune file: the m3us' list, else the file's own (zjchip tunes)"""
+    t = m3u_tunes(container)
+    if t:
+        return t
+    try:
+        r = subprocess.run([zjchip_bin(), "tunes", container], capture_output=True, text=True, timeout=20)
+        j = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    return [{"track": int(x["track"]), "title": x.get("title") or "", "artist": x.get("artist") or "",
+             "len": None, "fade": None} for x in j.get("tunes", [])]
+
+
+def tune_stubs(container, cache=CACHE):
+    """{list name: stub path} for a multi-tune file's tunes, in tune order. A stub is rewritten only when
+    what it says changes, so its cache key (path, size, mtime) holds while the file and its m3us do"""
+    container = os.path.abspath(container)
+    try:
+        st = os.stat(container)
+    except OSError:
+        return {}
+    d = os.path.join(cache, "tunes", hashlib.sha1(container.encode("utf-8", "surrogateescape")).hexdigest()[:16])
+    os.makedirs(d, exist_ok=True)
+    ts = tunes(container)
+    w = 3 if len(ts) > 99 else 2
+    game = os.path.splitext(os.path.basename(container))[0]
+    out = {}
+    for i, t in enumerate(ts):
+        title = re.sub(r"[\x00-\x1f/\\]", " ", t["title"]).strip()[:100]
+        name = f"{i + 1:0{w}d} {title or 'Tune ' + str(t['track'] + 1)}"
+        body = json.dumps({"src": container, "size": st.st_size, "mtime": int(st.st_mtime), "track": t["track"],
+                           "len": t["len"], "fade": t["fade"], "title": t["title"] or name,
+                           "artist": t["artist"] or "", "game": game}, ensure_ascii=False)
+        p = os.path.join(d, name + ".zjt")
+        try:
+            with open(p, encoding="utf-8") as f:
+                same = f.read() == body
+        except (OSError, UnicodeDecodeError):
+            same = False
+        if not same:
+            with open(p + ".tmp", "w", encoding="utf-8", newline="") as f:
+                f.write(body)
+            os.replace(p + ".tmp", p)
+        out[name] = p
+    keep = set(out.values())
+    for n in os.listdir(d):                              # tunes no longer listed (an m3u changed)
+        if os.path.join(d, n) not in keep:
+            try:
+                os.remove(os.path.join(d, n))
+            except OSError:
+                pass
+    return out
+
+
+def read_stub(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def chip_cmd(path, stream=False):
+    """zjchip's arguments (after "pcm"/"info") for a chip track or a tune stub"""
+    ct = chip_type(path)
+    if ct != "tune":
+        return ["-" if stream else path, "--type", ct]
+    s = read_stub(path)
+    a = [s["src"], "--type", "gme", "--track", str(int(s["track"]))]
+    if s.get("len"):
+        a += ["--len", f"{float(s['len']):.3f}"]
+    if s.get("fade") is not None and s.get("len"):
+        a += ["--fade", f"{float(s['fade']):.3f}"]
+    return a
 
 
 def zjchip_bin():
@@ -96,8 +306,12 @@ def probe(path):
     """duration (s), title, artist from the file's tags"""
     if chip_type(path):
         try:
-            r = subprocess.run([zjchip_bin(), "info", path], capture_output=True, text=True, timeout=20)
+            r = subprocess.run([zjchip_bin(), "info", *chip_cmd(path)], capture_output=True, text=True, timeout=20)
             f = json.loads(r.stdout)
+            if chip_type(path) == "tune":               # the m3u's names over the file's
+                s = read_stub(path)
+                return float(f.get("duration") or 0), s.get("title") or f.get("title", ""), \
+                    s.get("artist") or f.get("artist", "")
             return float(f.get("duration") or 0), f.get("title", ""), f.get("artist", "")
         except (OSError, ValueError, subprocess.SubprocessError):
             return 0.0, "", ""
@@ -331,7 +545,7 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
     ct = chip_type(path)
     chip = None
     if ct:                                     # zjchip renders, ffmpeg levels/measures it as for any track
-        chip = subprocess.Popen([zjchip_bin(), "pcm", "-" if stream else path, "--type", ct],
+        chip = subprocess.Popen([zjchip_bin(), "pcm", *chip_cmd(path, stream)],
                                 stdin=subprocess.PIPE if stream else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=log)
     src = ["-f", "s16le", "-ar", str(SR), "-ac", "2", "-i", "pipe:0"] if chip else \

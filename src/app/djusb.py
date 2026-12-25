@@ -13,7 +13,8 @@ import json, os, re, subprocess
 
 FAKE = os.environ.get("CZDJ_USB_FAKE")
 TRANS = tuple(os.environ.get("CZDJ_USB_TRAN", "usb").split(","))
-AUDIO = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".alac", ".mp4", ".vgm", ".vgz", ".sid", ".mid", ".midi", ".kar")
+AUDIO = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".alac", ".mp4", ".vgm", ".vgz", ".sid", ".mid", ".midi", ".kar",
+         ".s98", ".gym", ".spc", ".nsf", ".nsfe", ".kss", ".gbs", ".hes", ".ay", ".sap", ".mod", ".xm", ".it", ".s3m")
 
 
 def _lsblk():

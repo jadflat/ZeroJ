@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.121
+
+- More music formats: S98 (PC-88/PC-98/X1) and GYM through libvgm; SNES SPC and the game rips NSF/NSFE, KSS,
+  GBS, HES, AY and SAP through game-music-emu (LGPL, now part of zjchip); Amiga MOD, XM, IT and S3M through
+  ffmpeg. A rip with several tunes shows as a folder: its tunes, names, lengths and fades come from the
+  NEZplug .m3u files beside it, else from the file itself.
+- Analyse chosen folders: SPACE ticks card folders and tracks too (boxes show once something is ticked), and A
+  analyses everything ticked, folders included, in the background like Analyse all. S still copies only
+  ticked USB/NAS items.
+
 ## 0.8.120
 
 - Fixes from a code review of MIDI: a system SoundFont over 32 MB is skipped (a full-size one would take the

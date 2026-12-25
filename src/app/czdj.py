@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.120"
+VERSION = "0.8.121"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -5252,11 +5252,22 @@ def needs_bulk(path):
 
 
 def local_tracks(root):
+    """the tracks in a folder and below (0.8.121: root may be one file; a multi-tune file gives its tunes)"""
+    def one(p):
+        if not A.is_multi(p):
+            return [p]
+        try:
+            return list(A.tune_stubs(p, CACHE).values())
+        except OSError:
+            return []
+    if os.path.isfile(root):
+        return one(root) if root.lower().endswith(A.EXTS) or A.chip_type(root) == "tune" else []
     out = []
     for base, dirs, files in os.walk(root):
         dirs[:] = sorted(n for n in dirs if not n.startswith("."))
-        out += [os.path.join(base, n) for n in sorted(files)
-                if not n.startswith(".") and n.lower().endswith(A.EXTS)]
+        for n in sorted(files):
+            if not n.startswith(".") and n.lower().endswith(A.EXTS):
+                out += one(os.path.join(base, n))
     return out
 
 
@@ -6602,7 +6613,7 @@ class CardCopy:
                                      and not os.path.islink(os.path.join(base, d)))
                     for n in sorted(names, key=str.lower):
                         p = os.path.join(base, n)
-                        if n.startswith(".") or not n.lower().endswith(A.EXTS) or os.path.islink(p):
+                        if n.startswith(".") or not n.lower().endswith(A.EXTS + (".m3u",)) or os.path.islink(p):
                             continue
                         try:
                             st = os.stat(p)         # the stick can be pulled while the scan runs
@@ -9587,10 +9598,10 @@ HELP = [
         ("Z / C", "Load to deck A / B"),
         ("B", "View: folder/artist/BPM/date/title"),
         ("Shift+B", "Sort by BPM / name"),
-        ("A", "Analyse the tracks shown"),
+        ("A", "Analyse ticked (folders too), else shown"),
         ("ESC", "Up a folder; at the top: decks"),
-        ("SPACE", "USB/NAS: tick a file or folder"),
-        ("S", "Copy ticked to the card; stop"),
+        ("SPACE", "Tick a file or folder"),
+        ("S", "Copy ticked USB/NAS to the card; stop"),
         ("Shift+Space", "Clear all ticks"),
         ("USB", "Rekordbox drives open at Contents")]),
     ("RECORDING", [
@@ -11450,7 +11461,8 @@ class App:
         view = nas_view(self.dir)
         if view and view[1]:
             self.dir = os.path.join(view[2], view[0]) if view[0] else view[2]
-        elif not os.path.isdir(self.dir) or not (os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC))
+        elif not (os.path.isdir(self.dir) or A.is_multi(self.dir) and os.path.isfile(self.dir)) or \
+                not (os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC))
                                                  or self.loc_of(self.dir)):
             self.dir = MUSIC
         try:
@@ -12970,14 +12982,22 @@ class App:
         if view:
             dirs, self.vmap = nas_list(view)
             files = sorted(self.vmap, key=str.lower)
+        elif A.is_multi(self.dir) and os.path.isfile(self.dir):    # 0.8.121: inside a multi-tune file
+            dirs = []
+            try:
+                self.vmap = A.tune_stubs(self.dir, CACHE)
+            except OSError:
+                self.vmap = {}
+            files = list(self.vmap)                # tune order ("01 ...", "02 ...")
         else:
             self.vmap = {}
             try:
                 names = sorted(os.listdir(self.dir), key=str.lower)
             except OSError:
                 names = []
-            dirs = [n for n in names if not n.startswith(".") and os.path.isdir(os.path.join(self.dir, n))]
-            files = [n for n in names if not n.startswith(".") and n.lower().endswith(A.EXTS)]
+            dirs = [n for n in names if not n.startswith(".") and (os.path.isdir(os.path.join(self.dir, n))
+                                                                    or A.is_multi(n))]
+            files = [n for n in names if not n.startswith(".") and n.lower().endswith(A.EXTS) and not A.is_multi(n)]
         if self.in_rb():
             e = [("..", True)]                     # esc at the root leaves rekordbox mode
         else:
@@ -13189,8 +13209,11 @@ class App:
         p = e.path if (e is not None and e.source != "NAS") else self.path_of(name)
         mounts = self.usb_mounts() if mounts is None else mounts
         mp = U.root_of(p, mounts)
-        if mp is None:
-            return None
+        if mp is None:                                 # 0.8.121: a card track or folder: ticked to analyse
+            if not p:
+                return None
+            return dict(key=("local", os.path.abspath(p)), kind="local", src=os.path.abspath(p),
+                        dest="", isdir=isdir, size=0, mtime=0.0)
         rel = os.path.relpath(p, mp)
         if rel == "." or rel.startswith(".."):
             return None
@@ -13230,12 +13253,26 @@ class App:
             else:
                 self.copy_stop_t = time.monotonic()
                 self.toast("S again: stop copying", 2.5)
-        elif not self.tags:
-            self.toast("Tick files and folders first", kind="refuse")   # 0.8.83 ux: refusal always shows
+        elif not any(t["kind"] != "local" for t in self.tags.values()):
+            self.toast("Tick USB or NAS files first", kind="refuse")   # 0.8.83 ux: refusal always shows
         else:
             self.copy_stop_t = 0.0
-            self.card_copy = CardCopy(self.tags.values(), self.copy_held, self.copy_rate,
-                                      self.copy_busy, MUSIC)
+            self.card_copy = CardCopy([t for t in self.tags.values() if t["kind"] != "local"], self.copy_held,
+                                      self.copy_rate, self.copy_busy, MUSIC)
+
+    def analyse_ticked(self):
+        """0.8.121: A with ticks: the ticked card/USB files and folders (all below) go to the bulk run"""
+        roots = [t["src"] for t in self.tags.values() if t["kind"] in ("local", "usb")]
+        if not roots:
+            self.toast("NAS tracks analyse on load", 2.0, kind="refuse")
+            return
+        if self.jobs.bulk_on:
+            self.toast("Analysis already running", 2.0, kind="refuse")
+            return
+        self.jobs.bulk_start(roots)
+        for k in [k for k, t in self.tags.items() if t["kind"] in ("local", "usb")]:
+            del self.tags[k]
+        self.toast(f"Analysing {len(roots)} ticked", 2.0)
 
     def copy_held(self):
         """why the copy waits now: nothing is written while a recording runs or is being saved"""
@@ -14665,6 +14702,8 @@ class App:
                 self.build_flat()
                 self.list_dir()
                 self.toast("View " + MODES[self.browse_mode])
+        elif k == "a" and self.tags and not self.rec_view:
+            self.analyse_ticked()
         elif k == "a" and self.net_path is not None:
             self.toast("NAS tracks analyse on load")
         elif k == "a":
@@ -22006,6 +22045,8 @@ class App:
                 return self.mq_fit("row", (self.net_path, self.dir, i, name), dr, t, font, maxw)
 
             it = self.tag_item(i, mounts)
+            if it is not None and it["kind"] == "local" and not self.tags:
+                it = None                              # 0.8.121: card rows show boxes once something is ticked
             tx0 = 4 if it is None else 17              # 0.3.114: room for the check box
             e = self.flat_rows[i] if (self.browse_mode and i < len(self.flat_rows)) else None
             p = e.path if (e is not None and e.source != "NAS") else self.path_of(name)
@@ -22069,6 +22110,8 @@ class App:
             if waiting:
                 meta = None
             fmt = os.path.splitext(p)[1][1:].upper()[:4]
+            if fmt == "ZJT":                       # 0.8.121: a tune of a rip: the rip's format
+                fmt = os.path.splitext(self.dir)[1][1:].upper()[:4]
             if fmt:
                 dr.text((W - 4 - dr.textlength(fmt, font=F9), y + 2), fmt, font=F9,
                         fill=GOOD_C if fmt in ("WAV", "FLAC", "AIF", "AIFF") else DIM)
@@ -22109,11 +22152,12 @@ class App:
         elif self.card_copy is not None:
             hint, hcol = self.copy_status(), CUE_COL
         elif self.tags:
-            hint, hcol = f"{len(self.tags)} ticked  s copy to card  Shift+Space clear  esc back", CUE_COL
+            cp = any(t["kind"] != "local" for t in self.tags.values())
+            hint, hcol = f"{len(self.tags)} ticked  a analyse  {'s copy  ' if cp else ''}Shift+Space clear  esc", CUE_COL
         elif self.net_path is not None or U.root_of(self.dir, mounts):
             hint = "space tick enter z/c load b view a analyse s copy Shift+B esc back tab r/v"   # 0.8.83 ux: fits 312 px
         else:
-            hint = "z/c load enter esc back b view a analyse s copy Shift+B tab mix r/v page"   # 0.8.83 ux: fits 312 px
+            hint = "space tick z/c load enter esc b view a analyse Shift+B tab r/v"   # 0.8.121: ticks here too
         c = self.card_copy
         if c is not None and c.total:
             dr.rectangle((0, y + 22, int((W - 1) * min(1.0, c.bytes / c.total)), y + 23), fill=CUE_COL)

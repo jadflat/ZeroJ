@@ -20,7 +20,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
-| **Music** | mp3, flac, wav and m4a, plus chip music (VGM, VGZ, C64 SID) and MIDI from the card, more folders, a USB drive or one or more NAS shares (drives and shares are only read); a first-start welcome sets up the music locations and the sound output |
+| **Music** | mp3, flac, wav and m4a, Amiga modules (MOD, XM, IT, S3M), plus chip music (VGM, VGZ, S98, GYM, C64 SID, SNES SPC, and NSF/NSFE, KSS, GBS, HES, AY, SAP rips, each shown as a folder of its tunes) and MIDI from the card, more folders, a USB drive or one or more NAS shares (drives and shares are only read); a first-start welcome sets up the music locations and the sound output |
 | **Rekordbox** | Cue points are read from Rekordbox USB drives |
 | **Recording** | The mix to WAV, or screen and mix to MP4 |
 | **Keys** | Mixer keys can be remapped; a USB or Bluetooth keyboard works too |
@@ -326,6 +326,6 @@ Plain Python plus [Zig](https://ziglang.org) for the seven aarch64 binaries (`li
 
 MIT, see [LICENSE](LICENSE).
 
-The chip-music decoder `zjchip` (VGM/VGZ/SID/MIDI) is a separate program under the GNU GPL v2,
-built from libvgm, libsidplayfp, TinySoundFont and zlib; see [src/zjchip/README.md](src/zjchip/README.md). The
+The chip-music decoder `zjchip` (VGM/VGZ/S98/GYM/SID/MIDI and the game-music-emu formats) is a separate program
+under the GNU GPL v2, built from libvgm, libsidplayfp, TinySoundFont, game-music-emu and zlib; see [src/zjchip/README.md](src/zjchip/README.md). The
 package installs its licences in `/usr/lib/cz-dj/zjchip-licences/`.

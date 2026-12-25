@@ -3,7 +3,7 @@
 
     python tools/build_zjchip.py --zig ZIG [--target pi|win] [-j N]
 
-Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zlib,tsf}
+Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zlib,tsf,gme}
 (see src/zjchip/README.md). Objects are cached in build/zjchip-<target>/ and rebuilt when the source is newer.
 """
 import glob
@@ -42,6 +42,9 @@ def sources(target):
         if "residfp-builder" in dp:
             continue
         cpp += [os.path.join(dp, f) for f in sorted(fs) if f.endswith(".cpp")]
+    gme = os.path.join(TP, "gme", "gme")                        # game-music-emu (NSF/KSS/GBS/HES/SPC/AY/SAP)
+    c.append(os.path.join(gme, "ext", "emu2413.c"))
+    cpp += sorted(glob.glob(os.path.join(gme, "*.cpp")))
     cpp.append(os.path.join(ZJ, "zjchip.cpp"))
     return c, cpp
 
@@ -54,8 +57,8 @@ def main():
     obj_dir = os.path.join(ROOT, "build", f"zjchip-{target}")
     os.makedirs(obj_dir, exist_ok=True)
     inc = ["-I", VGM, "-I", os.path.join(VGM, "emu"), "-I", ZLIB, "-I", os.path.join(SID, "src"),
-           "-I", os.path.join(SID, "src", "builders", "sidlite-builder", "sidlite"), "-I", os.path.join(TP, "tsf")]
-    common = [*tflags, "-O2", "-w", "-DNDEBUG", "-DHAVE_CONFIG_H", "-DHAVE_ZLIB", "-DVGM_LITTLE_ENDIAN", "-DHAVE_STDINT_H", *inc]
+           "-I", os.path.join(SID, "src", "builders", "sidlite-builder", "sidlite"), "-I", os.path.join(TP, "tsf"), "-I", os.path.join(TP, "gme")]
+    common = [*tflags, "-O2", "-w", "-DNDEBUG", "-DHAVE_CONFIG_H", "-DHAVE_ZLIB", "-DVGM_LITTLE_ENDIAN", "-DHAVE_STDINT_H", "-DBLARGG_LITTLE_ENDIAN=1", "-DSPC_ISOLATED_ECHO_BUFFER", *inc]
     if target == "win":
         common += ["-D_WIN32_WINNT=0x0601"]
     else:

@@ -32,13 +32,15 @@
 #include "utils/SidDatabase.h"
 #include "builders/sidlite-builder/sidlite.h"
 
+#include "gme/gme.h"
+
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
 #define TML_IMPLEMENTATION
 #include "tml.h"
 
 static const unsigned RATE = 44100;
-static const double SID_DEFAULT = 180.0, SID_FADE = 2.0, VGM_FADE = 8.0, MID_TAIL = 2.0;
+static const double SID_DEFAULT = 180.0, SID_FADE = 2.0, VGM_FADE = 8.0, MID_TAIL = 2.0, GME_FADE = 8.0;
 
 static bool read_all(const char *path, std::vector<unsigned char> &out) {
     FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
@@ -357,6 +359,78 @@ static int do_mid(std::vector<unsigned char> &data, const char *sf2arg, bool pcm
     return 0;
 }
 
+// ---------------------------------------------------------------- game-music-emu (multi-tune files)
+// NSF/NSFE (NES), KSS (MSX, Game Gear, SMS), GBS (Game Boy), HES (PC Engine), SPC (SNES), AY, SAP. One file holds
+// many tunes: --track picks one (0-based). --len/--fade (s) come from the tune's NEZplug .m3u line when ZeroJ has
+// one; else the file's own length, else 150 s; then an 8 s fade.
+
+static bool valid_utf8(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; ) {
+        int n = *p < 0x80 ? 0 : (*p >> 5) == 6 ? 1 : (*p >> 4) == 14 ? 2 : (*p >> 3) == 30 ? 3 : -1;
+        if (n < 0) return false;
+        for (p++; n--; p++) if ((*p & 0xC0) != 0x80) return false;
+    }
+    return true;
+}
+
+static std::string gme_text(const char *s) { return valid_utf8(s) ? std::string(s ? s : "") : latin1_to_utf8(s); }
+
+static bool is_gme(const std::vector<unsigned char> &d) {   // the formats built in (VGM/VGZ/GYM are libvgm's)
+    if (d.size() < 4) return false;
+    std::string t = gme_identify_header(d.data());
+    return t == "AY" || t == "GBS" || t == "HES" || t == "KSS" || t == "NSF" || t == "NSFE" || t == "SAP" || t == "SPC";
+}
+
+static int do_gme(std::vector<unsigned char> &data, bool pcm, bool list, int track, double len, double fade) {
+    Music_Emu *emu = NULL;
+    if (gme_open_data(data.data(), (long)data.size(), &emu, RATE) || !emu) return 4;
+    int count = gme_track_count(emu);
+    if (list) {                                   // one line: {"tunes": [{"title", "artist", "duration"}, ...]}
+        std::string o = "{\"tunes\": [";
+        for (int i = 0; i < count; i++) {
+            gme_info_t *in = NULL;
+            if (gme_track_info(emu, &in, i)) continue;
+            char b[64];
+            snprintf(b, sizeof b, "%.3f", in->play_length / 1000.0 + (in->fade_length > 0 ? in->fade_length / 1000.0 : GME_FADE));
+            o += std::string(i ? ", " : "") + "{\"track\": " + std::to_string(i) + ", \"title\": " +
+                 json_str(gme_text(in->song)) + ", \"game\": " + json_str(gme_text(in->game)) +
+                 ", \"artist\": " + json_str(gme_text(in->author)) + ", \"duration\": " + b + "}";
+            gme_free_info(in);
+        }
+        printf("%s]}\n", o.c_str());
+        gme_delete(emu);
+        return 0;
+    }
+    if (track < 0 || track >= count) { gme_delete(emu); return 4; }
+    gme_info_t *in = NULL;
+    if (gme_track_info(emu, &in, track)) { gme_delete(emu); return 4; }
+    if (len <= 0) len = in->play_length / 1000.0;
+    if (fade < 0) fade = in->fade_length > 0 && in->length > 0 ? in->fade_length / 1000.0 : GME_FADE;
+    std::string title = gme_text(in->song), artist = gme_text(in->author);
+    if (title.empty()) title = gme_text(in->game);
+    gme_free_info(in);
+    double dur = len + fade;
+    put_info(dur, title, artist, pcm);
+    if (!pcm) { gme_delete(emu); return 0; }
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    gme_ignore_silence(emu, 1);                   // the length is ours: a quiet bar is not the end
+    if (gme_start_track(emu, track)) { gme_delete(emu); return 4; }
+    gme_set_fade_msecs(emu, (int)(len * 1000), (int)(fade * 1000));
+    const unsigned long long total = (unsigned long long)(dur * RATE);
+    std::vector<short> buf(2048 * 2);
+    for (unsigned long long done = 0; done < total; ) {
+        int n = (int)(total - done < 2048 ? total - done : 2048);
+        if (gme_play(emu, n * 2, buf.data())) break;
+        if (!write_out(buf.data(), n)) break;
+        done += n;
+    }
+    gme_delete(emu);
+    fflush(stdout);
+    return 0;
+}
+
 static std::string ext_of(const char *path) {
     const char *dot = strrchr(path, '.');
     std::string e = dot ? dot + 1 : "";
@@ -365,27 +439,38 @@ static std::string ext_of(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || (strcmp(argv[1], "info") && strcmp(argv[1], "pcm"))) {
-        fprintf(stderr, "usage: zjchip info|pcm <file|-> [--type vgm|sid|mid] [--sf2 FILE]\n");
+    if (argc < 3 || (strcmp(argv[1], "info") && strcmp(argv[1], "pcm") && strcmp(argv[1], "tunes"))) {
+        fprintf(stderr, "usage: zjchip info|pcm|tunes <file|-> [--type vgm|sid|mid|gme] [--sf2 FILE]"
+                        " [--track N] [--len S] [--fade S]\n");
         return 2;
     }
     const char *path = argv[2];
     std::string type;
     const char *sf2 = NULL;
+    int track = 0;
+    double len = 0, fade = -1;
     for (int i = 3; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--type")) type = argv[i + 1];
         else if (!strcmp(argv[i], "--sf2")) sf2 = argv[i + 1];
+        else if (!strcmp(argv[i], "--track")) track = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--len")) len = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--fade")) fade = atof(argv[i + 1]);
     }
+    if (!(len >= 0 && len < 36000)) len = 0;                 // NaN or silly: the file's own length
+    if (!(fade < 600)) fade = -1;
     std::vector<unsigned char> data;
     if (!read_all(path, data)) { fprintf(stderr, "zjchip: cannot read %s\n", path); return 3; }
     if (type.empty()) {
         std::string e = ext_of(path);
         if (data.size() >= 4 && (!memcmp(data.data(), "PSID", 4) || !memcmp(data.data(), "RSID", 4))) type = "sid";
         else if (data.size() >= 4 && !memcmp(data.data(), "MThd", 4)) type = "mid";
+        else if (is_gme(data)) type = "gme";
         else type = e == "sid" ? "sid" : (e == "mid" || e == "midi" || e == "kar") ? "mid" : "vgm";
     }
-    bool pcm = !strcmp(argv[1], "pcm");
-    int r = type == "sid" ? do_sid(data, path, pcm) : type == "mid" ? do_mid(data, sf2, pcm) : do_vgm(data, pcm);
+    bool pcm = !strcmp(argv[1], "pcm"), list = !strcmp(argv[1], "tunes");
+    if (list && type != "gme") { fprintf(stderr, "zjchip: tunes is for multi-tune files: %s\n", path); return 4; }
+    int r = type == "sid" ? do_sid(data, path, pcm) : type == "mid" ? do_mid(data, sf2, pcm) :
+            type == "gme" ? do_gme(data, pcm, list, track, len, fade) : do_vgm(data, pcm);
     if (r == 4) fprintf(stderr, "zjchip: not a playable %s file: %s\n", type.c_str(), path);
     return r;
 }

@@ -2,7 +2,8 @@
 # 0.8.116: zjchip (VGM/VGZ/SID) and its use in djanalyze. Needs bin/zjchip(.exe) (tools/build_zjchip.py) and the
 # sample files under ZJCHIP_SAMPLES (default M:/MegaVGMDrive); skips when they are not there.
 # 0.8.119: MIDI, from a file made here, with the SoundFont in ZJCHIP_SF2 (skipped when it is not set).
-import os, struct, subprocess, sys, tempfile
+# 0.8.121: NEZplug m3u reading (always), and game-music-emu rips from the folder ZJCHIP_GME (skipped if not set).
+import json, os, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -92,12 +93,80 @@ def midi(exe, bad):
     return True
 
 
+def m3u(bad):
+    """0.8.121: NEZplug m3u reading (needs no binary): numbering per format, hex, escapes, Shift-JIS, merging"""
+    with tempfile.TemporaryDirectory() as d:
+        def put(n, b):
+            with open(os.path.join(d, n), "wb") as f:
+                f.write(b)
+        put("a.kss", b"x")
+        put("a.nsf", b"x")
+        put("album.m3u", b"# @TITLE G\n# @COMPOSER Comp A\na.kss::KSS,0,One - Bob\\, Al - Game - (c)1991,1:29,,10\n"
+            b"a.kss::KSS,$0A,Ten,45,,5\nother.kss::KSS,3,Nope,1:00,,1\n")
+        put("01.m3u", b"a.kss::KSS,0,One,,,\n")
+        put("02.m3u", b"a.kss::KSS,2,\x83\x5e\x83\x43\x83\x67\x83\x8b,2:00,,3\n")      # Shift-JIS katakana
+        put("n.m3u", b"a.nsf::NSF,1,First,0:30,,2\na.nsf::NSF,3,Third,1:00:00,,4\n")
+        k = A.m3u_tunes(os.path.join(d, "a.kss"))
+        want = [(0, "One", "Bob, Al", 89.0, 10.0), (10, "Ten", "Comp A", 45.0, 5.0), (2, "\u30bf\u30a4\u30c8\u30eb", "", 120.0, 3.0)]
+        got = [(t["track"], t["title"], t["artist"], t["len"], t["fade"]) for t in k]
+        if got != want:
+            bad.append(f"m3u kss: {got}")
+        n = [(t["track"], t["len"]) for t in A.m3u_tunes(os.path.join(d, "a.nsf"))]
+        if n != [(0, 30.0), (2, 3600.0)]:
+            bad.append(f"m3u nsf: {n}")
+        st = A.tune_stubs(os.path.join(d, "a.kss"), os.path.join(d, "c"))
+        names = list(st)
+        if names != ["01 One", "02 Ten", "03 \u30bf\u30a4\u30c8\u30eb"]:
+            bad.append(f"stubs: {names}")
+        else:
+            p = st["02 Ten"]
+            m = os.stat(p).st_mtime_ns
+            A.tune_stubs(os.path.join(d, "a.kss"), os.path.join(d, "c"))
+            a = A.chip_cmd(p)
+            if os.stat(p).st_mtime_ns != m or a[1:] != ["--type", "gme", "--track", "10", "--len", "45.000",
+                                                        "--fade", "5.000"]:
+                bad.append(f"stub rewritten or args {a}")
+
+
+def gme(exe, bad):
+    """0.8.121: the game-music-emu formats, from real rips in ZJCHIP_GME (skipped when it is not set)"""
+    g = os.environ.get("ZJCHIP_GME")
+    if not g or not os.path.isdir(g):
+        return 0
+    n = 0
+    for f in sorted(os.listdir(g)):
+        p = os.path.join(g, f)
+        if A.chip_type(p) != "gme":
+            continue
+        try:
+            t = json.loads(subprocess.run([exe, "tunes", p], capture_output=True, text=True).stdout)["tunes"]
+        except (ValueError, KeyError):
+            t = []
+        if not t:
+            bad.append(f"{f}: no tunes")
+            continue
+        pcm = subprocess.run([exe, "pcm", p, "--track", str(len(t) - 1), "--len", "10", "--fade", "2"],
+                             capture_output=True).stdout
+        import numpy as np
+        a = np.frombuffer(pcm, np.int16)
+        if len(pcm) != 12 * 44100 * 4:
+            bad.append(f"{f}: {len(pcm)} bytes for 12 s")
+        elif np.abs(a).max() < 32768 * 10 ** (-40 / 20) and A.is_multi(p) is False:
+            bad.append(f"{f}: silent")
+        n += 1
+    return n
+
+
 def main():
     exe = A.zjchip_bin()
-    if not os.path.isfile(exe) or not os.path.isdir(BASE):
-        print("SKIP zjchip_test: no zjchip binary or no samples at", BASE)
-        return 0
     bad = []
+    m3u(bad)
+    if not os.path.isfile(exe) or not os.path.isdir(BASE):
+        if bad:
+            print("FAIL zjchip_test", *bad, sep="\n  ")
+            return 1
+        print("SKIP zjchip_test: m3u reading OK; no zjchip binary or no samples at", BASE)
+        return 0
     for rel, want, title in CASES:
         f = os.path.join(BASE, rel)
         dur, t, _ = A.probe(f)
@@ -122,13 +191,15 @@ def main():
             if not (60 <= d["bpm"] <= 200 and len(d["wave"]) >= int(want * 100) - 2 and d["title"] == title):
                 bad.append(f"{rel}: analyse bpm {d['bpm']} wave {len(d['wave'])} {d['title']!r}")
     mid = midi(exe, bad)
+    ng = gme(exe, bad)
     if bad:
         print("FAIL zjchip_test")
         for b in bad:
             print("  ", b)
         return 1
     print(f"OK zjchip_test: {len(CASES)} files, analyse on a VGM and a SID" +
-          (", MIDI" if mid else " (MIDI skipped: set ZJCHIP_SF2)"))
+          (", MIDI" if mid else " (MIDI skipped: set ZJCHIP_SF2)") +
+          (f", {ng} game-music-emu rips" if ng else " (game rips skipped: set ZJCHIP_GME)") + ", m3u reading")
     return 0
 
 
