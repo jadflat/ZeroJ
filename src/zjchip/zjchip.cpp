@@ -1,8 +1,10 @@
 // zjchip: chip-music decoder helper for ZeroJ (a separate GPL program, see src/zjchip/README.md).
-//   zjchip info <file|-> [--type vgm|sid]   one JSON line: {"duration": s, "title": "", "artist": ""}
-//   zjchip pcm  <file|-> [--type vgm|sid]   raw s16le stereo 44100 Hz on stdout until the end
+//   zjchip info <file|-> [--type vgm|sid|mid]   one JSON line: {"duration": s, "title": "", "artist": ""}
+//   zjchip pcm  <file|-> [--type vgm|sid|mid] [--sf2 FILE]   raw s16le stereo 44100 Hz on stdout until the end
 // VGM/VGZ/S98/DRO/GYM through libvgm (looped tracks: 2 loops + 8 s fade), SID through libsidplayfp
-// with the SIDLite engine (length from HVSC Songlengths.md5 found above the file, else 180 s, 2 s fade).
+// with the SIDLite engine (length from HVSC Songlengths.md5 found above the file, else 180 s, 2 s fade),
+// MIDI (.mid/.midi/.kar) through TinySoundFont with a General MIDI SoundFont (--sf2, $ZJCHIP_SF2, else
+// the system's /usr/share/sounds/sf2: Debian's timgm6mb-soundfont or fluid-soundfont-gm).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,8 +32,13 @@
 #include "utils/SidDatabase.h"
 #include "builders/sidlite-builder/sidlite.h"
 
+#define TSF_IMPLEMENTATION
+#include "tsf.h"
+#define TML_IMPLEMENTATION
+#include "tml.h"
+
 static const unsigned RATE = 44100;
-static const double SID_DEFAULT = 180.0, SID_FADE = 2.0, VGM_FADE = 8.0;
+static const double SID_DEFAULT = 180.0, SID_FADE = 2.0, VGM_FADE = 8.0, MID_TAIL = 2.0;
 
 static bool read_all(const char *path, std::vector<unsigned char> &out) {
     FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
@@ -228,6 +235,100 @@ static int do_sid(std::vector<unsigned char> &data, const char *path, bool pcm) 
     return 0;
 }
 
+// ---------------------------------------------------------------- MIDI
+
+static std::string mid_title(const std::vector<unsigned char> &d) {
+    // the first track's name (meta FF 03) in the first MTrk chunk, as most sequencers write the song title
+    size_t i = 0;
+    while (i + 8 <= d.size() && memcmp(&d[i], "MTrk", 4)) {
+        size_t n = (size_t)d[i + 4] << 24 | d[i + 5] << 16 | d[i + 6] << 8 | d[i + 7];
+        i += 8 + n;
+    }
+    if (i + 8 > d.size()) return "";
+    size_t end = i + 8 + ((size_t)d[i + 4] << 24 | d[i + 5] << 16 | d[i + 6] << 8 | d[i + 7]);
+    if (end > d.size()) end = d.size();
+    for (size_t j = i + 8; j + 3 < end; j++) {
+        if (d[j] != 0xFF || d[j + 1] != 0x03) continue;
+        size_t k = j + 2, len = 0;
+        for (int b = 0; b < 4 && k < end; b++) { len = len << 7 | (d[k] & 0x7F); if (!(d[k++] & 0x80)) break; }
+        if (k + len > end || len == 0 || len > 200) return "";
+        std::string t((const char *)&d[k], len);
+        while (!t.empty() && (unsigned char)t.back() <= ' ') t.pop_back();
+        return latin1_to_utf8(t.c_str());
+    }
+    return "";
+}
+
+static std::string find_sf2(const char *given) {
+    const char *env = getenv("ZJCHIP_SF2");
+    const char *list[] = {given, env, "/usr/share/sounds/sf2/default-GM.sf2", "/usr/share/sounds/sf2/TimGM6mb.sf2",
+                          "/usr/share/sounds/sf2/FluidR3_GM.sf2", "/usr/share/soundfonts/default.sf2"};
+    for (const char *p : list) {
+        if (!p || !*p) continue;
+        FILE *f = fopen(p, "rb");
+        if (f) { fclose(f); return p; }
+    }
+    return "";
+}
+
+static int do_mid(std::vector<unsigned char> &data, const char *sf2arg, bool pcm) {
+    tml_message *first = tml_load_memory(data.data(), (int)data.size());
+    if (!first) return 4;
+    unsigned int len_ms = 0;
+    int notes = 0;
+    tml_get_info(first, NULL, NULL, &notes, NULL, &len_ms);
+    if (notes <= 0) { tml_free(first); return 4; }
+    double dur = len_ms / 1000.0 + MID_TAIL;
+    put_info(dur, mid_title(data), "", pcm);
+    if (!pcm) { tml_free(first); return 0; }
+    std::string sf2 = find_sf2(sf2arg);
+    tsf *f = sf2.empty() ? NULL : tsf_load_filename(sf2.c_str());
+    if (!f) {
+        fprintf(stderr, "zjchip: no General MIDI SoundFont (install timgm6mb-soundfont)\n");
+        tml_free(first);
+        return 6;
+    }
+    tsf_set_output(f, TSF_STEREO_INTERLEAVED, RATE, -12.0f);  // GM songs stack many voices (ZeroJ levels each track)
+    tsf_set_max_voices(f, 96);
+    for (int ch = 0; ch < 16; ch++) tsf_channel_set_presetnumber(f, ch, 0, ch == 9);
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    const unsigned long long total = (unsigned long long)(dur * RATE);
+    const int BLOCK = 64;                                  // events land on 1.5 ms steps, as the tsf example
+    std::vector<float> fb(BLOCK * 2);
+    std::vector<short> out(2048 * 2);
+    size_t fill = 0;
+    tml_message *m = first;
+    double ms = 0;
+    for (unsigned long long done = 0; done < total; ) {
+        int n = (int)(total - done < (unsigned long long)BLOCK ? total - done : BLOCK);
+        for (ms += n * (1000.0 / RATE); m && ms >= m->time; m = m->next) {
+            switch (m->type) {
+            case TML_PROGRAM_CHANGE: tsf_channel_set_presetnumber(f, m->channel, m->program, m->channel == 9); break;
+            case TML_NOTE_ON: tsf_channel_note_on(f, m->channel, m->key, m->velocity / 127.0f); break;
+            case TML_NOTE_OFF: tsf_channel_note_off(f, m->channel, m->key); break;
+            case TML_PITCH_BEND: tsf_channel_set_pitchwheel(f, m->channel, m->pitch_bend); break;
+            case TML_CONTROL_CHANGE: tsf_channel_midi_control(f, m->channel, m->control, m->control_value); break;
+            }
+        }
+        tsf_render_float(f, fb.data(), n, 0);
+        for (int i = 0; i < n * 2; i++) {
+            float v = fb[i] * 32767.0f;
+            out[fill++] = (short)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
+        }
+        done += n;
+        if (fill == out.size() || done == total) {
+            if (!write_out(out.data(), fill / 2)) break;
+            fill = 0;
+        }
+    }
+    tsf_close(f);
+    tml_free(first);
+    fflush(stdout);
+    return 0;
+}
+
 static std::string ext_of(const char *path) {
     const char *dot = strrchr(path, '.');
     std::string e = dot ? dot + 1 : "";
@@ -237,21 +338,26 @@ static std::string ext_of(const char *path) {
 
 int main(int argc, char **argv) {
     if (argc < 3 || (strcmp(argv[1], "info") && strcmp(argv[1], "pcm"))) {
-        fprintf(stderr, "usage: zjchip info|pcm <file|-> [--type vgm|sid]\n");
+        fprintf(stderr, "usage: zjchip info|pcm <file|-> [--type vgm|sid|mid] [--sf2 FILE]\n");
         return 2;
     }
     const char *path = argv[2];
     std::string type;
-    for (int i = 3; i + 1 < argc; i++)
+    const char *sf2 = NULL;
+    for (int i = 3; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--type")) type = argv[i + 1];
+        else if (!strcmp(argv[i], "--sf2")) sf2 = argv[i + 1];
+    }
     std::vector<unsigned char> data;
     if (!read_all(path, data)) { fprintf(stderr, "zjchip: cannot read %s\n", path); return 3; }
     if (type.empty()) {
+        std::string e = ext_of(path);
         if (data.size() >= 4 && (!memcmp(data.data(), "PSID", 4) || !memcmp(data.data(), "RSID", 4))) type = "sid";
-        else type = ext_of(path) == "sid" ? "sid" : "vgm";
+        else if (data.size() >= 4 && !memcmp(data.data(), "MThd", 4)) type = "mid";
+        else type = e == "sid" ? "sid" : (e == "mid" || e == "midi" || e == "kar") ? "mid" : "vgm";
     }
     bool pcm = !strcmp(argv[1], "pcm");
-    int r = type == "sid" ? do_sid(data, path, pcm) : do_vgm(data, pcm);
+    int r = type == "sid" ? do_sid(data, path, pcm) : type == "mid" ? do_mid(data, sf2, pcm) : do_vgm(data, pcm);
     if (r == 4) fprintf(stderr, "zjchip: not a playable %s file: %s\n", type.c_str(), path);
     return r;
 }

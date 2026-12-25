@@ -15,10 +15,11 @@ WIN = 1024
 BLOCK = 256                  # beat_score: frames per block
 CACHE = os.path.expanduser("~/.cache/czdj")
 EXTS = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".alac", ".mp4",
-        ".vgm", ".vgz", ".sid")
+        ".vgm", ".vgz", ".sid", ".mid", ".midi", ".kar")
 # 0.8.116: chip music (VGM/VGZ through libvgm, C64 SID through libsidplayfp) is played by zjchip, a separate
 # GPL program beside this file: it renders s16le stereo 44.1 kHz, which goes through the same ffmpeg chain
-CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid"}
+# 0.8.119: MIDI too, through TinySoundFont and the system's General MIDI SoundFont (timgm6mb-soundfont)
+CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid", ".mid": "mid", ".midi": "mid", ".kar": "mid"}
 
 
 def chip_type(path):
@@ -403,6 +404,8 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
                 os.remove(tmp)
             except OSError:
                 pass
+        if chip and chip.returncode == 6:      # zjchip: no SoundFont for a MIDI file
+            raise SystemExit("E MIDI needs a SoundFont: install timgm6mb-soundfont")
         raise SystemExit("no audio" if total == 0 else "E the file could not be decoded to its end")
     if not inplace:
         os.replace(tmp, pcm)

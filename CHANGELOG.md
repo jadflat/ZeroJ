@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.119
+
+- MIDI files (.mid, .midi, .kar) play like any track, through a General MIDI SoundFont: the system's
+  timgm6mb-soundfont (already on the Cardputer Zero, and now a recommended package). The title is the first
+  track's name; the length is the last note plus 2 s.
+
 ## 0.8.118
 
 - Run the setup wizard again at any time: esc > Music locations > Run setup wizard.
