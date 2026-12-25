@@ -20193,7 +20193,9 @@ class App:
     def wants_overlay(self):
         """a banner or dialog overlay_frame draws over the screen"""
         return (self.popup is not None or self.quit_ask is not None or self.fxpick is not None
-                or self.rec_arm is not None or (self.edit is not None and self.edit[0] == "MixName"))
+                or self.rec_arm is not None or (self.edit is not None and self.edit[0] == "MixName")
+                or (self.mode in ("menu", "help", "synth") and bool(self.toast_msg)
+                    and time.monotonic() < self.toast_t))   # 0.8.118: those screens draw no toast themselves
 
     # -- 0.8.64 CZDJ_DRAW_MEMO: a widget is drawn again only when its own key changes; else its pixels, its
     #    high-resolution overlays, its panel-only strips and the sprites it queued come back exactly as they

@@ -6,7 +6,7 @@
 - Fixes from a code review: an extra NAS share keeps its own login by location (a second share on the main NAS's
   server no longer changes the main login; a new share starts with no login; removing one deletes its login).
   Add folder refuses a folder that holds the library (home, /) or another location, and Analyse all counts a
-  track once. A C64 tune that never makes a sound no longer stalls the analysis.
+  track once. A C64 tune that never makes a sound no longer stalls the analysis. Pop ups now show on the menu, help and synth screens too (they had been hidden there since 0.8.83).
 
 ## 0.8.117
 
