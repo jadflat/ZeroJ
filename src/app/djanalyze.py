@@ -27,6 +27,9 @@ EXTS = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif
 # <cache>/tunes, so a tune is a real file to the rest of the app (cache key, deck, bulk run)
 CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid", ".mid": "mid", ".midi": "mid", ".kar": "mid",
         ".s98": "vgm", ".gym": "vgm", ".spc": "gme", ".zjt": "tune"}
+# 0.8.123: a tracker file played with every subsong in a row (-subsong all): Amiga game rips hold several
+# tunes, and the first is often a silent pattern looping on itself (Legend, Klax, Outrun Europa played 0-8 s)
+TRACKER = (".mod", ".xm", ".it", ".s3m")
 MULTI = (".nsf", ".nsfe", ".kss", ".gbs", ".hes", ".ay", ".sap")
 for _e in MULTI:
     CHIP[_e] = "gme"
@@ -253,7 +256,10 @@ def chip_cmd(path, stream=False):
     """zjchip's arguments (after "pcm"/"info") for a chip track or a tune stub"""
     ct = chip_type(path)
     if ct != "tune":
-        return ["-" if stream else path, "--type", ct]
+        a = ["-" if stream else path, "--type", ct]
+        if ct == "mid" and os.environ.get("CZDJ_MIDI_SYNTH", "auto") != "auto":   # 0.8.123: Sound > MIDI synth
+            a += ["--synth", os.environ["CZDJ_MIDI_SYNTH"]]
+        return a
     s = read_stub(path)
     a = [s["src"], "--type", "gme", "--track", str(int(s["track"]))]
     if s.get("len"):
@@ -321,7 +327,16 @@ def key_of(path):
             raise
         size, mt = NET[path]
     # surrogateescape: a name that is not UTF-8 (from a Windows/FAT stick) still has a stable key
-    return hashlib.sha1(f"{os.path.abspath(path)}|{size}|{int(mt)}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    ext = os.path.splitext(path)[1].lower()
+    tag = "|sub" if ext in TRACKER else ""         # 0.8.123: all subsongs: the older, shorter analyses are redone
+    if CHIP.get(ext) == "mid" and os.environ.get("CZDJ_MIDI_SYNTH", "auto") != "auto":
+        tag = "|" + os.environ["CZDJ_MIDI_SYNTH"]   # 0.8.123: each forced MIDI synth has its own analysis
+    return hashlib.sha1(f"{os.path.abspath(path)}|{size}|{int(mt)}{tag}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def ff_sub(path):
+    """ffmpeg/ffprobe input options for a tracker file: every subsong (see TRACKER)"""
+    return ["-subsong", "all"] if os.path.splitext(path)[1].lower() in TRACKER else []
 
 
 def paths(path, cache=CACHE):
@@ -343,7 +358,7 @@ def probe(path):
         except (OSError, ValueError, subprocess.SubprocessError):
             return 0.0, "", ""
     try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags=title,artist",
+        r = subprocess.run(["ffprobe", "-v", "error", *ff_sub(path), "-show_entries", "format=duration:format_tags=title,artist",
                             "-of", "json", path], capture_output=True, text=True, timeout=20)
         f = json.loads(r.stdout).get("format", {})
         tags = {k.lower(): v for k, v in f.get("tags", {}).items()}
@@ -576,7 +591,7 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
                                 stdin=subprocess.PIPE if stream else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=log)
     src = ["-f", "s16le", "-ar", str(SR), "-ac", "2", "-i", "pipe:0"] if chip else \
-        ["-i", path if stream is None else "pipe:0"]
+        [*ff_sub(path), "-i", path if stream is None else "pipe:0"]
     p = subprocess.Popen(["ffmpeg", "-v", "info", "-nostats", "-hide_banner", "-nostdin" if stream is None and
                           not chip else "-y", *src, "-map", "0:a:0",
                           "-af", f"aformat=channel_layouts=stereo,volume={HEADROOM:.6f},ebur128=framelog=quiet,"

@@ -310,9 +310,18 @@ static int tml_parsemessage(tml_message** f, struct tml_parser* p)
 	if ((status == TML_SYSEX) || (status == TML_EOX)) //sysex
 	{
 		//sysex messages are not handled
+#ifdef TML_SYSEX_HOOK /* ZeroJ: hand SysEx to the caller (MT-32 setup), which returns a 16-bit handle */
+		int sxlen = tml_readvariablelength(p);
+		unsigned char* sx = p->buf;
+		if (sxlen < 0 || (p->buf += sxlen) > p->buf_end) { TML_WARN("Unexpected end of file"); p->buf = p->buf_end; return -1; }
+		evt->type = (char)status;
+		evt->channel = 0;
+		evt->pitch_bend = TML_SYSEX_HOOK(sx, sxlen, status);
+#else
 		p->buf += tml_readvariablelength(p);
 		if (p->buf > p->buf_end) { TML_WARN("Unexpected end of file"); p->buf = p->buf_end; return -1; }
 		evt->type = 0;
+#endif
 	}
 	else if (status == 0xFF) //meta events
 	{

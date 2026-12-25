@@ -4,6 +4,8 @@
 # 0.8.119: MIDI, from a file made here, with the SoundFont in ZJCHIP_SF2 (skipped when it is not set).
 # 0.8.121: NEZplug m3u reading (always), and game-music-emu rips from the folder ZJCHIP_GME (skipped if not set).
 # 0.8.122: KSS through libkss: an FM KSS sounds, a KSS lists only the slots that play.
+# 0.8.123: the MT-32 (mt32emu) with the user's own ROMs from the folder ZJCHIP_MT32 (skipped if not set): a song
+#          with Roland MT-32 SysEx plays on it with no SoundFont, a plain one stays General MIDI, --synth forces.
 import json, os, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,7 +24,7 @@ CASES = [   # path, duration (s), title
 ]
 
 
-def make_mid(path):
+def make_mid(path, mt32=False):
     """4 tracks at 120 bpm: name + tempo, piano, bass, drums on channel 10; 28 beats = 14 s"""
     def vl(n):
         b = [n & 0x7F]
@@ -37,6 +39,10 @@ def make_mid(path):
         return b"MTrk" + struct.pack(">I", len(d)) + d
     name = b"ZJ MIDI test"
     t0 = [(0, b"\xFF\x03" + bytes([len(name)]) + name), (0, b"\xFF\x51\x03\x07\xA1\x20")]
+    if mt32:      # the MT-32's display: F0 41 10 16 12 (DT1) 20 00 00, text, checksum, F7
+        body = bytes([0x20, 0, 0]) + b"ZeroJ MT-32 test".ljust(20)
+        sx = bytes([0x41, 0x10, 0x16, 0x12]) + body + bytes([(128 - sum(body) % 128) % 128, 0xF7])
+        t0.append((0, b"\xF0" + vl(len(sx)) + sx))
     mel = [(0, b"\xC0\x00")]
     for k in [60, 64, 67, 72, 67, 64, 60, 62, 65, 69, 74, 69, 65, 62] * 4:
         mel += [(0, bytes([0x90, k, 100])), (240, bytes([0x80, k, 0]))]
@@ -91,6 +97,50 @@ def midi(exe, bad):
                            capture_output=True, text=True, env=env)
         if "SoundFont" not in (r.stdout + r.stderr):
             bad.append(f"mid: no SoundFont message: {(r.stdout + r.stderr)[-200:]!r}")
+    return True
+
+
+def mt32(exe, bad):
+    """-> True when the MT-32 part ran (ZJCHIP_MT32: a folder with ctrl_mt32_1_07.rom and pcm_mt32.rom)"""
+    roms = os.environ.get("ZJCHIP_MT32", "")
+    names = ("ctrl_mt32_1_07.rom", "pcm_mt32.rom")
+    if not all(os.path.isfile(os.path.join(roms, n)) for n in names):
+        return False
+    import numpy as np, shutil
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as t2:   # t2: no ROMs on its way up
+        song, plain, lone = os.path.join(td, "mt.mid"), os.path.join(td, "gm.mid"), os.path.join(t2, "mt.mid")
+        for n in names:
+            shutil.copy(os.path.join(roms, n), td)
+        make_mid(song, mt32=True)
+        make_mid(plain)
+        make_mid(lone, mt32=True)
+        env = dict(os.environ, ZJCHIP_SF2=os.path.join(td, "none.sf2"), HOME=os.path.join(td, "home"))
+        run = lambda *a: subprocess.run([exe, "pcm", *a], capture_output=True, env=env)
+        r = run(song)
+        a = np.frombuffer(r.stdout, np.int16)
+        if r.returncode or len(r.stdout) != 16 * 44100 * 4:
+            bad.append(f"mt32: rc {r.returncode}, {len(r.stdout)} bytes for 16 s")
+        elif not 32768 * 10 ** (-30 / 20) <= np.abs(a).max() < 32767:
+            bad.append(f"mt32: peak {np.abs(a).max()}")
+        elif b"ZeroJ" in r.stdout or r.stdout != run(song).stdout:
+            bad.append("mt32: output not clean or not repeatable")
+        if run(plain).returncode != 6:            # plain GM: the SoundFont (none here), not the MT-32
+            bad.append("mt32: a plain GM song went to the MT-32")
+        r = run(plain, "--synth", "mt32")
+        if r.returncode or len(r.stdout) != 16 * 44100 * 4:
+            bad.append(f"mt32: --synth mt32 rc {r.returncode}")
+        if run(song, "--synth", "gm").returncode != 6:
+            bad.append("mt32: --synth gm still used the MT-32")
+        if run(lone).returncode != 6:             # no ROMs: falls back to the SoundFont
+            bad.append("mt32: no ROMs did not fall back")
+        os.environ["CZDJ_MIDI_SYNTH"] = "mt32"
+        try:
+            if A.chip_cmd(plain)[-2:] != ["--synth", "mt32"] or "--synth" in A.chip_cmd(song.replace(".mid", ".vgm")):
+                bad.append(f"mt32: chip_cmd {A.chip_cmd(plain)}")
+        finally:
+            del os.environ["CZDJ_MIDI_SYNTH"]
+        if "--synth" in A.chip_cmd(plain):
+            bad.append("mt32: chip_cmd passes --synth on Auto")
     return True
 
 
@@ -204,6 +254,7 @@ def main():
             if not (60 <= d["bpm"] <= 200 and len(d["wave"]) >= int(want * 100) - 2 and d["title"] == title):
                 bad.append(f"{rel}: analyse bpm {d['bpm']} wave {len(d['wave'])} {d['title']!r}")
     mid = midi(exe, bad)
+    mt = mt32(exe, bad)
     ng = gme(exe, bad)
     if bad:
         print("FAIL zjchip_test")
@@ -212,6 +263,7 @@ def main():
         return 1
     print(f"OK zjchip_test: {len(CASES)} files, analyse on a VGM and a SID" +
           (", MIDI" if mid else " (MIDI skipped: set ZJCHIP_SF2)") +
+          (", MT-32" if mt else " (MT-32 skipped: set ZJCHIP_MT32)") +
           (f", {ng} game-music-emu rips" if ng else " (game rips skipped: set ZJCHIP_GME)") + ", m3u reading")
     return 0
 

@@ -327,5 +327,5 @@ Plain Python plus [Zig](https://ziglang.org) for the seven aarch64 binaries (`li
 MIT, see [LICENSE](LICENSE).
 
 The chip-music decoder `zjchip` (VGM/VGZ/S98/GYM/SID/MIDI and the game-music-emu formats) is a separate program
-under the GNU GPL v2, built from libvgm, libsidplayfp, TinySoundFont, game-music-emu, libkss and zlib; see [src/zjchip/README.md](src/zjchip/README.md). The
+under the GNU GPL v2, built from libvgm, libsidplayfp, TinySoundFont, game-music-emu, libkss, mt32emu and zlib; see [src/zjchip/README.md](src/zjchip/README.md). The
 package installs its licences in `/usr/lib/cz-dj/zjchip-licences/`.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.123
+
+- MIDI on a Roland MT-32: songs written for the MT-32 (they set it up with Roland SysEx) play through munt's
+  mt32emu with your own MT-32 or CM-32L ROMs (not included), put beside the music or in
+  ~/.config/cardputerzero/roms. Sound > MIDI synth: Auto (the MT-32 for those songs, the SoundFont for the
+  rest), MT-32 or SoundFont.
+- Fix: Amiga game-rip MODs played silence or a few seconds (Legend, Klax, Outrun Europa...): tracker files
+  now play every tune they hold, in a row.
+
 ## 0.8.122
 
 - Fix: VGZ files played nothing on the Cardputer Zero (zjchip used a CPU instruction the Pi's chip lacks).

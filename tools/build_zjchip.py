@@ -3,7 +3,7 @@
 
     python tools/build_zjchip.py --zig ZIG [--target pi|win] [-j N]
 
-Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zlib,tsf,gme,libkss}
+Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zlib,tsf,gme,libkss,mt32emu}
 (see src/zjchip/README.md). Objects are cached in build/zjchip-<target>/ and rebuilt when the source is newer.
 """
 import glob
@@ -26,6 +26,15 @@ ZLIB_C = "adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback in
 KSS = os.path.join(TP, "libkss")                               # libkss (KSS with MSX FM: OPLL, MSX-AUDIO)
 KSS_FLAGS = ["-DEXCLUDE_DRIVER_ALL", "-include", os.path.join(KSS, "zjkss_prefix.h"),
              "-I", os.path.join(KSS, "src"), "-I", os.path.join(KSS, "modules"), "-I", os.path.join(KSS, "modules", "kmz80")]
+
+
+MT32 = os.path.join(TP, "mt32emu", "src")                       # munt mt32emu (MT-32 / CM-32L, user's own ROMs)
+MT32_FLAGS = ["-DMT32EMU_WITH_INTERNAL_RESAMPLER=1", "-I", MT32]
+
+
+def mt32_sources():
+    return sorted(glob.glob(os.path.join(MT32, "*.cpp")) + glob.glob(os.path.join(MT32, "sha1", "*.cpp")) +
+                  glob.glob(os.path.join(MT32, "srchelper", "*.cpp")) + glob.glob(os.path.join(MT32, "srchelper", "srctools", "src", "*.cpp")))
 
 
 def kss_sources():
@@ -61,6 +70,7 @@ def sources(target):
     c.append(os.path.join(gme, "ext", "emu2413.c"))
     cpp += sorted(glob.glob(os.path.join(gme, "*.cpp")))
     c += kss_sources()
+    cpp += mt32_sources()
     cpp.append(os.path.join(ZJ, "zjchip.cpp"))
     return c, cpp
 
@@ -86,7 +96,8 @@ def main():
         obj = os.path.join(obj_dir, rel + ".o")
         if os.path.exists(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
             return obj, None
-        extra = KSS_FLAGS if src.startswith(KSS + os.sep) or src.endswith("zjchip.cpp") else []
+        extra = KSS_FLAGS if src.startswith(KSS + os.sep) else MT32_FLAGS if src.startswith(MT32 + os.sep) else []
+        extra = KSS_FLAGS + MT32_FLAGS if src.endswith("zjchip.cpp") else extra
         cmd = [zig, "cc" if lang == "c" else "c++", *common, *extra, "-std=gnu11" if lang == "c" else "-std=gnu++17",
                "-c", src, "-o", obj]
         r = subprocess.run(cmd, capture_output=True, text=True)
@@ -98,7 +109,10 @@ def main():
     if errs:
         sys.stderr.write("\n".join(errs[:5]))
         sys.exit(f"zjchip: {len(errs)} file(s) failed")
-    link = [zig, "c++", *tflags, "-O2", "-o", os.path.join(ROOT, out), *[o for o, _ in res]]
+    rsp = os.path.join(obj_dir, "objects.rsp")                  # the object list is past Windows' command-line limit
+    with open(rsp, "w", newline="") as f:
+        f.write("\n".join('"%s"' % o.replace(os.sep, "/") for o, _ in res) + "\n")
+    link = [zig, "c++", *tflags, "-O2", "-o", os.path.join(ROOT, out), "@" + rsp]
     link += ["-s"] if target == "pi" and not os.environ.get("ZJCHIP_NOSTRIP") else []
     r = subprocess.run(link, capture_output=True, text=True)
     if r.returncode:

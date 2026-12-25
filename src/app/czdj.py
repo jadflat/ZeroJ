@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.122"
+VERSION = "0.8.123"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -3908,6 +3908,18 @@ class KeyLeds:
                         f.write(self.act_trig or "actpwr")
                 except OSError:
                     pass
+
+
+# 0.8.123: which synth zjchip plays MIDI files on (passed down in the environment, read by djanalyze.chip_cmd).
+# Auto: the MT-32 (mt32emu, the user's own ROMs in ~/.config/cardputerzero/roms) for songs that set one up
+# with Roland MT-32 SysEx, the General MIDI SoundFont for the rest
+MIDI_SYNTHS = {"Auto": "auto", "MT-32": "mt32", "SoundFont": "gm"}
+
+
+def midi_synth_apply(cfg):
+    m = cfg.get("midi_synth", "Auto")
+    os.environ["CZDJ_MIDI_SYNTH"] = MIDI_SYNTHS.get(m, "auto")
+    return m if m in MIDI_SYNTHS else "Auto"
 
 
 BEAT_MODES = ["Off", "Bounce", "Downbeat", "Fill", "Pulse", "Bars", "Phrase", "Decks", "Status"]
@@ -9284,7 +9296,7 @@ GROUPS = {
     "Headphones": ["Phones cue", "Phones volume", "Split cue", "Back"],
     "Controller": ["Controller sound", "Controller device", "Set up controller", "Test controller",   # 0.3.190
                    "Edit mapping", "CDJ deck", "FX button 1", "FX button 2", "FX button 3", "Back"],   # 0.3.183
-    "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Back"],
+    "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "MIDI synth", "Back"],   # 0.8.123: MIDI synth
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Update check", "Back"],   # 0.8.91: Update check
     "Outputs": ["Audio outputs", "HDMI output", "Fix BT audio", "Reset devices", "Remove sound settings", "Back"],   # 0.8.89 store
@@ -9340,6 +9352,7 @@ MENU_HELP = {
     "FX button 2": "Effect for controller button 2",
     "FX button 3": "Effect for controller button 3",
     "Speaker": "Tone for the built-in speaker",
+    "MIDI synth": "Auto: MT-32 for MT-32 songs (your ROMs), else SoundFont",   # 0.8.123
     "Equaliser": "20-band EQ on the master",
     "Compressor": "Compressor on the master",
     "Threshold": "Compressor level where it starts",
@@ -11133,6 +11146,7 @@ class _ListShadow:
 class App:
     def __init__(self):
         self.cfg = self.load_cfg()
+        midi_synth_apply(self.cfg)                    # 0.8.123
         self._cfg_new = not os.path.exists(CFG)       # 0.8.80: first launch: no saved config
         self.decks = [Deck(0), Deck(1)]
         # w76 (CZDJ_SCRSKIP): the last hand-over each scroll_* made to czhdmi, per deck (see _sk above)
@@ -16112,6 +16126,11 @@ class App:
                 self.toast("Stopping needs admin rights", 2.5)
             elif m == "Update check":                 # 0.8.91
                 self.cfg["upd_off"] = not bool(self.cfg.get("upd_off", False))
+            elif m == "MIDI synth":                   # 0.8.123: the next track loaded uses it
+                names = list(MIDI_SYNTHS)
+                self.cfg["midi_synth"] = names[(names.index(midi_synth_apply(self.cfg)) + 1) % len(names)]
+                midi_synth_apply(self.cfg)
+                self.save_cfg()
             elif m == "Beat lights":
                 self.cfg["beat_leds"] = BEAT_MODES[(BEAT_MODES.index(beat_mode(self.cfg)) + 1) % len(BEAT_MODES)]
             elif m in ("Pop ups", "All"):
@@ -18396,6 +18415,8 @@ class App:
                     "Forget": mac}.get(m, "")
         if m == "Beat lights":
             return beat_mode(self.cfg)
+        if m == "MIDI synth":
+            return midi_synth_apply(self.cfg)
         if m == "Update check":
             return "Off" if self.cfg.get("upd_off", False) else "On"
         if m == "Pop ups":
