@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.120
+
+- Fixes from a code review of MIDI: a system SoundFont over 32 MB is skipped (a full-size one would take the
+  memory the decks need), and the title is read only from the names before the first note, so stray bytes
+  can no longer pass for a title.
+
 ## 0.8.119
 
 - MIDI files (.mid, .midi, .kar) play like any track, through a General MIDI SoundFont: the system's

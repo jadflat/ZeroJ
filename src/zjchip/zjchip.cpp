@@ -4,7 +4,7 @@
 // VGM/VGZ/S98/DRO/GYM through libvgm (looped tracks: 2 loops + 8 s fade), SID through libsidplayfp
 // with the SIDLite engine (length from HVSC Songlengths.md5 found above the file, else 180 s, 2 s fade),
 // MIDI (.mid/.midi/.kar) through TinySoundFont with a General MIDI SoundFont (--sf2, $ZJCHIP_SF2, else
-// the system's /usr/share/sounds/sf2: Debian's timgm6mb-soundfont or fluid-soundfont-gm).
+// the system's /usr/share/sounds/sf2: Debian's timgm6mb-soundfont; a system file over 32 MB is skipped).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -238,35 +238,63 @@ static int do_sid(std::vector<unsigned char> &data, const char *path, bool pcm) 
 // ---------------------------------------------------------------- MIDI
 
 static std::string mid_title(const std::vector<unsigned char> &d) {
-    // the first track's name (meta FF 03) in the first MTrk chunk, as most sequencers write the song title
+    // the first track's name (meta FF 03) among the meta events at the head of the first MTrk chunk, as most
+    // sequencers write the song title; events are walked one by one so a delta time cannot pass for a meta
     size_t i = 0;
     while (i + 8 <= d.size() && memcmp(&d[i], "MTrk", 4)) {
         size_t n = (size_t)d[i + 4] << 24 | d[i + 5] << 16 | d[i + 6] << 8 | d[i + 7];
+        if (n > d.size()) return "";
         i += 8 + n;
     }
     if (i + 8 > d.size()) return "";
     size_t end = i + 8 + ((size_t)d[i + 4] << 24 | d[i + 5] << 16 | d[i + 6] << 8 | d[i + 7]);
     if (end > d.size()) end = d.size();
-    for (size_t j = i + 8; j + 3 < end; j++) {
-        if (d[j] != 0xFF || d[j + 1] != 0x03) continue;
-        size_t k = j + 2, len = 0;
-        for (int b = 0; b < 4 && k < end; b++) { len = len << 7 | (d[k] & 0x7F); if (!(d[k++] & 0x80)) break; }
-        if (k + len > end || len == 0 || len > 200) return "";
-        std::string t((const char *)&d[k], len);
-        while (!t.empty() && (unsigned char)t.back() <= ' ') t.pop_back();
-        return latin1_to_utf8(t.c_str());
+    auto vlq = [&](size_t &k, size_t &v) {
+        v = 0;
+        for (int b = 0; b < 4; b++) {
+            if (k >= end) return false;
+            v = v << 7 | (d[k] & 0x7F);
+            if (!(d[k++] & 0x80)) return true;
+        }
+        return false;
+    };
+    for (size_t k = i + 8, v, len; k < end; ) {
+        if (!vlq(k, v) || k >= end) return "";                 // delta time
+        unsigned char st = d[k++];
+        if (st == 0xFF) {
+            if (k >= end) return "";
+            unsigned char type = d[k++];
+            if (!vlq(k, len) || k + len > end) return "";
+            if (type == 0x03 && len > 0 && len <= 200) {
+                std::string t((const char *)&d[k], len);
+                while (!t.empty() && (unsigned char)t.back() <= ' ') t.pop_back();
+                return latin1_to_utf8(t.c_str());
+            }
+            k += len;
+        } else if (st == 0xF0 || st == 0xF7) {
+            if (!vlq(k, len) || k + len > end) return "";
+            k += len;
+        } else {
+            return "";                                         // the notes start: no name at the head
+        }
     }
     return "";
 }
 
 static std::string find_sf2(const char *given) {
+    // a file named by --sf2 or $ZJCHIP_SF2 is used as it is; a system one only up to 32 MB, as tsf holds the
+    // samples as floats (twice the file) and a full-size GM set (FluidR3 is 141 MB) would starve the decks
     const char *env = getenv("ZJCHIP_SF2");
-    const char *list[] = {given, env, "/usr/share/sounds/sf2/default-GM.sf2", "/usr/share/sounds/sf2/TimGM6mb.sf2",
-                          "/usr/share/sounds/sf2/FluidR3_GM.sf2", "/usr/share/soundfonts/default.sf2"};
-    for (const char *p : list) {
+    const char *list[] = {given, env, "/usr/share/sounds/sf2/TimGM6mb.sf2", "/usr/share/sounds/sf2/default-GM.sf2",
+                          "/usr/share/soundfonts/default.sf2", "/usr/share/sounds/sf2/FluidR3_GM.sf2"};
+    for (int n = 0; n < (int)(sizeof list / sizeof *list); n++) {
+        const char *p = list[n];
         if (!p || !*p) continue;
         FILE *f = fopen(p, "rb");
-        if (f) { fclose(f); return p; }
+        if (!f) continue;
+        long size = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+        fclose(f);
+        if (n < 2 || (size > 0 && size <= 32L * 1024 * 1024)) return p;
     }
     return "";
 }

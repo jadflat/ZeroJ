@@ -12,8 +12,8 @@ VGM loops twice, then fades over 8 s. SID length comes from HVSC
 
 MIDI (.mid, .midi, .kar) plays to its last event plus 2 s, through a General
 MIDI SoundFont: `--sf2`, else `$ZJCHIP_SF2`, else `/usr/share/sounds/sf2/`
-(Debian's `timgm6mb-soundfont`, which the package recommends, or
-`fluid-soundfont-gm`). No SoundFont is bundled.
+(Debian's `timgm6mb-soundfont`, which the package recommends; a system file over
+32 MB is skipped, as its samples would take twice that in memory). No SoundFont is bundled.
 
 Build: `python tools/build_zjchip.py --zig <zig> --target pi|win`.
 

@@ -74,6 +74,13 @@ def midi(exe, bad):
             d = A.load(A.analyse(f, c))
             if not (100 <= d["bpm"] <= 140 and len(d["wave"]) >= 1598 and d["title"] == "ZJ MIDI test"):
                 bad.append(f"mid: analyse bpm {d['bpm']} wave {len(d['wave'])} {d['title']!r}")
+        g = os.path.join(td, "notitle.mid")      # delta 16259 is written FF 03: not a track name
+        trk = b"\xFF\x03\x80\x05\x40\x00\x90\x3C\x64\x00\x80\x3C\x00\x00\xFF\x2F\x00"
+        with open(g, "wb") as fh:
+            fh.write(b"MThd" + struct.pack(">IHHH", 6, 0, 1, 480) + b"MTrk" + struct.pack(">I", len(trk)) + trk)
+        r = subprocess.run([exe, "info", g], capture_output=True, text=True)
+        if r.returncode or '"title": ""' not in r.stdout.replace('"title":""', '"title": ""'):
+            bad.append(f"mid: delta passed for a title: {r.stdout!r}")
         env = dict(os.environ, ZJCHIP_SF2=os.path.join(td, "none.sf2"))
         r = subprocess.run([exe, "pcm", f], capture_output=True, env=env)
         if r.returncode != 6 or r.stdout:
