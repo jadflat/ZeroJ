@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.113"
+VERSION = "0.8.116"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -8716,6 +8716,8 @@ class EvKeys:
            "kp0": "0", "kp1": "1", "kp2": "2", "kp3": "3", "kp4": "4",
            "kp5": "5", "kp6": "6", "kp7": "7", "kp8": "8", "kp9": "9"}
 
+    wake = None                      # -> more fds that end the wait (MIDI)
+
     def __init__(self):
         import cz, evdev
         self.cz, self.ev = cz, evdev
@@ -8842,8 +8844,7 @@ class EvKeys:
             else:
                 yield from self._drop(d)
         try:
-            w = getattr(getattr(self, "wake", None), "fd", -1)
-            ready = select.select(list(by_fd) + ([w] if w >= 0 else []), [], [], max(0.0, timeout))[0]
+            ready = select.select(list(by_fd) + (self.wake() if self.wake else []), [], [], max(0.0, timeout))[0]
         except (OSError, ValueError):
             for d in list(self.extra.values()):
                 yield from self._drop(d)
@@ -9219,7 +9220,7 @@ GROUPS = {
                "Rekordbox cue source", "Rekordbox cue priority", "Auto mix", "Back"],
     "Headphones": ["Phones cue", "Phones volume", "Split cue", "Back"],
     "Controller": ["Controller sound", "Controller device", "Set up controller", "Test controller",   # 0.3.190
-                   "Edit mapping", "FX button 1", "FX button 2", "FX button 3", "Back"],   # 0.3.183
+                   "Edit mapping", "CDJ deck", "FX button 1", "FX button 2", "FX button 3", "Back"],   # 0.3.183
     "Sound": ["Speaker", "Equaliser", "Compressor", *COMP_ITEMS, "Back"],
     "Performance": ["Safe buffer", "LAN while DJ", "Wi-Fi while DJ", "Bluetooth while DJ",
                     "Real-time", "Dropouts", "Update check", "Back"],   # 0.8.91: Update check
@@ -9270,6 +9271,7 @@ MENU_HELP = {
     "Set up controller": "enter: learn each control, one by one",
     "Test controller": "enter: see what each control sends",
     "Edit mapping": "enter: learn one again, clear, invert",
+    "CDJ deck": "The deck a CDJ-350 plays (a second: the other)",
     "FX button 1": "Effect for controller button 1",
     "FX button 2": "Effect for controller button 2",
     "FX button 3": "Effect for controller button 3",
@@ -9680,6 +9682,7 @@ def _cl_funcs():
                 (f"sync{di}", f"{dn} SYNC", "b", (n, 0x58)), (f"shift{di}", f"{dn} SHIFT", "b", (n, 0x3F)),
                 (f"pfl{di}", f"{dn} HEADPHONE CUE", "b", (n, 0x54)),
                 (f"jog{di}", f"{dn} JOG turn", "r", (cc, 0x21)), (f"touch{di}", f"{dn} JOG touch", "b", (n, 0x35)),
+                (f"jtop{di}", f"{dn} JOG top turn", "r", (cc, 0x23)),
                 (f"vol{di}", f"{dn} VOLUME", "a", (cc, 0x13)), (f"hi{di}", f"{dn} EQ HIGH", "a", (cc, 0x07)),
                 (f"mid{di}", f"{dn} EQ MID", "a", (cc, 0x0B)), (f"low{di}", f"{dn} EQ LOW", "a", (cc, 0x0F)),
                 (f"gain{di}", f"{dn} GAIN", "a", (cc, 0x04)), (f"tempo{di}", f"{dn} TEMPO", "a", (cc, 0x00)),
@@ -9690,6 +9693,9 @@ def _cl_funcs():
         out += [(f"loop{di}", f"{dn} LOOP on/off", "b", (0x97 + di, 0x10)),
                 (f"lhalf{di}", f"{dn} LOOP half", "b", (0x97 + di, 0x11)),
                 (f"ldbl{di}", f"{dn} LOOP double", "b", (0x97 + di, 0x12))]
+        out += [(f"chc{j + 1}{di}", f"{dn} SHIFT + CUE {j + 1}", "b", (0x97 + di, 0x08 + j)) for j in range(4)]
+        out += [(f"jback{di}", f"{dn} SHIFT + half", "b", (0x97 + di, 0x19)),
+                (f"jfwd{di}", f"{dn} SHIFT + double", "b", (0x97 + di, 0x1A))]
     return out + [("xf", "CROSSFADER", "a", (0xB6, 0x1F)), ("brw", "BROWSE turn", "r", (0xB6, 0x40)),
                   ("brp", "BROWSE press", "b", (0x96, 0x41)), ("lda", "LOAD A", "b", (0x96, 0x46)),
                   ("ldb", "LOAD B", "b", (0x96, 0x47)), ("mst", "MASTER LEVEL", "a", (0xB6, 0x7F))]
@@ -9698,6 +9704,31 @@ def _cl_funcs():
 CL_FUNCS = _cl_funcs()
 CL_BY_ID = {f[0]: f for f in CL_FUNCS}
 CL_IDS = [f[0] for f in CL_FUNCS]
+CL_EXTRA = {f"{b}{di}" for di in (0, 1) for b in
+            ("jtop", "jback", "jfwd", "chc1", "chc2", "chc3", "chc4")}
+
+
+def cl_check(m):
+    """what is missing or odd in a learned map: (fid, text) in CL_IDS order"""
+    need = ("play0", "play1", "cue0", "cue1", "vol0", "vol1", "xf", "brw", "brp", "lda", "ldb")
+    out, decks = [], {f[-1] for f in m if f[-1] in "01"}
+    for fid in CL_IDS:
+        label, kind = CL_BY_ID[fid][1], CL_BY_ID[fid][2]
+        v = m.get(fid)
+        if len(decks) == 1 and fid[-1] in "01" and fid[-1] not in decks:
+            continue                                # a controller for one deck
+        if v is None:
+            if fid in need:
+                out.append((fid, f"{label}: not set"))
+            elif fid[-1] in "01":
+                other = fid[:-1] + ("1" if fid[-1] == "0" else "0")
+                if other in m:
+                    out.append((fid, f"{label}: not set, {'AB'[int(other[-1])]} has it"))
+        elif fid[-1] == "1" and kind in ("a", "r"):
+            a = m.get(fid[:-1] + "0")
+            if a and a[3] != v[3]:
+                out.append((fid, f"{label}: runs the other way to A"))
+    return out
 
 
 def cl_sect(fid):
@@ -9705,7 +9736,9 @@ def cl_sect(fid):
     if fid[-1] not in "01":
         return "mid"
     b = fid[:-1]
-    part = ("keys" if b in ("play", "cue", "sync", "shift", "pfl") else "jog" if b in ("jog", "touch") else
+    if b in ("jback", "jfwd") or b.startswith("chc"):
+        return "sh" + fid[-1]
+    part = ("keys" if b in ("play", "cue", "sync", "shift", "pfl") else "jog" if b in ("jog", "touch", "jtop") else
             "fx" if b.startswith("fx") else "hc" if b.startswith("hc") else
             "loop" if b in ("loop", "lhalf", "ldbl") else "mix")
     return part + fid[-1]
@@ -9716,6 +9749,10 @@ def cl_ask(fid):
     way, so its direction is learned too"""
     fk = CL_BY_ID[fid][2]
     b = fid[:-1]
+    if b in ("jback", "jfwd") or b.startswith("chc"):
+        return "hold SHIFT and press it"
+    if b == "jtop":
+        return "touch the top and turn it clockwise"
     if fk == "b":
         return "hold it down for a second" if b == "shift" else "press it"
     if fk == "r":
@@ -9775,6 +9812,17 @@ def cl_status(st):
     """The status byte as stored (channel kept, for its lights): note off as note on."""
     k = st & 0xF0
     return ((0x90 if k == 0x80 else k) | (st & 0x0F))
+
+
+def _cl_owns():
+    out = set()
+    for fid, _, fk, m in CL_FUNCS:
+        if fid not in CL_EXTRA:
+            out |= cl_own([m[0], m[1], fk, 0])
+    return out
+
+
+CL_OWNS = _cl_owns()
 
 
 def cl_text(st, d1, d2=None):
@@ -9865,10 +9913,22 @@ def ctl_cards():
     return cards
 
 
+def cdj_cards():
+    """0.8.115: [(card number, id)] of the CDJ-350s plugged in, by the name they give"""
+    try:
+        with open("/proc/asound/cards") as f:
+            t = f.read()
+    except OSError:
+        return []
+    return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^ *(\d+) +\[(\S+) *\].*\n?.*", t, re.M)
+            if re.search(r"CDJ-?350", m.group(0), re.I) and os.path.exists(f"/dev/snd/midiC{m.group(1)}D0")]
+
+
 def ctl_card(known=(), want=""):
     """(card number, id): the chosen one (0.8.16), else a controller ZeroJ knows or has learned,
-    else any other USB MIDI card (0.3.190)"""
-    cards = ctl_cards()
+    else any other USB MIDI card (0.3.190); never a CDJ-350, which plays a deck of its own (0.8.115)"""
+    cdjs = cdj_cards()
+    cards = [c for c in ctl_cards() if c not in cdjs]
     if want:
         hit = next((c for c in cards if want in (c[1], str(c[0]), f"{c[0]}:{c[1]}")), None)
         if hit:
@@ -10226,10 +10286,10 @@ class Ctl:
         """0.3.190: a learned control, sent on as the DDJ-SB2 message for its function.
         0.8.16: a button's polarity is kept, and a CC+32 is the low half
         of a 14-bit knob when the CC it belongs to is mapped."""
-        kind = st & 0xF0
+        kind, od2, ddj = st & 0xF0, d2, getattr(self, "ddj", False)
         if kind == 0x80:
             kind, d2 = 0x90, 0
-        fid = cl_find(self.lmap, st, d1, self.go)
+        fid = cl_find(self.lmap, st, d1, self.go or ddj)
         if fid is None and self.go:
             fid = GO_SHIFT.get(cl_key(st, d1))
             if fid is not None and fid not in self.lprof:
@@ -10241,9 +10301,11 @@ class Ctl:
                 return
         lsb = False
         if fid is None and kind == 0xB0 and d1 >= 0x20:
-            fid = cl_find(self.lmap, st, d1 - 0x20, self.go)
+            fid = cl_find(self.lmap, st, d1 - 0x20, self.go or ddj)
             lsb = fid is not None
         if fid is None:
+            if ddj and cl_key(st, d1) not in CL_OWNS:     # its own message no setup control stands for
+                self.ddj_handle(now, st, d1, od2)
             return
         prof = self.lprof[fid]
         duo = self.go and fid[:-1] in ("filt", "low")
@@ -10705,8 +10767,9 @@ class Ctl:
     def lights(self):
         if self.go:
             self.go_led(0x9F, 0x46, self.fade)
+        blink = int(time.monotonic() * 2.5) % 2 == 0            # 0.8.114: in step with the screen's PLAY
         for di, d in enumerate(self.app.decks):
-            self.led(0x90 + di, 0x0B, d.playing)
+            self.led(0x90 + di, 0x0B, d.playing or (d.loaded and blink))
             self.led(0x90 + di, 0x0C, d.loaded and (d.preview or not d.playing))
             self.led(0x90 + di, 0x58, d.sync)
             self.led(0x90 + di, 0x54, d.pfl)
@@ -10730,6 +10793,245 @@ class Ctl:
             if self.ddj and self.lmap is None and self.leds.get((0xB0 + di, 2)) != lv:
                 self.leds[(0xB0 + di, 2)] = lv
                 self.send(0xB0 + di, 2, lv)
+
+
+class Cdj(Ctl):
+    """0.8.115: a Pioneer CDJ-350 playing deck `di`, next to the controller. MIDI only: its own message list
+    (the manual, page 25), on whatever channel it is set to. No lights are documented."""
+    SEARCH = {0x02: 1, 0x03: -1}
+
+    def __init__(self, app, card, di, fd):
+        super().__init__(app)
+        self.card, self.di, self.fd, self.cname = card, di, fd, "CDJ-350"
+        self.srch, self.srch_t = 0, [0.0, 0.0]      # SEARCH held: its way, [since, last step]
+        self.lin = self.last = None                 # LOOP IN: (track, place); the loop that was on: (track, loop)
+
+    def set_deck(self, di):
+        """the menu gave it the other deck: what was held on the old one is let go"""
+        if di != self.di:
+            self.let_go()
+            self.di, self.lin, self.last, self.taken[di], self.tprev[di] = di, None, None, False, None
+
+    def let_go(self):
+        d = self.app.decks[self.di]
+        self.srch = 0
+        if self.jog_t[self.di]:
+            self.jog_t[self.di] = 0.0
+            if not d.nudge_sign:
+                d.nudge = 0.0
+        if d.preview:
+            self.app.cue_up(d)
+
+    def tick(self, now):
+        try:
+            while True:
+                b = os.read(self.fd, 256)
+                if not b:
+                    break
+                self.buf += b
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.let_go()
+            self.close_midi()
+            return
+        msgs, self.buf, self.run = ctl_msgs(self.buf, self.run)
+        for m in msgs:
+            try:
+                self.handle(now, *m)
+            except Exception as ex:                # one bad message must never stop the mix
+                print("cdj:", m, ex, file=sys.stderr, flush=True)
+        d = self.app.decks[self.di]
+        if d.loop:
+            self.last = (d.path, d.loop, d.loop_beats)
+        if self.jog_t[self.di] and now - self.jog_t[self.di] > 0.15:
+            self.jog_t[self.di] = 0.0
+            if not d.nudge_sign:
+                d.nudge = 0.0
+        if self.srch and d.loaded and now - self.srch_t[1] >= SEARCH_STEP:
+            step, self.srch_t[1] = min(0.2, now - self.srch_t[1]), now
+            rate = min(128.0, 8.0 + 30.0 * max(0.0, now - self.srch_t[0] - 1.0))     # beats a second, as the keys
+            d.end = False
+            self.app.wind(d, self.srch * rate * d.beatlen() * step)
+            if not (d.playing or d.preview):
+                d.c.blip = BLIP
+
+    def handle(self, now, st, d1, d2):
+        app, kind = self.app, st & 0xF0
+        if kind == 0x80:
+            kind, d2 = 0x90, 0
+        if app.cl is not None:                      # the controller pages are open: nothing acts
+            if kind == 0x90 and not d2:
+                self.button(now, d1, False)         # but what is held can be let go
+            return
+        app.in_src = "ctl"
+        if kind == 0x90:
+            self.button(now, d1, d2 > 0)
+        elif kind == 0xB0 and d1 in (0x10, 0x30):   # the jog's top and its ring: a speed, 40 = still
+            if d2 == 0x40:
+                self.jog_t[self.di] = min(self.jog_t[self.di], 1e-9)      # the tick ends the bend
+            else:
+                self.jog(self.di, d2 - 0x40, False)
+        elif kind == 0xB0 and d1 == 0x1D:           # TEMPO: 7F = +; 40 is exactly the middle
+            v = (d2 - 64) / (63 if d2 > 64 else 64)
+            self.knob(self.di, "tempo", 0.5 - v / 2)
+        elif kind == 0xB0 and d1 == 0x4F:
+            self.browse(d2 if d2 < 64 else d2 - 128)
+
+    def button(self, now, n, on):
+        app, d = self.app, self.app.decks[self.di]
+        if n == 0x01:
+            (app.cue_down if on else app.cue_up)(d)
+        elif n in self.SEARCH:
+            if on:
+                self.srch, self.srch_t = self.SEARCH[n], [now, now]
+            elif self.srch == self.SEARCH[n]:
+                self.srch = 0
+        elif not on:
+            return
+        elif n == 0x00:
+            app.play(d)
+        elif n == 0x04:                             # TRACK SEARCH: 16 beats on, or the start of the track
+            app.seek(d, 16)
+        elif n == 0x05:
+            app.track_start(d)
+        elif n == 0x06:
+            self.loop_in(d)
+        elif n == 0x07:
+            self.loop_out(d)
+        elif n == 0x08:
+            self.reloop(d)
+        elif n in (0x16, 0x17):                     # BEAT LOOP + / -: a loop, then twice / half as long
+            if d.loop:
+                app.loop_size(d, 1 if n == 0x16 else -1)
+            else:
+                app.loop_toggle(d)
+        elif n == 0x10:
+            app.range_i = (app.range_i + 1) % len(RANGES)
+            app.cfg_dirty = app.cfg_dirty or time.monotonic()
+            self.pop(f"Tempo range {RANGES[app.range_i]:g}%")
+        elif n == 0x26:                             # BPM LOCK
+            app.do_sync(d)
+        elif n == 0x33:
+            self.select()
+        elif n == 0x32:                             # BACK
+            if app.fxpick is not None:
+                app.fxpick_key("esc")
+            elif app.mode == "lib":
+                app.lib_key("esc")
+        elif n == 0x2E and app.fxpick is None:      # PLAYLIST: the library, open and closed
+            if app.mode == "lib":
+                app.lib_key("tab")
+            elif app.mode == "mix":
+                app.set_mode("lib")
+                app.list_dir()
+
+    def select(self):
+        """SELECT pressed: a folder opens, a track goes to this deck"""
+        app = self.app
+        if app.fxpick is not None:
+            app.fxpick_key("enter")
+        elif app.mode == "mix":
+            app.set_mode("lib")
+            app.list_dir()
+        elif app.mode == "lib" and 0 <= app.sel < len(app.entries):
+            app.lib_key("enter" if app.entries[app.sel][1] else "zc"[self.di])
+
+    def loop_in(self, d):
+        if not d.loaded or d.loop:
+            return
+        s = d.floor_beat(d.pos + d.beatlen() / 2) if self.app.quant else d.pos     # quantize: the nearest beat
+        self.lin = (d.path, max(0.0, s))
+        self.pop(f"Loop {d.name}: in")
+
+    def loop_out(self, d):
+        if not d.loaded or d.loop:
+            return
+        if self.lin is None or self.lin[0] != d.path or d.pos <= self.lin[1]:
+            self.pop(f"Loop {d.name}: press LOOP IN first")
+            return
+        s, bl = self.lin[1], d.beatlen()
+        L = d.pos - s
+        near = min(LOOP_SIZES, key=lambda b: abs(math.log(b * bl / L)))     # the size the +/- buttons go on from
+        if self.app.quant:
+            L = near * bl
+        d.loop_beats, d.loop = near, (s, s + L)
+        self.app.loop_last = d.idx
+        if d.pos >= s + L:
+            d.jump = s + (d.pos - s) % L
+        self.pop(f"Loop {d.name} on")
+
+    def reloop(self, d):
+        """RELOOP/EXIT: out of the loop, or back into the last one"""
+        app = self.app
+        if d.loop:
+            self.last = (d.path, d.loop, d.loop_beats)
+            app.loop_toggle(d)
+        elif d.loaded and self.last is not None and self.last[0] == d.path:
+            (s, e), d.loop_beats = self.last[1], self.last[2]
+            t = app.phase_jump(d, s) if d.playing else s
+            d.end, d.loop, app.loop_last = False, (s, e), d.idx
+            d.jump = s + (t - s) % (e - s)
+            app.prefetch(d, d.jump, 8)
+
+
+class Cdjs:
+    """0.8.115: the CDJ-350s plugged in, one or two: the first plays the deck in menu CDJ deck, the second the other"""
+
+    def __init__(self, app):
+        self.app, self.units, self.next_scan = app, [], 0.0
+        self.off = os.environ.get("CZDJ_CTL", "1") == "0"
+
+    def deck(self):
+        return int(_cfg_bool(self.app.cfg, "cdj_deck"))
+
+    def set_deck(self, di):
+        """menu CDJ deck"""
+        if di != self.deck():
+            self.app.cfg["cdj_deck"] = bool(di)
+            self.app.cfg_dirty = time.monotonic()
+            for u in self.units:
+                u.set_deck(1 - u.di)
+
+    def fds(self):
+        return [u.fd for u in self.units if u.fd >= 0]
+
+    def tick(self, now):
+        if now >= self.next_scan and not self.off:
+            self.next_scan = now + 1.0
+            self.scan(now)
+        for u in self.units:
+            if u.fd >= 0:
+                u.tick(now)
+
+    def scan(self, now):
+        cards = cdj_cards()
+        for u in list(self.units):
+            if u.fd < 0 or u.card not in cards:
+                if u.fd >= 0:
+                    u.let_go()
+                    u.close_midi()
+                self.units.remove(u)
+                self.app.toast(f"CDJ-350 disconnected: deck {'AB'[u.di]}", 2.0)
+        for c in cards:
+            if len(self.units) >= 2:
+                break
+            if any(u.card == c for u in self.units):
+                continue
+            try:
+                fd = os.open(f"/dev/snd/midiC{c[0]}D0", os.O_RDWR | os.O_NONBLOCK)
+            except OSError:
+                continue                            # busy or not ready yet: the next second tries again
+            di = self.deck()
+            if any(u.di == di for u in self.units):
+                di = 1 - di
+            self.units.append(Cdj(self.app, c, di, fd))
+            self.app.toast(f"CDJ-350 connected: deck {'AB'[di]}", 2.0)
+
+    def close(self):
+        for u in self.units:
+            u.close_midi()
+        self.units = []
 
 
 class _ListShadow:
@@ -10976,7 +11278,8 @@ class App:
         self.midkeys = not script and os.environ.get("CZDJ_MIDKEYS", "1") != "0"
         self.keys.app = self
         self.ctl = Ctl(self)                 # 0.3.176: a DJ controller
-        self.keys.wake = self.ctl            # its MIDI wakes the key wait
+        self.cdjs = Cdjs(self)               # 0.8.115: CDJ-350s
+        self.keys.wake = lambda: ([self.ctl.fd] if self.ctl.fd >= 0 else []) + self.cdjs.fds()   # MIDI wakes the key wait
         self.splash(0.3)                 # 0.3.136
         self.down = {}                   # key -> press time
         self.search = {}                 # 0.3.75: held search key -> [press time, next step, dt not yet applied]
@@ -14485,8 +14788,11 @@ class App:
                 self.ctl.sound_set(v)   # 0.8.83 ux: row value shows state; no toast
             cur = self.ctl.sound()
             return list(CL_SOUND), lambda: CL_SOUND.index(cur) if cur in CL_SOUND else 0, set_cs
+        if m == "CDJ deck":                     # 0.8.115
+            return ["Deck A", "Deck B"], self.cdjs.deck, self.cdjs.set_deck
         if m == "Controller device":            # 0.8.16: which MIDI card when several are plugged in
-            cards = ctl_cards()
+            cdjs = cdj_cards()
+            cards = [c for c in ctl_cards() if c not in cdjs]
             cur = _cfg_str(self.cfg, "ctl_card", "")
 
             def set_card(i, cards=cards):
@@ -14700,7 +15006,8 @@ class App:
             return
         self.cl = {"ui": ui, "i": 0, "top": 0, "wait": ui == "setup", "t": 0.0, "log": [], "ign": set(),
                    "map": c.prof_now(), "was": c.prof_now(),     # 0.8.112: setup too: skipped = kept
-                   "new": set(), "skip": set(), "acc": {}, "hold": None, "last": None, "msg": "", "msg_t": 0.0}
+                   "new": set(), "skip": set(), "acc": {}, "hold": None, "last": None, "msg": "", "msg_t": 0.0,
+                   "held": {}}
 
     def cl_save(self):
         cl, c = self.cl, self.ctl
@@ -14729,7 +15036,7 @@ class App:
             fid = cl_find(c.lmap or {}, st, d1, c.go)
             if fid is None and kind == 0xB0 and d1 >= 0x20 and cl_find(c.lmap or {}, st, d1 - 0x20, c.go):
                 return                              # the low half of a 14-bit control: not shown
-            what = CL_BY_ID[fid][1] if fid else "built-in map" if c.ddj and c.lmap is None else "-"
+            what = CL_BY_ID[fid][1] if fid else "built-in map" if c.ddj and (c.lmap is None or key not in CL_OWNS) else "-"
             if fid is None and c.go:
                 what = go_text(st, d1) or "-"
             line = (cl_text(st, d1, d2), what)
@@ -14744,6 +15051,39 @@ class App:
         f = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")]
         if self.ctl.go and key in ((0x94, 0), (0x95, 0)):
             return                                  # Mixtrack Go: a MODE tap; SHIFT is MODE held (its own note)
+        if cl["ui"] == "setup":
+            held, mkey = cl.setdefault("held", {}), None
+            for hf in ("shift0", "shift1", "touch0", "touch1"):
+                v = cl["map"].get(hf)
+                if v and cl_key(v[0], v[1]) == key:
+                    on = d2 >= 64 if v[2] == "c" else d2 > 0
+                    held[hf], mkey = (not on) if v[3] else on, hf
+            if mkey and f[0] in CL_EXTRA:           # SHIFT or touch, held for the control asked for
+                return
+        if cl["ui"] == "setup" and now >= cl["t"] and f[0] in CL_EXTRA:
+            fid, was = f[0], next((k for k, v in cl["map"].items() if cl_key(v[0], v[1]) == key), None)
+            d = fid[-1]
+            if cl_sect(fid) == "sh" + d:
+                pads = {f"hc{j}{d}" for j in range(1, 5)} | {f"loop{d}", f"lhalf{d}", f"ldbl{d}"}
+                if was in pads and (kind != 0x90 or d2):
+                    if cl["held"].get("shift0") or cl["held"].get("shift1"):
+                        cl["ign"].add(key)
+                        cl["last"] = key
+                        cl["msg"], cl["msg_t"] = "SHIFT + pads work already", now + 4.0
+                        self.cl_next(True)
+                    else:
+                        cl["msg"], cl["msg_t"] = "hold SHIFT as well", now + 3.0
+                    return
+            elif fid[:-1] == "jtop" and was == f"jog{d}" and kind == 0xB0:
+                tv = cl["map"].get(f"touch{d}")
+                if cl["held"].get(f"touch{d}") or tv is None:
+                    cl["ign"].add(key)              # it turns on: not the next control
+                    cl["last"] = key
+                    cl["msg"], cl["msg_t"] = "the same as JOG turn: fine", now + 4.0
+                    self.cl_next()
+                else:
+                    cl["msg"], cl["msg_t"] = "touch the top as you turn it", now + 3.0
+                return
         if cl["ui"] == "setup" and key in cl["ign"]:
             was = next((k for k, v in cl["map"].items() if cl_key(v[0], v[1]) == key), None)
             if was and key != cl["last"] and (kind != 0x90 or d2) and now >= cl["t"]:
@@ -14832,6 +15172,8 @@ class App:
             cl["wait"] = False
             self.cl_save()
             self.toast(f"{label}: {cl_text(*key)}" + (f" (was {CL_BY_ID[was[0]][1]})" if was else ""), 1.2 + bool(was))
+            if cl.get("back"):
+                self.cl_page(m, i=cl["ci"], say=True)
             return
         more = cl_mirror(m, fid)
         if more:
@@ -14848,6 +15190,10 @@ class App:
         cl["acc"], cl["hold"] = {}, None
         while cl["i"] < len(CL_IDS):
             fid = CL_IDS[cl["i"]]
+            if self.ctl.go and fid in CL_EXTRA:
+                cl["skip"].add(fid)
+                cl["i"], first = cl["i"] + 1, False
+                continue
             if not first and not (sect and cl_sect(fid) == at) and fid not in cl["new"] and \
                     not (fid[-1] == "1" and fid[:-1] + "0" in cl["skip"]):
                 return
@@ -14863,10 +15209,17 @@ class App:
         if cl["new"] or cl["map"] != cl["was"]:     # 0.8.112: nothing learned: the map stays as it was
             self.cl_save()
             self.toast(f"Controller saved: {len(cl['map'])} of {len(CL_FUNCS)}")
-            self.cl = {"ui": "test", "i": 0, "top": 0, "wait": False, "t": 0.0, "log": [], "ign": set(),
-                       "map": cl["map"], "msg": "", "msg_t": 0.0}
+            self.cl_page(cl["map"], cl["ui"] == "setup")
         else:
             self.cl = None
+
+    def cl_page(self, m, check=True, i=0, say=False):
+        """after learning: the check page while something is missing or odd, else the test page"""
+        chk = cl_check(m) if check else []
+        if say and not chk:
+            self.toast("Controller: all set", 1.6)
+        self.cl = {"ui": "check" if chk else "test", "i": max(0, min(i, len(chk) - 1)), "top": 0, "wait": False,
+                   "t": 0.0, "log": [], "ign": set(), "map": m, "msg": "", "msg_t": 0.0, "chk": chk}
 
     def cl_key(self, k):
         cl = self.cl
@@ -14891,8 +15244,32 @@ class App:
             if back or k in ("enter", "space"):
                 self.cl = None
             return
+        if ui == "check":
+            chk = cl["chk"]
+            if back:
+                self.cl_page(cl["map"], False)
+            elif k in ("up", "f"):
+                cl["i"] = (cl["i"] - 1) % len(chk)
+            elif k in ("down", "x"):
+                cl["i"] = (cl["i"] + 1) % len(chk)
+            elif k in ("enter", "space"):
+                fid, m = chk[cl["i"]][0], cl["map"]
+                self.cl = {"ui": "edit", "i": CL_IDS.index(fid) + 1, "top": 0, "wait": True, "t": 0.0,
+                           "log": [], "ign": set(), "map": m, "was": {a: list(v) for a, v in m.items()},
+                           "new": set(), "skip": set(), "acc": {}, "hold": None, "last": None,
+                           "msg": "", "msg_t": 0.0, "back": True, "ci": cl["i"]}
+            elif k in ("right", "c"):
+                fid, m = chk[cl["i"]][0], cl["map"]
+                if fid in m:                        # listed and learned: it runs the other way
+                    m[fid][3] ^= 1
+                    self.cl_save()
+                    self.cl_page(m, i=cl["i"], say=True)
+            return
         n = len(CL_FUNCS) + 1                       # edit: row 0: the built-in map / forget
         if cl["wait"]:
+            if back and cl.get("back"):
+                self.cl_page(cl["map"], i=cl["ci"], say=True)
+                return
             if back or k in ("enter", "space"):
                 cl["wait"] = False
             return
@@ -14928,7 +15305,8 @@ class App:
         ui = cl["ui"]
         dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
         dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
-        lcd(4, 3, {"setup": "SET UP CONTROLLER", "test": "TEST CONTROLLER", "edit": "EDIT MAPPING"}[ui], DECK_COL[0], 17)
+        lcd(4, 3, {"setup": "SET UP CONTROLLER", "test": "TEST CONTROLLER", "edit": "EDIT MAPPING",
+                   "check": "CHECK CONTROLLER"}[ui], DECK_COL[0], 17)
         name = c.cname if c.fd >= 0 else "unplugged"
         lcd(W - 3 - min(len(name), 14) * 6, 3, name, DIM, 14)
         y = H - 24
@@ -14943,6 +15321,22 @@ class App:
             dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
             lcd(4, y + 2, "Nothing acts on this page", TXT, 52)
             lcd(4, y + 13, "esc back", DIM, 52)
+            return
+        if ui == "check":
+            chk, n, rows = cl["chk"], len(cl["chk"]), 8
+            cur = cl["i"]
+            top = max(0, min(cur - rows // 2, n - rows))
+            for r in range(rows):
+                i, yy = top + r, 16 + r * 16
+                if i >= n:
+                    break
+                sel = i == cur
+                if sel:
+                    dr.rectangle((0, yy, W - 1, yy + 15), fill=SEL_BG)
+                lcd(4, yy + 3, chk[i][1][:52], SEL_TXT if sel else SUB_TXT, 52)
+            dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+            lcd(4, y + 2, "enter set it  c flip  esc done", TXT, 52)
+            lcd(4, y + 13, f"{n} to look at", DIM, 52)
             return
         edit = ui == "edit"
         n, rows = len(CL_FUNCS) + edit, 8
@@ -15476,6 +15870,8 @@ class App:
                 self.cfg["ctl_sound"] = v
                 self.cfg_dirty = time.monotonic()
                 self.ctl.sound_set(v)   # 0.8.83 ux: row value shows state; no toast
+            elif m == "CDJ deck":                    # 0.8.115
+                self.cdjs.set_deck(1 - self.cdjs.deck())
             elif m in ("Set up controller", "Test controller", "Edit mapping"):
                 self.cl_open({"Set up controller": "setup", "Test controller": "test", "Edit mapping": "edit"}[m])
             elif m in FXB_ITEMS:
@@ -17681,6 +18077,8 @@ class App:
             return FX_NAMES[self.fx_buttons[FXB_ITEMS.index(m)]]
         if m == "Controller sound":
             return CL_SOUND_LABELS[self.ctl.sound()]
+        if m == "CDJ deck":
+            return "Deck " + "AB"[self.cdjs.deck()]
         if m == "Controller device":
             return _cfg_str(self.cfg, "ctl_card", "") or "Auto"
         if m in ("Set up controller", "Test controller", "Edit mapping"):
@@ -22048,6 +22446,7 @@ class App:
                     lt = ltn
                     ltc = lpc()
                 self.ctl.tick(time.monotonic())
+                self.cdjs.tick(time.monotonic())
                 if lp is not None:
                     ltn = lpc()
                     lp.add(LP_INPUT, (ltn - ltc) * 1000.0)
@@ -22174,6 +22573,7 @@ class App:
                 self.bt_unpin()
             if self.spk is not None:
                 self.spk.close()
+            self.cdjs.close()
             self.ctl.close()
             self.eng.close()
             self.keys.close()

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Build bin/zjchip (aarch64 Pi) or bin/zjchip.exe (Windows, PC tests) with zig.
+
+    python tools/build_zjchip.py --zig ZIG [--target pi|win] [-j N]
+
+Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zlib}
+(see src/zjchip/README.md). Objects are cached in build/zjchip-<target>/ and rebuilt when the source is newer.
+"""
+import glob
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ZJ = os.path.join(ROOT, "src", "zjchip")
+TP = os.path.join(ZJ, "third_party")
+VGM, SID, ZLIB = (os.path.join(TP, n) for n in ("libvgm", "libsidplayfp", "zlib"))
+TARGETS = {
+    "pi": (["-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53"], os.path.join("bin", "zjchip")),
+    "win": (["-target", "x86_64-windows-gnu"], os.path.join("bin", "zjchip.exe")),
+}
+ZLIB_C = "adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil"
+
+
+def sources(target):
+    win = target == "win"
+    c = [os.path.join(ZLIB, n + ".c") for n in ZLIB_C.split()]
+    skip = ("scsplfo.c", "adlibemu_opl_inc.c")            # #included by other cores
+    c += sorted(f for f in glob.glob(os.path.join(VGM, "emu", "*.c")) + glob.glob(os.path.join(VGM, "emu", "cores", "*.c"))
+                if os.path.basename(f) not in skip)
+    c += sorted(glob.glob(os.path.join(VGM, "player", "*.c")))
+    c += sorted(glob.glob(os.path.join(SID, "src", "libs", "*", "*.c")))   # emu8950 (SFX Sound Expander OPL)
+    os_kind = "Win" if win else "POSIX"
+    c += [os.path.join(VGM, "utils", n) for n in
+          ("DataLoader.c", "FileLoader.c", "MemoryLoader.c", f"OSMutex_{os_kind}.c", f"OSSignal_{os_kind}.c",
+           f"OSThread_{os_kind}.c", "StrUtils-CPConv_Win.c" if win else "StrUtils-CPConv_IConv.c")]
+    cpp = sorted(glob.glob(os.path.join(VGM, "player", "*.cpp")))
+    cpp += sorted(glob.glob(os.path.join(VGM, "emu", "cores", "*.cpp")) +       # ymfm (YM2414 OPZ)
+                  glob.glob(os.path.join(VGM, "emu", "cores", "ymfm", "*.cpp")))
+    for dp, _, fs in os.walk(os.path.join(SID, "src")):
+        if "residfp-builder" in dp:
+            continue
+        cpp += [os.path.join(dp, f) for f in sorted(fs) if f.endswith(".cpp")]
+    cpp.append(os.path.join(ZJ, "zjchip.cpp"))
+    return c, cpp
+
+
+def main():
+    zig = sys.argv[sys.argv.index("--zig") + 1] if "--zig" in sys.argv else os.environ.get("ZIG", "zig")
+    target = sys.argv[sys.argv.index("--target") + 1] if "--target" in sys.argv else "pi"
+    jobs = int(sys.argv[sys.argv.index("-j") + 1]) if "-j" in sys.argv else os.cpu_count() or 4
+    tflags, out = TARGETS[target]
+    obj_dir = os.path.join(ROOT, "build", f"zjchip-{target}")
+    os.makedirs(obj_dir, exist_ok=True)
+    inc = ["-I", VGM, "-I", os.path.join(VGM, "emu"), "-I", ZLIB, "-I", os.path.join(SID, "src"),
+           "-I", os.path.join(SID, "src", "builders", "sidlite-builder", "sidlite")]
+    common = [*tflags, "-O2", "-w", "-DNDEBUG", "-DHAVE_CONFIG_H", "-DHAVE_ZLIB", "-DVGM_LITTLE_ENDIAN", "-DHAVE_STDINT_H", *inc]
+    if target == "win":
+        common += ["-D_WIN32_WINNT=0x0601"]
+    else:
+        common += ["-D_GNU_SOURCE", "-fno-plt"]
+    c, cpp = sources(target)
+
+    def compile_one(src, lang):
+        rel = os.path.relpath(src, ROOT).replace(os.sep, "_").replace(":", "")
+        obj = os.path.join(obj_dir, rel + ".o")
+        if os.path.exists(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
+            return obj, None
+        cmd = [zig, "cc" if lang == "c" else "c++", *common, "-std=gnu11" if lang == "c" else "-std=gnu++17",
+               "-c", src, "-o", obj]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return obj, (r.stderr if r.returncode else None)
+
+    with ThreadPoolExecutor(jobs) as ex:
+        res = list(ex.map(lambda a: compile_one(*a), [(s, "c") for s in c] + [(s, "cpp") for s in cpp]))
+    errs = [e for _, e in res if e]
+    if errs:
+        sys.stderr.write("\n".join(errs[:5]))
+        sys.exit(f"zjchip: {len(errs)} file(s) failed")
+    link = [zig, "c++", *tflags, "-O2", "-o", os.path.join(ROOT, out), *[o for o, _ in res]]
+    link += ["-s"] if target == "pi" else []
+    r = subprocess.run(link, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("zjchip link failed:\n" + r.stderr[:4000])
+    print(f"zjchip: built {out} ({os.path.getsize(os.path.join(ROOT, out))} B, {len(res)} objects)")
+
+
+if __name__ == "__main__":
+    main()

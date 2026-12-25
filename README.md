@@ -20,7 +20,7 @@ A two-deck DJ app for the M5Stack Cardputer Zero.
 | **Tempo** | Pitch step of 0.02, 0.05 or 0.1 % per tap; tempo range in the menu |
 | **Headphones** | Headphones can be used via the 3.5mm line out jack, USB/C to 3.5mm sound device or Bluetooth headphones. |
 | **Outputs** | Master to a Bluetooth speaker, the built-in speaker or the jack; optional HDMI view |
-| **Music** | mp3, flac, wav and m4a from the card, a USB drive or a NAS share (drives and shares are only read) |
+| **Music** | mp3, flac, wav and m4a, plus chip music (VGM, VGZ, C64 SID) from the card, a USB drive or a NAS share (drives and shares are only read) |
 | **Rekordbox** | Cue points are read from Rekordbox USB drives |
 | **Recording** | The mix to WAV, or screen and mix to MP4 |
 | **Keys** | Mixer keys can be remapped; a USB or Bluetooth keyboard works too |
@@ -325,3 +325,7 @@ Plain Python plus [Zig](https://ziglang.org) for the seven aarch64 binaries (`li
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
+
+The chip-music decoder `zjchip` (VGM/VGZ/SID) is a separate program under the GNU GPL v2,
+built from libvgm, libsidplayfp and zlib; see [src/zjchip/README.md](src/zjchip/README.md). The
+package installs its licences in `/usr/lib/cz-dj/zjchip-licences/`.

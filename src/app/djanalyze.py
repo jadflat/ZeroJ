@@ -14,7 +14,26 @@ HOP = 441                    # analysis frames per second = 100
 WIN = 1024
 BLOCK = 256                  # beat_score: frames per block
 CACHE = os.path.expanduser("~/.cache/czdj")
-EXTS = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".alac", ".mp4")
+EXTS = (".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma", ".alac", ".mp4",
+        ".vgm", ".vgz", ".sid")
+# 0.8.116: chip music (VGM/VGZ through libvgm, C64 SID through libsidplayfp) is played by zjchip, a separate
+# GPL program beside this file: it renders s16le stereo 44.1 kHz, which goes through the same ffmpeg chain
+CHIP = {".vgm": "vgm", ".vgz": "vgm", ".sid": "sid"}
+
+
+def chip_type(path):
+    return CHIP.get(os.path.splitext(path)[1].lower())
+
+
+def zjchip_bin():
+    """CZDJ_ZJCHIP_BIN, else zjchip beside this file (the package), else the repo's bin/ (PC tests)"""
+    exe = "zjchip.exe" if os.name == "nt" else "zjchip"
+    here = os.path.dirname(os.path.abspath(__file__))
+    for c in (os.environ.get("CZDJ_ZJCHIP_BIN"), os.path.join(here, exe),
+              os.path.join(here, "..", "..", "bin", exe)):
+        if c and os.path.isfile(c):
+            return c
+    return exe
 BPM_LO, BPM_HI = 85.0, 175.0
 # VERSION: bump when the analysis changes: older caches are redone on load
 # 3: decoded 3 dB down (MP3s decode up to +1.8 dBFS: s16 clipped 27 of 29 tracks), with TPDF dither (soxr if
@@ -74,6 +93,13 @@ def paths(path, cache=CACHE):
 
 def probe(path):
     """duration (s), title, artist from the file's tags"""
+    if chip_type(path):
+        try:
+            r = subprocess.run([zjchip_bin(), "info", path], capture_output=True, text=True, timeout=20)
+            f = json.loads(r.stdout)
+            return float(f.get("duration") or 0), f.get("title", ""), f.get("artist", "")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 0.0, "", ""
     try:
         r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags=title,artist",
                             "-of", "json", path], capture_output=True, text=True, timeout=20)
@@ -301,14 +327,24 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
             except OSError:
                 pass
     log = tempfile.TemporaryFile("w+b")        # ffmpeg's log (a file: a full pipe would stall the decode)
-    p = subprocess.Popen(["ffmpeg", "-v", "info", "-nostats", "-hide_banner", "-nostdin" if stream is None else "-y",
-                          "-i", path if stream is None else "pipe:0", "-map", "0:a:0",
+    ct = chip_type(path)
+    chip = None
+    if ct:                                     # zjchip renders, ffmpeg levels/measures it as for any track
+        chip = subprocess.Popen([zjchip_bin(), "pcm", "-" if stream else path, "--type", ct],
+                                stdin=subprocess.PIPE if stream else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=log)
+    src = ["-f", "s16le", "-ar", str(SR), "-ac", "2", "-i", "pipe:0"] if chip else \
+        ["-i", path if stream is None else "pipe:0"]
+    p = subprocess.Popen(["ffmpeg", "-v", "info", "-nostats", "-hide_banner", "-nostdin" if stream is None and
+                          not chip else "-y", *src, "-map", "0:a:0",
                           "-af", f"aformat=channel_layouts=stereo,volume={HEADROOM:.6f},ebur128=framelog=quiet,"
                           f"aresample=osr={SR}:osf=s16:resampler=soxr:dither_method=triangular",
                           "-f", "s16le", "-ac", "2", "-ar", str(SR), "-"], stdout=subprocess.PIPE, stderr=log,
-                         stdin=None if stream is None else subprocess.PIPE)
+                         stdin=chip.stdout if chip else None if stream is None else subprocess.PIPE)
+    if chip:
+        chip.stdout.close()                    # ffmpeg holds it now: zjchip sees a closed pipe if ffmpeg stops
     if stream:
-        stream.start(p.stdin)
+        stream.start(chip.stdin if chip else p.stdin)
     feat = Features()
     total = 0
     sq = 0.0
@@ -352,6 +388,8 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
                 print("U %d" % total, flush=True)       # let the playing deck read further as it arrives
                 last_report = total
     p.wait()
+    if chip and chip.wait() and total:         # zjchip failed part way: not a final cache
+        p.returncode = p.returncode or chip.returncode
     if stream and not stream.finish():                 # a broken stream must not become a final cache
         if not inplace:
             try:
@@ -375,7 +413,14 @@ def analyse(path, cache=CACHE, progress=None, stream=None):
     txt = log.read().decode("utf-8", "replace")     # a file name that is not UTF-8 is in the log
     lufs = lufs_of(txt)
     log.close()
-    if stream:                                         # no ffprobe on a stream: the tags from ffmpeg's log
+    zi = re.search(r"^ZJINFO (\{.*\})\r?$", txt, re.M) if chip and stream else None
+    if zi:                                             # a chip stream: zjchip's tags (no ffmpeg tags on raw PCM)
+        try:
+            j = json.loads(zi.group(1))
+            title, artist, dur = j.get("title", ""), j.get("artist", ""), float(j.get("duration") or 0)
+        except ValueError:
+            pass
+    elif stream:                                       # no ffprobe on a stream: the tags from ffmpeg's log
         for k in ("title", "artist"):
             m = re.search(rf"^\s+{k}\s+: (.*)$", txt, re.M | re.I)
             if m and k == "title":

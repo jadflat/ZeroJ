@@ -35,7 +35,12 @@ FILES = ([(f"{LIB_DIR}/{n}", f"app/{n}", 0o644) for n in APP_FILES] +
           ("usr/share/APPLaunch/applications/cz-dj.desktop", "files/cz-dj.desktop", 0o644),
           ("usr/share/APPLaunch/share/images/cz-dj.png", "files/cz-dj.png", 0o644),
           (f"{LIB_DIR}/copyright", "files/copyright", 0o644),
-          (f"{LIB_DIR}/README.md", "files/README.md", 0o644)])
+          (f"{LIB_DIR}/README.md", "files/README.md", 0o644)] +
+         # 0.8.116: zjchip, the separate GPL chip-music decoder (VGM/VGZ/SID), and its licences
+         [(f"{LIB_DIR}/zjchip", "bin/zjchip", 0o755),
+          (f"{LIB_DIR}/zjchip-licences/README.md", "zjchip/README.md", 0o644),
+          (f"{LIB_DIR}/zjchip-licences/libsidplayfp-COPYING", "zjchip/third_party/libsidplayfp/COPYING", 0o644),
+          (f"{LIB_DIR}/zjchip-licences/zlib-LICENSE", "zjchip/third_party/zlib/LICENSE", 0o644)])
 # the store accepts only /usr/bin/cz-dj, /usr/lib/cz-dj, the desktop entry and the APPLaunch icon
 ALLOWED = (r"usr/bin/cz[-_.]?dj[^/]*", r"usr/(share|lib)/cz[-_.]?dj[^/]*/.+", r"usr/share/APPLaunch/.+")
 
@@ -128,6 +133,8 @@ def build_libs(zig):
         subprocess.run([zig, "cc", "-target", "aarch64-linux-gnu.2.36", "-mcpu=cortex_a53", "-O2", *shared,
                         "-s", "-std=gnu99", "-o", os.path.join(out, name), os.path.join(SRC, "native", c),
                         *([] if flags is None else ["-lm"])], check=True)
+    subprocess.run([sys.executable, os.path.join(HERE, "tools", "build_zjchip.py"), "--zig", zig, "--target", "pi"],
+                   check=True)
 
 
 def main():

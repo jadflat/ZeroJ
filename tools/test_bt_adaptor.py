@@ -600,7 +600,7 @@ def setup_learns_a_mixtrack_go():
     f.cl_key("c"), f.cl_key("c"), f.cl_key("c")
     assert asked(f) == "mst"
     sweep(0xBF, 0x0A, (90, 50, 0))
-    assert f.cl["ui"] == "test" and f.cfg["ctl_prof"]["Go"]["mst"] == [0xBF, 0x0A, "a", 1]
+    assert f.cl["ui"] == "check" and f.cfg["ctl_prof"]["Go"]["mst"] == [0xBF, 0x0A, "a", 1]
 
 
 @test
@@ -979,6 +979,29 @@ def mixtrack_go_mode_and_button_lights():
 
 
 @test
+def play_light_flashes_on_a_ready_deck():
+    app, c, sent = go_ctl()
+    c.lmap, c.lled = {}, {(0x90, 0x0B): (0x90, 0x00), (0x91, 0x0B): (0x91, 0x00)}
+    real = Z.time.monotonic
+
+    def seen():
+        """deck A's PLAY messages over 2 s of 15 updates a second"""
+        sent.clear()
+        try:
+            for i in range(30):
+                Z.time.monotonic = lambda: 100.0 + i / 15
+                c.lights()
+        finally:
+            Z.time.monotonic = real
+        return [b[2] for b in sent if b[:2] == (0x90, 0x00)]
+    assert seen() == [127, 0, 127, 0, 127]                  # ready: flashes
+    app.decks[0].playing = True
+    assert seen() == []                                     # playing: stays on
+    app.decks[0].playing = app.decks[0].loaded = False
+    assert seen() == [0]                                    # empty: off
+
+
+@test
 def shift_browse_closes_the_library():
     app, c, _ = go_ctl()
     app.mode, app.rec_view, app.net_path, app.rb, app.entries, app.cfg_dirty = "lib", False, None, None, [], 0.0
@@ -1163,6 +1186,402 @@ def controller_card_can_be_chosen():
         assert Z.ctl_card((), "") == (1, "Bar")             # a Mixtrack Go is known without a learned map
     finally:
         Z.ctl_cards, Z.card_usb = old, usb
+
+
+def _sh_prof(extra=None):
+    p = {"play0": [0x90, 0x0B, "n", 0], "shift0": [0x90, 0x3F, "n", 0],
+         "shift1": [0x91, 0x3F, "n", 0], "touch0": [0x90, 0x35, "n", 0],
+         "hc10": [0x90, 0x10, "n", 0], "hc20": [0x90, 0x11, "n", 0],
+         "loop0": [0x90, 0x12, "n", 0], "jog0": [0xB0, 0x06, "r2", 0]}
+    p.update(extra or {})
+    return p
+
+
+@test
+def chc_pad_clears_the_hot_cue():
+    app, c, _ = go_ctl()
+    c.go, c.ddj = False, False
+    calls = []
+    app.hot_cue = lambda d, j, clear=False: calls.append((j, clear))
+    c.lprof = {"chc10": [0x90, 0x30, "n", 0]}
+    c.lmap = {Z.cl_key(0x90, 0x30): "chc10"}
+    for held in (False, True):
+        calls.clear()
+        c.shift = [held, False]
+        c.learned(0.0, 0x90, 0x30, 127)
+        assert calls == [(0, True)], (held, calls)
+
+
+@test
+def setup_shift_pads_work_already():
+    assert Z.cl_sect("chc10") == "sh0" and Z.cl_ask("chc10") == "hold SHIFT and press it"
+    assert Z.cl_sect("jtop0") == "jog0" and "touch the top" in Z.cl_ask("jtop0")
+    f, send, wait = wizard(_sh_prof(), go=False)
+    f.cl["i"] = Z.CL_IDS.index("chc10")
+    send((0x90, 0x3F, 127))
+    assert f.cl["held"]["shift0"] is True
+    send((0x90, 0x10, 127))
+    assert asked(f) == "play1" and f.cl["msg"] == "SHIFT + pads work already", (asked(f), f.cl["msg"])
+    assert f.cl["msg_t"] >= f.clock + 3.9
+    f, send, wait = wizard(_sh_prof(), go=False)
+    f.cl["i"] = Z.CL_IDS.index("chc10")
+    send((0x90, 0x10, 127))
+    assert asked(f) == "chc10" and f.cl["msg"] == "hold SHIFT as well", f.cl["msg"]
+    f, send, wait = wizard(_sh_prof(), go=False)
+    f.cl["i"] = Z.CL_IDS.index("chc10")
+    send((0x91, 0x3F, 127))
+    send((0x90, 0x10, 127))
+    assert asked(f) == "play1" and f.cl["msg"] == "SHIFT + pads work already"
+
+
+@test
+def setup_jog_top_turn():
+    prof = _sh_prof()
+    f, send, wait = wizard(prof, go=False)
+    f.cl["i"] = Z.CL_IDS.index("jtop0")
+    send((0xB0, 0x06, 65))
+    assert asked(f) == "jtop0" and f.cl["msg"] == "touch the top as you turn it"
+    send((0x90, 0x35, 127))
+    assert f.cl["held"]["touch0"] is True
+    send((0xB0, 0x06, 65))
+    assert asked(f) == "vol0" and f.cl["msg"] == "the same as JOG turn: fine", (asked(f), f.cl["msg"])
+    p = {k: v for k, v in prof.items() if k != "touch0"}
+    f, send, wait = wizard(p, go=False)
+    f.cl["i"] = Z.CL_IDS.index("jtop0")
+    send((0xB0, 0x06, 65))
+    assert asked(f) == "vol0" and f.cl["msg"] == "the same as JOG turn: fine"
+    f, send, wait = wizard(p, go=False)
+    f.cl["i"] = Z.CL_IDS.index("jtop0")
+    send((0xB0, 0x23, 1), (0xB0, 0x23, 1), (0xB0, 0x23, 2))
+    assert f.cl["map"]["jtop0"][:2] == [0xB0, 0x23] and asked(f) == "vol0"
+
+
+@test
+def setup_records_shift_while_paused():
+    f, send, wait = wizard(_sh_prof(), go=False)
+    f.cl["t"] = f.clock + 10.0
+    send((0x90, 0x3F, 127))
+    assert f.cl["held"].get("shift0") is True
+    send((0x90, 0x3F, 0))
+    assert f.cl["held"].get("shift0") is False
+
+
+@test
+def ddj_sb2_saved_map_passes_its_own_messages():
+    app, c, _ = go_ctl()
+    c.go, c.ddj = False, True
+    got = []
+    c.ddj_handle = lambda now, st, d1, d2: got.append((st, d1, d2))
+    c.lprof = {"vol1": [0xB1, 0x13, "a", 0]}
+    c.lmap = {Z.cl_key(0xB1, 0x13): "vol1"}
+    c.learned(0.0, 0x97, 0x08, 127)
+    c.learned(0.0, 0xB0, 0x23, 65)
+    c.learned(0.0, 0xB0, 0x13, 64)
+    c.learned(0.0, 0xB0, 0x33, 64)
+    assert got == [(0x97, 0x08, 127), (0xB0, 0x23, 65)], got
+
+
+@test
+def mixtrack_go_setup_never_asks_for_extras():
+    f, send, wait = wizard(None, go=True)
+    seen = []
+    while f.cl is not None and f.cl["ui"] == "setup":
+        seen.append(asked(f))
+        f.cl_key("c")
+    assert seen and "play0" in seen and "vol0" in seen
+    assert not (set(seen) & Z.CL_EXTRA), set(seen) & Z.CL_EXTRA
+    assert all(fid[:-1] not in ("jtop", "jback", "jfwd") and not fid.startswith("chc") for fid in seen)
+
+
+@test
+def cl_check_finds_missing_and_odd_controls():
+    assert Z.cl_check(Z._go_prof()) == []
+    m = Z._go_prof()
+    del m["xf"]
+    assert Z.cl_check(m) == [("xf", "CROSSFADER: not set")]
+    m = Z._go_prof()
+    del m["sync1"]
+    assert Z.cl_check(m) == [("sync1", "B SYNC: not set, A has it")]
+    m = Z._go_prof()
+    del m["vol1"]
+    assert Z.cl_check(m) == [("vol1", "B VOLUME: not set")]
+    m = Z._go_prof()
+    m["tempo1"] = list(m["tempo1"])
+    m["tempo1"][3] ^= 1
+    assert Z.cl_check(m) == [("tempo1", "B TEMPO: runs the other way to A")]
+    m = Z._go_prof()
+    del m["play0"], m["lda"], m["ldb"]
+    chk = Z.cl_check(m)
+    assert [f for f, _ in chk] == ["play0", "lda", "ldb"] and len({f for f, _ in chk}) == 3
+    assert all(len(t) <= 40 for _, t in chk)
+
+
+@test
+def wizard_check_round_trip():
+    prof = Z._go_prof()
+    del prof["brp"], prof["lda"]
+    f, send, wait = wizard(prof)
+    send((0x90, 0x33, 127))                                      # a change so setup saves
+    f.cl_key("esc")
+    assert f.cl["ui"] == "check" and [x[0] for x in f.cl["chk"]] == ["brp", "lda"], f.cl
+    f.cl_key("enter")
+    assert f.cl["ui"] == "edit" and f.cl["wait"] and f.cl["back"], f.cl
+    assert Z.CL_IDS[f.cl["i"] - 1] == "brp"
+    send((0x96, 0x41, 127))
+    assert f.cl["ui"] == "check" and [x[0] for x in f.cl["chk"]] == ["lda"], f.cl
+    f.cl_key("enter")
+    send((0x96, 0x46, 127))
+    assert f.cl["ui"] == "test" and "Controller: all set" in f.said, (f.cl, f.said)
+
+
+@test
+def check_esc_goes_to_the_test_page():
+    prof = Z._go_prof()
+    del prof["brp"]
+    f, send, wait = wizard(prof)
+    send((0x90, 0x33, 127))
+    f.cl_key("esc")
+    assert f.cl["ui"] == "check", f.cl
+    f.cl_key("esc")
+    assert f.cl["ui"] == "test", f.cl
+
+
+@test
+def check_escape_from_learning_returns_to_check():
+    prof = Z._go_prof()
+    del prof["brp"]
+    f, send, wait = wizard(prof)
+    send((0x90, 0x33, 127))
+    f.cl_key("esc")
+    f.cl_key("enter")
+    assert f.cl["ui"] == "edit" and f.cl["wait"], f.cl
+    f.cl_key("esc")
+    assert f.cl["ui"] == "check" and [x[0] for x in f.cl["chk"]] == ["brp"], f.cl
+
+
+@test
+def check_flip_saves_and_moves_on():
+    prof = Z._go_prof()
+    for fid in ("jog1", "tempo1"):
+        prof[fid] = list(prof[fid])
+        prof[fid][3] ^= 1
+    f, send, wait = wizard(prof)
+    send((0x90, 0x33, 127))
+    f.cl_key("esc")
+    assert f.cl["ui"] == "check" and [x[0] for x in f.cl["chk"]] == ["jog1", "tempo1"], f.cl["chk"]
+    f.cl_key("c")
+    assert f.cfg["ctl_prof"]["Go"]["jog1"][3] == Z._go_prof()["jog1"][3]
+    assert [x[0] for x in f.cl["chk"]] == ["tempo1"], f.cl["chk"]
+    f.cl_key("right")
+    assert f.cfg["ctl_prof"]["Go"]["tempo1"][3] == Z._go_prof()["tempo1"][3]
+    assert f.cl["ui"] == "test" and "Controller: all set" in f.said, (f.cl, f.said)
+
+
+@test
+def check_page_c_on_a_missing_control_does_nothing():
+    prof = Z._go_prof()
+    del prof["vol1"]
+    f, send, wait = wizard(prof)
+    send((0x90, 0x33, 127))
+    f.cl_key("esc")
+    assert [x[0] for x in f.cl["chk"]] == ["vol1"]
+    f.cl_key("c")
+    assert f.cl["ui"] == "check" and "vol1" not in f.cl["map"]
+
+
+@test
+def check_of_a_controller_for_one_deck():
+    m = {k: v for k, v in Z._go_prof().items() if k[-1] != "1"}
+    assert Z.cl_check(m) == [], Z.cl_check(m)
+
+
+@test
+def setup_again_learns_shift_again():
+    f, send, wait = wizard(Z._go_prof())
+    f.cl["i"] = Z.CL_IDS.index("shift0")
+    send((0x90, 0x20, 127))
+    wait(0.7)
+    assert "shift0" in f.cl["new"] and asked(f) == "pfl0", (asked(f), f.cl["msg"])
+
+
+CDJ_CARDS = """ 0 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones
+                      bcm2835 Headphones
+ 2 [Go             ]: USB-Audio - Mixtrack Go
+                      Numark Mixtrack Go at usb-1.2, full speed
+ 3 [CDJ350         ]: USB-Audio - CDJ-350
+                      Pioneer Corp. CDJ-350 at usb-1.3, full speed
+ 4 [CDJ350_1       ]: USB-Audio - CDJ-350
+                      Pioneer Corp. CDJ-350 at usb-1.4, full speed
+"""
+
+
+def cdj(di=0):
+    app, _, _ = go_ctl()
+    app.mode, app.cl, app.quant, app.range_i, app.cfg_dirty, app.log = "mix", None, True, 0, 0.0, []
+    app.prefetch = lambda *a: None
+    for i, d in enumerate(app.decks):
+        d.idx, d.path, d.pos, d.tempo, d.nudge, d.nudge_sign, d.loop_beats = i, "x.mp3", 0.0, 0.0, 0.0, 0, 4
+        d.n, d.jump, d.end = 1e9, None, False
+        d.beatlen = lambda: 1000.0
+        d.floor_beat = lambda p: p // 1000 * 1000.0
+    for k in ("play", "cue_down", "cue_up", "track_start", "do_sync"):
+        setattr(app, k, lambda d, k=k: app.log.append((k, d.name)))
+    app.seek = lambda d, b: app.log.append(("seek", d.name, b))
+    app.wind = lambda d, n: app.log.append(("wind", d.name, n))
+    app.loop_size = lambda d, s: app.log.append(("size", d.name, s))
+    app.set_tempo = lambda d, v: setattr(d, "tempo", v)
+    app.adj_text = lambda *a: ""
+    app.phase_jump = lambda d, t: t
+
+    def toggle(d):
+        d.loop = None if d.loop else (d.pos, d.pos + 4000.0)
+    app.loop_toggle = toggle
+    c = Z.Cdj(app, (3, "CDJ350"), di, -1)
+    c.pop = lambda *a, **k: None
+    return app, c
+
+
+@test
+def cdj_cards_are_found_by_name_and_left_out_of_the_controllers():
+    import builtins
+    import io
+    old = builtins.open, Z.os.path.exists, Z.card_usb
+    builtins.open = lambda p, *a, **k: io.StringIO(CDJ_CARDS) if p == "/proc/asound/cards" else old[0](p, *a, **k)
+    Z.os.path.exists = lambda p: p != "/dev/snd/midiC0D0"
+    Z.card_usb = lambda n: ""
+    try:
+        cards, one = Z.cdj_cards(), (Z.ctl_card(), Z.ctl_card((), "CDJ350"))
+    finally:
+        builtins.open, Z.os.path.exists, Z.card_usb = old
+    assert cards == [(3, "CDJ350"), (4, "CDJ350_1")], cards
+    assert one == ((2, "Go"), (2, "Go")), one
+
+
+@test
+def cdj_buttons_play_their_own_deck():
+    for di, name, ch in ((0, "A", 0), (1, "B", 5)):         # any MIDI channel
+        app, c = cdj(di)
+        for n in (0x00, 0x01, 0x05, 0x04, 0x26):
+            c.handle(0.0, 0x90 | ch, n, 127)
+            c.handle(0.0, 0x80 | ch, n, 0)
+        assert app.log == [("play", name), ("cue_down", name), ("cue_up", name), ("track_start", name),
+                           ("seek", name, 16), ("do_sync", name)], app.log
+    app, c = cdj()
+    c.handle(0.0, 0x90, 0x00, 127)
+    c.handle(0.0, 0x90, 0x00, 0)                            # let go as a note on with 0
+    assert app.log == [("play", "A")]
+    app.cl = {}
+    c.handle(0.0, 0x90, 0x00, 127)
+    assert len(app.log) == 1                                # the setup pages: nothing acts
+
+
+@test
+def cdj_tempo_middle_ends_and_pick_up():
+    app, c = cdj()
+    d = app.decks[0]
+    d.tempo = 5.0
+    c.handle(0.0, 0xB0, 0x1D, 0x40)
+    assert d.tempo == 5.0                                   # not taken hold of yet: no jump
+    c.handle(0.0, 0xB0, 0x1D, 0x7F)                         # passed it
+    assert abs(d.tempo - 8.0) < 1e-6, d.tempo
+    c.handle(0.0, 0xB0, 0x1D, 0x40)
+    assert d.tempo == 0.0, d.tempo
+    c.handle(0.0, 0xB0, 0x1D, 0x00)
+    assert abs(d.tempo + 8.0) < 1e-6, d.tempo
+
+
+@test
+def cdj_jog_bends_and_search_winds():
+    app, c = cdj(1)
+    d = app.decks[1]
+    old = Z.os.read
+
+    def none(*a):
+        raise BlockingIOError
+    Z.os.read = none
+    try:
+        d.playing = True
+        c.handle(1.0, 0xB0, 0x30, 0x50)
+        assert abs(d.nudge - 0.16) < 1e-6
+        c.handle(1.0, 0xB0, 0x10, 0x30)
+        assert abs(d.nudge + 0.16) < 1e-6
+        c.handle(1.0, 0xB0, 0x30, 0x40)                     # still
+        c.tick(1.0)
+        assert d.nudge == 0.0
+        c.handle(1.0, 0x90, 0x03, 127)
+        c.tick(1.1)
+        assert app.log and app.log[0][:2] == ("wind", "B") and app.log[0][2] < 0, app.log
+        c.handle(1.2, 0x90, 0x03, 0)
+        n = len(app.log)
+        c.tick(1.3)
+        assert len(app.log) == n
+    finally:
+        Z.os.read = old
+
+
+@test
+def cdj_loop_in_out_and_reloop():
+    app, c = cdj()
+    d = app.decks[0]
+    d.playing, d.pos = True, 10400.0
+    c.handle(0.0, 0x90, 0x07, 127)
+    assert d.loop is None                                   # OUT before IN
+    c.handle(0.0, 0x90, 0x06, 127)
+    d.pos = 14100.0                                         # 4.1 beats on: a 4 beat loop
+    c.handle(0.0, 0x90, 0x07, 127)
+    assert d.loop == (10000.0, 14000.0) and d.loop_beats == 4 and d.jump == 10100.0, (d.loop, d.jump)
+    c.handle(0.0, 0x90, 0x16, 127)
+    assert app.log == [("size", "A", 1)]
+    c.handle(0.0, 0x90, 0x08, 127)
+    assert d.loop is None
+    d.pos = 30000.0
+    c.handle(0.0, 0x90, 0x08, 127)
+    assert d.loop == (10000.0, 14000.0) and d.jump == 10000.0
+    d.loop, d.path = None, "y.mp3"
+    c.handle(0.0, 0x90, 0x08, 127)
+    assert d.loop is None                                   # another track: not its loop
+
+
+@test
+def cdj_select_loads_its_own_deck():
+    for di, k in ((0, "z"), (1, "c")):
+        app, c = cdj(di)
+        app.mode, app.entries, app.sel, keys = "lib", [("dir", True), ("t.mp3", False)], 0, []
+        app.lib_key = keys.append
+        c.handle(0.0, 0x90, 0x33, 127)
+        app.sel = 1
+        c.handle(0.0, 0x90, 0x33, 127)
+        c.handle(0.0, 0xB0, 0x4F, 127)
+        c.handle(0.0, 0xB0, 0x4F, 2)
+        c.handle(0.0, 0x90, 0x32, 127)
+        c.handle(0.0, 0x90, 0x2E, 127)
+        assert keys == ["enter", k, "up", "down", "down", "esc", "tab"], keys
+
+
+@test
+def two_cdjs_get_a_deck_each():
+    app, _ = cdj()
+    app.toast, app.cfg = lambda *a, **k: None, {"cdj_deck": True}
+    old = Z.cdj_cards, Z.os.open, Z.os.close, getattr(Z.os, "O_NONBLOCK", None)
+    Z.os.O_NONBLOCK, Z.os.open, Z.os.close = old[3] or 0, lambda *a: 99, lambda fd: None
+    try:
+        cs = Z.Cdjs(app)
+        Z.cdj_cards = lambda: [(3, "CDJ350"), (4, "CDJ350_1")]
+        cs.scan(0.0)
+        assert [u.di for u in cs.units] == [1, 0] and cs.fds() == [99, 99]
+        cs.set_deck(0)
+        assert [u.di for u in cs.units] == [0, 1] and app.cfg["cdj_deck"] is False
+        Z.cdj_cards = lambda: [(4, "CDJ350_1")]
+        cs.scan(1.0)
+        assert [(u.card[0], u.di) for u in cs.units] == [(4, 1)]          # the one left keeps its deck
+        Z.cdj_cards = lambda: [(3, "CDJ350"), (4, "CDJ350_1")]
+        cs.scan(2.0)
+        assert [(u.card[0], u.di) for u in cs.units] == [(4, 1), (3, 0)]
+        cs.close()
+    finally:
+        Z.cdj_cards, Z.os.open, Z.os.close = old[:3]
+        if old[3] is None:
+            del Z.os.O_NONBLOCK
 
 
 def main():

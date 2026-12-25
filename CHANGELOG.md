@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.116
+
+- Chip music: VGM, VGZ and C64 SID files play like any track, from the card, a USB drive or a NAS share. VGM plays its
+  loop twice and fades; SID takes its length from HVSC's Songlengths.md5 when it sits above the file (3 minutes
+  otherwise, and always over a NAS share). Played by `zjchip`, a separate GPL program built from libvgm and
+  libsidplayfp.
+
+## 0.8.115
+
+- Pioneer CDJ-350 over USB: plays a deck next to another controller, or two of them play one each (Controller > CDJ
+  deck). Play, cue, jog, tempo, search, loops, sync and picking tracks. Not tried on a real one yet.
+- Set up controller ends with a check page: what is missing or runs the wrong way, set right from there.
+- Set up controller asks for SHIFT + pads and the jog's top as well; a DDJ-SB2 with a saved map keeps its SHIFT pads.
+
+## 0.8.114
+
+- Controllers: the PLAY light flashes while a deck has a track ready and is not playing, as on the screen.
+
 ## 0.8.113
 
 - Set up controller: a fader moved from one end to the other has to stay there a moment, so a pause at the wrong end no

@@ -10,3 +10,4 @@ docs/verify82/
 docs/reports/
 tools/perf/out*/
 tools/fps60/baseline/
+build/
