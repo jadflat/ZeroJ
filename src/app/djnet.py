@@ -25,11 +25,21 @@ GET_PROTO = os.environ.get("CZDJ_SMB_GET", "SMB2_02")
 _LS = re.compile(r"^  (.+?)\s+([A-Z]*)\s+(\d+)\s+(\w{3} \w{3}\s+\d+ \d\d:\d\d:\d\d \d{4})$")
 
 
-def read_auth():
+def auth_path(host=None):
+    """0.8.117: an extra NAS can have its own login (czdj-nas-<host>.auth beside the main file);
+    without one the main login is used, as before"""
+    if host and _HOST.fullmatch(str(host)):
+        p = os.path.join(os.path.dirname(AUTH), "czdj-nas-" + host + ".auth")
+        if os.path.exists(p):
+            return p
+    return AUTH
+
+
+def read_auth(host=None):
     """(user, password) from the auth file"""
     u = p = ""
     try:
-        for ln in open(AUTH):
+        for ln in open(auth_path(host)):
             k, _, v = ln.rstrip("\n").partition("=")
             if k.strip() == "username":
                 u = v.strip()
@@ -40,13 +50,17 @@ def read_auth():
     return u, p
 
 
-def write_auth(user, password):
-    os.makedirs(os.path.dirname(AUTH), exist_ok=True)
-    fd = os.open(AUTH + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def write_auth(user, password, host=None):
+    """host given: that NAS's own login file (0.8.117), else the main one"""
+    path = AUTH
+    if host and _HOST.fullmatch(str(host)):
+        path = os.path.join(os.path.dirname(AUTH), "czdj-nas-" + host + ".auth")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     user, password = (str(x).replace("\r", "").replace("\n", "") for x in (user, password))   # 0.8.92: one line each
     with os.fdopen(fd, "w") as f:
         f.write(f"username = {user}\npassword = {password}\n")
-    os.replace(AUTH + ".tmp", AUTH)
+    os.replace(path + ".tmp", path)
 
 
 # 0.3.43: a copy while a deck plays must not take the radio from Bluetooth audio. A 64 KB receive buffer caps
@@ -57,8 +71,8 @@ SOCK = ["--option=socket options=TCP_NODELAY SO_RCVBUF=65536"]
 
 def _base(host):
     a = LOWPRI + ["smbclient", "-m", "SMB3", "-t", str(TIMEOUT)] + SOCK
-    u, _ = read_auth()
-    return a + (["-A", AUTH] if u else ["-N"])
+    u, _ = read_auth(host)
+    return a + (["-A", auth_path(host)] if u else ["-N"])
 
 
 class Unsafe(ValueError):
@@ -101,7 +115,7 @@ _LOCKED = set()                          # logins the NAS refused: (host, user, 
 
 
 def _login(host):
-    u, p = read_auth()
+    u, p = read_auth(host)
     return host, u, hashlib.sha1(p.encode()).hexdigest()
 
 

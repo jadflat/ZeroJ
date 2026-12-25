@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.116"
+VERSION = "0.8.117"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -6811,7 +6811,7 @@ class Jobs:
             self.bulk_total = 0
 
         def scan():
-            found = local_tracks(root)
+            found = [t for r in (root if isinstance(root, list) else [root]) for t in local_tracks(r)]
             todo = [p for p in found if needs_bulk(p)]
             with self.cv:
                 if gen != self.bulk_gen:
@@ -9026,7 +9026,7 @@ RB_PRIORITIES = ("local", "rb")
 RB_PRIORITY_LABELS = {"local": "Local", "rb": "Rekordbox"}
 # 0.8.14: one row per thing: Record mix/video live in Recording, the key pages in Keys
 MENU = ["Resume", "Recording", "Analyse all", "Mixing", "Headphones", "Controller", "Sound",
-        "Performance", "Outputs", "Bluetooth", "Display", "Network", "Keys", "Quit"]
+        "Performance", "Outputs", "Bluetooth", "Display", "Music locations", "Network", "Keys", "Quit"]
 # 0.8.2: lead synth. Notes are MIDI numbers; 16 steps per page, 32 in a tune.
 SYN_STEPS, SYN_PAGE = 64, 16
 SYN_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -9081,6 +9081,50 @@ MENU_VIS = 16
 BT_BUF_LABELS = ("Off", "85 ms", "170 ms", "340 ms")
 BT_BUF_SAMPLES = (0, 4096, 8192, 16384)
 NETMENU = ["Find NAS", "Host", "Share", "User", "Password", "Copy to card", "Copy speed", "Test connection", "Back"]
+# 0.8.117: more music locations: local folders and more NAS shares, in the library's top list
+LOC_MAX = 8
+LOC_NAME = 24
+
+
+def loc_unique(base, taken):
+    base = (str(base).strip() or "Music")[:LOC_NAME]
+    n, i = base, 2
+    while n.lower() in {t.lower() for t in taken} or n in ("NAS", "..") or n == REC_LABEL:
+        n = f"{base[:LOC_NAME - 3]} {i}"
+        i += 1
+    return n
+
+
+def loc_clean(v):
+    """0.8.117 store: cfg "locations" is a list of {kind dir: path, name} / {kind nas: host, share, mode, name}"""
+    out = []
+    if not isinstance(v, list):
+        return out
+    for x in v[:LOC_MAX]:
+        if not isinstance(x, dict) or not isinstance(x.get("name"), str):
+            continue
+        name = loc_unique(x["name"], [o["name"] for o in out])
+        if x.get("kind") == "dir" and isinstance(x.get("path"), str) and os.path.isabs(x["path"]):
+            out.append({"kind": "dir", "path": os.path.abspath(x["path"]), "name": name})
+        elif x.get("kind") == "nas":
+            n = {"kind": "nas", "name": name}
+            for k, d in NET_DEFAULT.items():
+                n[k] = x[k] if isinstance(x.get(k), str) else d
+            if isinstance(x.get("start"), str):
+                n["start"] = x["start"]
+            pc = x.get("pace")
+            if isinstance(pc, (int, float)) and not isinstance(pc, bool) and math.isfinite(pc):
+                n["pace"] = pc
+            out.append(n)
+    return out
+
+
+def nas_keep_path(net, rp):
+    """the card copy of a NAS track; an extra share keeps its copies in a folder of its own"""
+    sub = []
+    if net.get("kind") == "nas":
+        sub = [re.sub(r"[^A-Za-z0-9._ -]", "_", f"{net.get('host', '')}-{net.get('share', '')}")]
+    return os.path.join(MUSIC, NAS_KEEP, *sub, *rp.split("/"))
 # esc > HDMI output: launcher-side output mode. The choice is saved in cfg.json and applied
 # at the NEXT launch by czdj_launch.py (called by /usr/bin/cz-dj). NATIVE 1080 is the default (0.3.59).
 HDMI_MENU = (["MIRROR"] if HAS_MIRROR else []) + ["NATIVE 1080", "OFF", "Back"]
@@ -9252,6 +9296,7 @@ MENU_HELP = {
     "Outputs": "Audio outputs, HDMI output, repairs",
     "Bluetooth": "Speaker, volume, codec, buffer, adaptor",
     "Display": "Colours, waveform, pop ups, beat lights",
+    "Music locations": "Add or remove music folders and NAS shares",
     "Network": "NAS: host, user, password, share",
     "Keys": "Remap keys, key help pages",
     "Quit": "Close ZeroJ",
@@ -9573,7 +9618,8 @@ HELP = [
         ("Bluetooth", "Speaker, codec, buffer, adaptor"),
         ("Display", "Colours, waves, pop ups"),
         ("Keys", "Remap keys, the key help pages"),
-        ("Network", "NAS: find, user, password, share")]),
+        ("Network", "NAS: find, user, password, share"),
+        ("Music locations", "More folders and NAS shares")]),
     ("USB DRIVES", [
         ("Refused?", "some systems let only an"),
         ("", "administrator mount a drive"),
@@ -11384,12 +11430,20 @@ class App:
         self.fps_n, self.fps_s, self.fps_late = [0, 0], [0.0, 0.0], 0  # 0.3.75: [idle, busy] frames / seconds
         # library
         # 0.8.89 store: dir must be a string; browse and sort flags are clamped
+        self.cfg["locations"] = loc_clean(self.cfg.get("locations"))
+        ns = self.cfg.get("net_sel")
+        locs = self.cfg["locations"]
+        self.net_sel = ns if (isinstance(ns, int) and not isinstance(ns, bool) and 0 <= ns < len(locs)
+                              and locs[ns]["kind"] == "nas") else None
+        self.loc_ui, self.loc_i, self.loc_top, self.loc_ret, self.wiz = None, 0, 0, None, False
+        self.loc_dir, self.loc_dirs, self.loc_del = os.path.expanduser("~"), [], (-1, 0.0)
         self.dir = _cfg_str(self.cfg, "dir", MUSIC) or MUSIC
         self.vmap = {}                       # "From NAS": file name -> real path
         view = nas_view(self.dir)
         if view and view[1]:
             self.dir = os.path.join(view[2], view[0]) if view[0] else view[2]
-        elif not os.path.isdir(self.dir) or not os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC)):
+        elif not os.path.isdir(self.dir) or not (os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC))
+                                                 or self.loc_of(self.dir)):
             self.dir = MUSIC
         try:
             os.makedirs(MUSIC, exist_ok=True)
@@ -11475,7 +11529,13 @@ class App:
                 self.sel = i
                 self.lib_show()
             self.restore_last_tracks()
-        if not os.path.exists(CFG) and not self.has_music():     # first run: show where music comes from
+        if os.environ.get("CZDJ_WIZARD") == "1" or not os.path.exists(CFG) and not (
+                script or shot or os.environ.get("CZDJ_NULL")):
+            self.wiz = True                                  # 0.8.117: first run: music locations, then the output
+            self.set_mode("menu")
+            self.menu, self.menu_i = MENU, MENU.index("Music locations")
+            self.loc_open()
+        elif not os.path.exists(CFG) and not self.has_music():     # first run: show where music comes from
             self.set_mode("lib")
         self.bg = self.make_bg()
         # 0.8.89 store: one pop up after start when the settings file was damaged (old copy kept)
@@ -11567,7 +11627,7 @@ class App:
                 last = [p if isinstance(p, str) else None for p in lt[:2]]
         self.cfg.update(split=self.eng.split, pvol=round(MIX.pvol, 2), mvol=round(MIX.mvol, 2), quant=self.quant, trange=self.range_i, zoom=self.zoom, wpal=self.wpal, ph_pos=self.ph_pos, look=self.look, view=self.view, view2=True, col0=self.cols[0], col1=self.cols[0], dir=self.dir, lib_row=self.entries[self.sel][0] if 0 <= self.sel < len(self.entries) else None,
                         # 0.8.82 save: never overwrite a saved net_path while it is None (Recordings view)
-                        rec_view=self.rec_view, net_path=self.net_path if self.net_path is not None else _cfg_str(self.cfg, "net_path", None),
+                        rec_view=self.rec_view, net_path=self.net_path if self.net_path is not None else _cfg_str(self.cfg, "net_path", None), net_sel=self.net_sel,
                         xf=self.eng.xf,
                         rb_cue=self.rb_mode, rb_priority=self.rb_priority, bt_on=self.bt_on,
                         btbuf=self.btbuf,
@@ -12502,7 +12562,39 @@ class App:
     # -- library
     @property
     def net(self):
+        """the NAS the library browses: the main one, or an extra share (0.8.117)"""
+        if self.net_sel is not None:
+            return self.cfg["locations"][self.net_sel]
         return self.cfg["net"]
+
+    @property
+    def loc_entries(self):
+        return [(l["name"], "loc" if l["kind"] == "dir" else "nas2") for l in self.cfg["locations"]]
+
+    def loc_of(self, d):
+        """the folder location that holds d (the deepest), or None"""
+        d, best = os.path.abspath(d), None
+        for l in self.cfg["locations"]:
+            r = l.get("path")
+            if l["kind"] == "dir" and (d == r or d.startswith(r.rstrip(os.sep) + os.sep)):
+                if best is None or len(r) > len(best["path"]):
+                    best = l
+        return best
+
+    def auth_host(self):
+        """an extra share keeps its own login (falls back to the main one)"""
+        return self.net.get("host") if self.net_sel is not None else None
+
+    def net_switch(self, i):
+        """browse another NAS: None = the main one, else a location index"""
+        if i == self.net_sel:
+            return
+        self.net_sel, self.net_last, self.net_shares = i, None, []
+        self.cfg["net_sel"] = i
+        if self.net_path is not None:
+            self.net_path = None
+            self.list_dir()
+        self.cfg_dirty = self.cfg_dirty or time.monotonic()
 
     def net_ready(self):
         return bool(self.net.get("host") and self.net.get("share"))
@@ -12523,14 +12615,14 @@ class App:
             return p                                   # RAM only, or a copy made before 0.3.36 (keeps its cues)
         # 0.3.36: copies are kept for good in the library (MUSIC/From NAS/<NAS path>), never pruned,
         # and play from there without the network
-        return os.path.join(MUSIC, NAS_KEEP, *rp.split("/"))
+        return nas_keep_path(self.net, rp)
 
     def safe_last_path(self, p):
         """only reload local library/NAS-cache files; never a USB/NAS mount or user-supplied path"""
         if not isinstance(p, str) or not p or not os.path.isfile(p):
             return None
         p = os.path.realpath(p)
-        for root in (MUSIC, CACHE):
+        for root in (MUSIC, CACHE, *(l["path"] for l in self.cfg["locations"] if l["kind"] == "dir")):
             root = os.path.realpath(root)
             try:
                 if os.path.commonpath((root, p)) == root:
@@ -12759,7 +12851,8 @@ class App:
                 "entries": self.entries, "sel": self.sel, "top": self.top, "vmap": self.vmap,
                 "native_entries": self.native_entries, "net_path": self.net_path,
                 "net_list": self.net_list, "net_info": self.net_info, "sort_bpm": self.sort_bpm,
-                "dir": self.dir, "usb": self.usb, "rb_root": self.rb_root, "net": self.net}
+                "dir": self.dir, "usb": self.usb, "rb_root": self.rb_root, "net": self.net,
+                "loc_entries": self.loc_entries}
 
     def _list_work(self, gen, st):
         """the worker: the same _list_dir, on a shadow of the app; nothing of the screen is touched"""
@@ -12861,7 +12954,7 @@ class App:
             e = [("..", True)]                     # esc at the root leaves rekordbox mode
         else:
             e = [("..", True)] if not self.at_top() else [("NAS", "net"), (REC_LABEL, "rec")] + \
-                [(u[0], "usb") for u in self.usb]
+                self.loc_entries + [(u[0], "usb") for u in self.usb]
         e += [(n, True) for n in dirs]
         fl = [(n, False) for n in files]
         if self.sort_bpm:
@@ -13064,7 +13157,7 @@ class App:
             host, share = self.net["host"], self.net["share"]
             size, mt = self.net_info.get(n, (0, 0.0))
             return dict(key=("nas", host, share, rp), kind="nas", src=rp, host=host, share=share,
-                        dest=os.path.join(MUSIC, NAS_KEEP, *rp.split("/")), isdir=isdir, size=size, mtime=mt)
+                        dest=nas_keep_path(self.net, rp), isdir=isdir, size=size, mtime=mt)
         p = e.path if (e is not None and e.source != "NAS") else self.path_of(name)
         mounts = self.usb_mounts() if mounts is None else mounts
         mp = U.root_of(p, mounts)
@@ -14574,8 +14667,33 @@ class App:
                 self.toast("No audio to load", 2.0)           # 0.3.173: a video-only recording
                 return
             p = self.path_of(name)
+            if isdir == "loc":
+                if k == "enter":
+                    l = next((l for l in self.cfg["locations"] if l["name"] == name), None)
+                    if l and os.path.isdir(l["path"]):
+                        self.dir, self.sel, self.top, self._first = l["path"], 0, 0, True
+                        self.cfg_dirty = time.monotonic()
+                        self.list_dir()
+                    else:
+                        self.toast("Folder not found", 2.0, kind="refuse")
+                return
+            if isdir == "nas2":
+                if k == "enter":
+                    i = next((i for i, l in enumerate(self.cfg["locations"]) if l["name"] == name), None)
+                    if i is None:
+                        return
+                    self.net_switch(i)
+                    if self.net_ready():
+                        self.net_open(self.net.get("start", "").strip("/"), start=True)
+                    else:
+                        self.set_mode("menu")
+                        self.menu, self.menu_i = MENU, MENU.index("Music locations")
+                        self.loc_open()
+                        self.loc_i = 1 + i
+                return
             if isdir == "net":
                 if k == "enter":
+                    self.net_switch(None)
                     if self.net_ready():                # 0.3.53: opens where a track was last loaded from,
                         last = self.net_last                # else at cfg net.start (top if either fails)
                         self.net_open(self.net.get("start", "").strip("/") if last is None else last, start=True)
@@ -14677,7 +14795,11 @@ class App:
             self.toast("Local library", 1.2)
             return
         old = os.path.basename(self.dir)
-        if self.dir in self.usb_mp:                    # a drive's top: back to the library's top
+        top_loc = next((l for l in self.cfg["locations"] if l["kind"] == "dir"
+                        and os.path.abspath(l["path"]) == os.path.abspath(self.dir)), None)
+        if top_loc is not None:                        # 0.8.117: a location's top: back to the library's top
+            old, self.dir = top_loc["name"], MUSIC
+        elif self.dir in self.usb_mp:                  # a drive's top: back to the library's top
             old, self.dir = self.usb_mp[self.dir][0], MUSIC
             self.usb_scan(True)
         else:
@@ -14956,6 +15078,9 @@ class App:
     def menu_back(self, name):
         """to the menu that holds the entry `name`, with it selected"""
         self.menu_remember()
+        if getattr(self, "loc_ret", None) and name in ("Network", "Bluetooth audio"):   # 0.8.117: back to the locations page
+            self.loc_return()
+            return
         # 0.8.18: the rows of the picker lists (Master, Phones, HDMI modes) are in these menus too
         g = next((g for g in (*GROUPS.values(), AUDMENU, HDMI_MENU, BTMENU, NETMENU) if name in g), MENU)
         self.menu, self.menu_i = g, g.index(name)
@@ -15781,6 +15906,9 @@ class App:
         if self.am_ui:
             self.am_key(k)
             return
+        if getattr(self, "loc_ui", None):
+            self.loc_key(k)
+            return
         if self.geq_ui:
             self.geq_key(k)
             return
@@ -15849,7 +15977,10 @@ class App:
                 self.am_del = (-1, 0.0)
             elif m in AUDIO_ITEMS:
                 self.audio_menu_key(m, k)
+            elif m == "Music locations":
+                self.loc_open()
             elif m == "Network":
+                self.net_switch(None)
                 self.menu_go(NETMENU)
             elif m == "Bluetooth audio":
                 self.menu_go(BTMENU)
@@ -15972,7 +16103,8 @@ class App:
                 if self.jobs.bulk_on:
                     self.jobs.bulk_stop()
                 else:
-                    self.jobs.bulk_start(MUSIC)
+                    self.jobs.bulk_start([MUSIC] + [l["path"] for l in self.cfg["locations"]
+                                                    if l["kind"] == "dir" and os.path.isdir(l["path"])])
             elif m == "Dropouts":
                 d = self.drops.last or "No dropouts since start"
                 self.toast(d if len(d) <= 29 else d[:28] + "\u2026", 3.0)
@@ -16018,6 +16150,233 @@ class App:
     def am_plan(self):
         """the active preset as plan_at's ((bars, 0..1 across), ...)"""
         return tuple((b, p / 100) for b, p in self.cfg["automix"][self.cfg["automix_i"]]["steps"])
+
+    # -- 0.8.117 esc > Music locations (also step 1 of the first-run wizard; step 2 is the sound output)
+    def loc_open(self):
+        self.loc_ui, self.loc_i, self.loc_top, self.loc_del = "list", 0, 0, (-1, 0.0)
+
+    def loc_rows(self):
+        if self.loc_ui == "list":
+            return ["main"] + list(range(len(self.cfg["locations"]))) + \
+                ["+ Add folder", "+ Add NAS share", "Next: sound output" if self.wiz else "Done"]
+        if self.loc_ui == "pick":
+            return ["[Use this folder]"] + ([".."] if self.loc_dir != os.sep else []) + self.loc_dirs
+        return [d["key"] for d in self.aud_devs] + ["Pair a Bluetooth speaker", "Finish"]
+
+    def loc_list_dir(self, d):
+        try:
+            names = sorted((n for n in os.listdir(d) if not n.startswith(".")
+                            and os.path.isdir(os.path.join(d, n))), key=str.lower)
+        except OSError:
+            self.toast("Can't open that folder", 2.0, kind="refuse")
+            return
+        self.loc_dir, self.loc_dirs, self.loc_i, self.loc_top = d, names[:500], 0, 0
+
+    def loc_return(self):
+        """from the Network / Bluetooth pages back to this page"""
+        ret, self.loc_ret = self.loc_ret, None
+        self.menu, self.menu_i = MENU, MENU.index("Music locations")
+        if ret == "list" and self.net_sel is not None:
+            i, l = self.net_sel, self.cfg["locations"][self.net_sel]
+            if not l.get("host") and not l.get("share"):          # nothing set up: not kept
+                del self.cfg["locations"][i]
+            elif l.get("share") and l["name"].startswith("NAS share"):
+                l["name"] = loc_unique(l["share"], [x["name"] for j, x in enumerate(self.cfg["locations"])
+                                                    if j != i])
+            self.net_switch(None)
+            self.save_cfg()
+            self.list_dir()
+        if ret == "out":
+            self.aud_refresh()
+        self.loc_ui = ret
+
+    def loc_key(self, k):
+        rows = self.loc_rows()
+        n = len(rows)
+        if k in ("up", "f"):
+            self.loc_i = (self.loc_i - 1) % n
+            return
+        if k in ("down", "x"):
+            self.loc_i = (self.loc_i + 1) % n
+            return
+        self.loc_i = min(self.loc_i, n - 1)
+        r = rows[self.loc_i]
+        if self.loc_ui == "list":
+            self.loc_list_key(k, r)
+        elif self.loc_ui == "pick":
+            self.loc_pick_key(k, r)
+        else:
+            self.loc_out_key(k, r)
+
+    def loc_list_key(self, k, r):
+        locs = self.cfg["locations"]
+        if k != "d":
+            self.loc_del = (-1, 0.0)
+        if k in ("esc", "tab") or k in ("enter", "space") and r in ("Done", "Next: sound output"):
+            if self.wiz:
+                self.loc_ui, self.loc_i, self.loc_top = "out", 0, 0
+                self.aud_refresh()
+            else:
+                self.loc_ui = None
+            return
+        if k == "d" and isinstance(r, int):
+            now = time.monotonic()
+            if self.loc_del[0] == r and now - self.loc_del[1] < 2.0:
+                if self.net_sel is not None:
+                    self.net_switch(None)
+                lo = locs.pop(r)
+                if lo["kind"] == "dir" and self.loc_of(self.dir) is None and \
+                        not os.path.abspath(self.dir).startswith(os.path.abspath(MUSIC)):
+                    self.dir = MUSIC
+                self.loc_del = (-1, 0.0)
+                self.toast_msg = ""
+                self.save_cfg()
+                self.list_dir()
+            else:
+                self.loc_del = (r, now)
+                self.toast("D again: remove " + locs[r]["name"], 2.0, kind="refuse")
+            return
+        if k not in ("enter", "space"):
+            return
+        if r == "main":
+            self.toast("Built in: " + MUSIC, 2.5)
+        elif isinstance(r, int) and locs[r]["kind"] == "nas":
+            self.net_switch(r)
+            self.loc_ret, self.loc_ui = "list", None
+            self.menu_go(NETMENU)
+        elif isinstance(r, int):
+            self.toast(locs[r]["path"], 2.5)
+        elif len(locs) >= LOC_MAX:
+            self.toast(f"{LOC_MAX} locations is the most", 2.0, kind="refuse")
+        elif r == "+ Add folder":
+            self.loc_ui = "pick"
+            self.loc_list_dir(os.path.expanduser("~"))
+        elif r == "+ Add NAS share":
+            locs.append(dict(NET_DEFAULT, kind="nas", name=loc_unique("NAS share", [x["name"] for x in locs])))
+            self.net_switch(len(locs) - 1)
+            self.loc_ret, self.loc_ui = "list", None
+            self.menu, self.menu_i = NETMENU, 0
+            self.scan_start()
+
+    def loc_pick_key(self, k, r):
+        if k in ("esc", "tab"):
+            self.loc_ui, self.loc_i = "list", 1 + len(self.cfg["locations"])
+        elif k in ("backspace", "left", "z") or k in ("enter", "space") and r == "..":
+            if self.loc_dir != os.sep:
+                old = os.path.basename(self.loc_dir)
+                self.loc_list_dir(os.path.dirname(self.loc_dir))
+                if old in self.loc_dirs:
+                    self.loc_i = self.loc_rows().index(old)
+        elif k in ("enter", "space", "right", "c") and r not in ("[Use this folder]", ".."):
+            self.loc_list_dir(os.path.join(self.loc_dir, r))
+        elif k in ("enter", "space") and r == "[Use this folder]":
+            d, locs = os.path.abspath(self.loc_dir), self.cfg["locations"]
+            m = os.path.abspath(MUSIC)
+            if d == m or d.startswith(m + os.sep):
+                self.toast("Already in the library", 2.0, kind="refuse")
+            elif any(l["kind"] == "dir" and l["path"] == d for l in locs):
+                self.toast("Already a location", 2.0, kind="refuse")
+            else:
+                locs.append({"kind": "dir", "path": d,
+                             "name": loc_unique(os.path.basename(d) or "Root", [x["name"] for x in locs])})
+                self.save_cfg()
+                self.list_dir()
+                self.toast("Added " + locs[-1]["name"], 2.0)
+                self.loc_ui, self.loc_i = "list", len(locs)
+
+    def loc_out_key(self, k, r):
+        if k in ("esc", "tab", "backspace"):
+            self.loc_ui, self.loc_i = "list", 0
+        elif k not in ("enter", "space"):
+            return
+        elif r == "Finish":
+            self.loc_ui, self.wiz = None, False
+            self.save_cfg()
+            self.menu_remember()
+            self.set_mode("lib")
+            self.sel, self.top, self._first = 0, 0, True
+            self.list_dir()
+        elif r == "Pair a Bluetooth speaker":
+            self.loc_ret, self.loc_ui = "out", None
+            self.menu_go(BTMENU)
+            self.bt_status_start(True)
+            if self.bt_on and not (self.bt["status"] or {}).get("sink") and not self.bt["routed"]:
+                self.bt_scan_start()
+        else:                                          # an output: the master plays there
+            self.aud["master"] = r
+            if own_clash(r, self.aud["phones"]):
+                self.aud["phones"] = r
+            self.aud_msg = ""
+            self.aud_due, self.place_msg_t = time.monotonic() + 0.8, -99.0
+
+    def draw_loc(self, dr):
+        ui, rows = self.loc_ui, self.loc_rows()
+        if ui == "out" and time.monotonic() - self.aud_t > 3:
+            self.aud_refresh()
+        n = len(rows)
+        i = self.loc_i = min(self.loc_i, n - 1)
+        dr.rectangle((0, 0, W - 1, H - 1), fill=BG)
+        dr.rectangle((0, 0, W - 1, 14), fill=PANEL)
+        head = {"list": "MUSIC LOCATIONS", "pick": "ADD FOLDER", "out": "SOUND OUTPUT"}[ui]
+        if self.wiz:
+            head = "WELCOME  " + head
+        dm_text(dr, 4, 3, head, len(head), DECK_COL[0])
+        if self.wiz and ui != "pick":
+            st = "1/2" if ui == "list" else "2/2"
+            dm_text(dr, W - 3 - len(st) * 6, 3, st, len(st), DIM)
+        vis, rh, y0 = 8, 16, 16
+        if ui == "pick":
+            pth = self.mq_cut("loc_dir", self.loc_dir, self.loc_dir, 52)
+            dm_text(dr, 4, 18, pth, 52, CUE_COL)
+            vis, y0 = 7, 32
+        top = min(max(self.loc_top, i - vis + 1), i, max(0, n - vis))
+        self.loc_top = top = max(0, top)
+        locs = self.cfg["locations"]
+        for r in range(min(vis, n - top)):
+            j, y = top + r, y0 + r * rh
+            sel, row, right, col = j == i, rows[top + r], "", SUB_TXT
+            if sel:
+                dr.rectangle((0, y, W - 1, y + rh - 1), fill=SEL_BG)
+            if ui == "list" and row == "main":
+                t, right = "Built in", "~" + MUSIC[len(os.path.expanduser("~")):] \
+                    if MUSIC.startswith(os.path.expanduser("~") + os.sep) else MUSIC
+            elif ui == "list" and isinstance(row, int):
+                lo = locs[row]
+                t = lo["name"]
+                right = ("NAS " + (f"{lo['host']}/{lo['share']}" if lo["host"] and lo["share"] else "set up")
+                         if lo["kind"] == "nas" else "folder")
+            elif ui == "out" and j < len(rows) - 2:
+                t = self.aud_name(row)
+                if row == self.aud["master"]:
+                    dm_text(dr, 4, y + 3, "\u2713", 1, HP_ADJ)
+            else:
+                t = row
+                col = FOLD_C if row.startswith("+") or row in ("[Use this folder]", "Pair a Bluetooth speaker") \
+                    else SUB_TXT
+            room = 48 - (len(right) + 1 if right else 0)
+            room = max(12, room)
+            t = self.mq_cut("loc_row", (ui, j), t, room) if sel else (t if len(t) <= room else t[:room - 1] + "\u2026")
+            dm_text(dr, 16, y + 3, t, room, SEL_TXT if sel else col)
+            if right:
+                right = right[-(52 - len(t) - 3):]
+                dm_text(dr, W - 6 - len(right) * 6, y + 3, right, len(right), CUE_COL)
+        if top > 0:
+            dr.polygon(((W - 9, y0 + 5), (W - 5, y0 + 1), (W - 1, y0 + 5)), fill=DIM)
+        if top + vis < n:
+            yb = y0 + vis * rh
+            dr.polygon(((W - 9, yb - 6), (W - 5, yb - 2), (W - 1, yb - 6)), fill=DIM)
+        if ui == "list":
+            f1 = "f/x pick  enter open  d twice: remove"
+            f2 = "Where your music is: folders, NAS shares" if self.wiz else "esc back  USB drives show by themselves"
+        elif ui == "pick":
+            f1, f2 = "enter open folder  backspace up", "[Use this folder] adds it  esc cancel"
+        else:
+            f1 = self.aud_msg or ("enter: play the mix through it" if self.aud_devs else "Looking for outputs\u2026")
+            f2 = "Phones / cue later: esc > Outputs"
+        y = H - 24
+        dr.rectangle((0, y, W - 1, H - 1), fill=PANEL)
+        dm_text(dr, 4, y + 2, f1, 52, TXT)
+        dm_text(dr, 4, y + 13, f2, 52, DIM)
 
     def am_key(self, k):
         (self.am_list_key if self.am_ui == "list" else self.am_edit_key)(k)
@@ -16861,9 +17220,11 @@ class App:
             self.menu_back("Network")
         elif m == "Find NAS" and k in ("enter", "space", "right", "c"):
             self.scan_start()
+        elif m in ("User", "Password") and self.net_sel is not None and not self.net.get("host"):
+            self.toast("Set the host first", 2.0, kind="refuse")    # 0.8.117: its login is kept by host
         elif m in ("Host", "User", "Password"):
             if k in ("enter", "space"):
-                cur = {"Host": self.net.get("host", ""), "User": N.read_auth()[0], "Password": ""}[m]
+                cur = {"Host": self.net.get("host", ""), "User": N.read_auth(self.auth_host())[0], "Password": ""}[m]
                 self.edit = [m, cur]
         elif m == "Share":
             s = self.net_shares
@@ -17458,7 +17819,7 @@ class App:
         if ip != self.net.get("host"):
             self.net["host"], self.net_shares = ip, []
         self.net_changed()
-        if N.read_auth()[0]:
+        if N.read_auth(self.auth_host())[0]:
             self.menu_i = NETMENU.index("Share")
             self.net_task("shares")
         else:
@@ -17802,12 +18163,12 @@ class App:
             elif f == "Share":
                 self.net["share"] = t.strip().strip("/\\")
             else:
-                u, pw = N.read_auth()
+                u, pw = N.read_auth(self.auth_host())
                 if f == "User":
                     u = t.strip()
                 else:
                     pw = t
-                N.write_auth(u, pw)
+                N.write_auth(u, pw, self.auth_host())
             self.net_changed()
         elif k == "backspace":
             self.edit[1] = t[:-1]
@@ -17933,9 +18294,9 @@ class App:
             if m == "Share":
                 return self.net.get("share") or "not set"
             if m == "User":
-                return N.read_auth()[0] or "guest"
+                return N.read_auth(self.auth_host())[0] or "guest"
             if m == "Password":
-                return "\u2022" * 6 if N.read_auth()[1] else "not set"
+                return "\u2022" * 6 if N.read_auth(self.auth_host())[1] else "not set"
             if m == "Copy to card":
                 return NET_MODES.get(self.net.get("mode"), NET_MODES["copy"])
             if m == "Copy speed":
@@ -18005,8 +18366,11 @@ class App:
             return self.aud_name(self.aud["master"], full)
         if m == "HDMI output":
             return self.hdmi_mode
+        if m == "Music locations":
+            return str(1 + len(self.cfg["locations"]))
         if m == "Network":
-            return self.net.get("host", "") if self.net_ready() else "set up"
+            pn = self.cfg["net"]
+            return pn.get("host", "") if pn.get("host") and pn.get("share") else "set up"
         if m == "Bluetooth audio":
             return ("On" if self.bt_on else "Off") + (
                 " \u00b7 " + (self.bt["status"].get("name") or self.bt["status"].get("mac"))[:None if full else 12]
@@ -21236,6 +21600,9 @@ class App:
         if self.am_ui:
             self.draw_am(dr)
             return
+        if getattr(self, "loc_ui", None):
+            self.draw_loc(dr)
+            return
         if self.geq_ui:
             self.draw_geq(dr)
             return
@@ -21274,7 +21641,8 @@ class App:
             m, y = self.menu[i], y0 + r * rh
             if i == self.menu_i:
                 dr.rectangle((0, y, W - 1, y + rh - 1), fill=SEL_BG)
-            sub_m = (m in GROUPS or m in ("Network", "Audio outputs", "Bluetooth audio", "HDMI output")) and not (net or btmenu or hdmi or aud)
+            sub_m = (m in GROUPS or m in ("Network", "Music locations", "Audio outputs", "Bluetooth audio",
+                                          "HDMI output")) and not (net or btmenu or hdmi or aud)
             white = i == self.menu_i
             label = ("> " if sub_m else "") + m
             if white:
@@ -21514,6 +21882,10 @@ class App:
             rel = "USB " + self.usb_mp[mp][1] + ("" if r == "." else "/" + r.replace(os.sep, "/"))
         elif self.rec_view:
             rel = REC_LABEL + " (" + str(len(self.rec_map)) + ")"
+        elif self.loc_of(self.dir) and not self.at_top():
+            lo = self.loc_of(self.dir)
+            r = os.path.relpath(self.dir, lo["path"])
+            rel = lo["name"] + ("" if r == "." else "/" + r.replace(os.sep, "/"))
         else:
             rel = os.path.relpath(self.dir, os.path.dirname(MUSIC))
         def fit(t, font, maxw):
@@ -21601,7 +21973,8 @@ class App:
                 dr.text((4, y + 2), name_fit(name.upper(), F9B, W - 8), font=F9B, fill=GOOD_C)
                 continue
             if isdir == "net":
-                lab = f"\u25b8 NAS  {self.net['host']}/{self.net['share']}" if self.net_ready() else \
+                pn = self.cfg["net"]                   # 0.8.117: the main NAS, whichever is browsed
+                lab = f"\u25b8 NAS  {pn['host']}/{pn['share']}" if pn.get("host") and pn.get("share") else \
                     "\u25b8 NAS  (set up: esc > Network)"
                 dr.text((4, y), name_fit(lab, F12B, W - 8), font=F12B, fill=LINK_C)
                 continue
@@ -21614,6 +21987,15 @@ class App:
                 continue
             if isdir == "rec":
                 dr.text((4, y), name_fit("\u25b8 " + REC_LABEL, F12B, W - 8), font=F12B, fill=GOOD_C)
+                continue
+            if isdir == "nas2":
+                l = next((l for l in self.cfg["locations"] if l["name"] == name), {})
+                lab = f"\u25b8 {name}  {l['host']}/{l['share']}" if l.get("host") and l.get("share") else \
+                    f"\u25b8 {name}  (set up: esc > Music locations)"
+                dr.text((4, y), name_fit(lab, F12B, W - 8), font=F12B, fill=LINK_C)
+                continue
+            if isdir == "loc":
+                dr.text((4, y), name_fit("\u25b8 " + name, F12B, W - 8), font=F12B, fill=GOOD_C)
                 continue
             if it is not None:
                 st = self.tag_state(it["key"])

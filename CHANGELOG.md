@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.117
+
+- Music locations (esc > Music locations): add more local folders and more NAS shares. Each shows as a row at the top of
+  the library, beside NAS, Recordings and any USB drive; d twice removes one. An extra share keeps its own login and
+  its own folder of copies in From NAS. Analyse all covers the extra folders too.
+- First start: a short welcome sets up where the music is, then the sound output (speaker, headphones, USB or a
+  Bluetooth speaker, with pairing on the spot).
+
 ## 0.8.116
 
 - Chip music: VGM, VGZ and C64 SID files play like any track, from the card, a USB drive or a NAS share. VGM plays its
