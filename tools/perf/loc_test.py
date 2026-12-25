@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""0.8.117: music locations (local folders, more NAS shares) and the first-run wizard.
+"""0.8.117/118: music locations (local folders, more NAS shares) and the first-run wizard.
 
 Headless App from stage/app (copy src/app/*.py there first). Everything is written under a temp
 folder: the settings file, the NAS login files and the music folders.
@@ -169,9 +169,13 @@ assert len(locs) == 2
 keys("d")
 assert [x["name"] for x in locs] == ["Music"]
 
-# the wizard: locations, then the output, then the library
-app.wiz = True
+# the wizard, run again later from the locations page: locations, then the output, then the library
+app.wiz = False
 app.loc_open()
+assert app.loc_rows()[-2:] == ["Run setup wizard", "Done"]
+app.loc_i = app.loc_rows().index("Run setup wizard")
+keys("enter")
+assert app.wiz and app.loc_ui == "list" and app.loc_rows()[-1] == "Next: sound output"
 shot("wiz1")
 app.loc_i = app.loc_rows().index("Next: sound output")
 keys("enter")

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.118
+
+- Run the setup wizard again at any time: esc > Music locations > Run setup wizard.
+
 ## 0.8.117
 
 - Music locations (esc > Music locations): add more local folders and more NAS shares. Each shows as a row at the top of

@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.117"
+VERSION = "0.8.118"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -9296,7 +9296,7 @@ MENU_HELP = {
     "Outputs": "Audio outputs, HDMI output, repairs",
     "Bluetooth": "Speaker, volume, codec, buffer, adaptor",
     "Display": "Colours, waveform, pop ups, beat lights",
-    "Music locations": "Add or remove music folders and NAS shares",
+    "Music locations": "Add or remove music folders and NAS shares; setup wizard",
     "Network": "NAS: host, user, password, share",
     "Keys": "Remap keys, key help pages",
     "Quit": "Close ZeroJ",
@@ -9619,7 +9619,7 @@ HELP = [
         ("Display", "Colours, waves, pop ups"),
         ("Keys", "Remap keys, the key help pages"),
         ("Network", "NAS: find, user, password, share"),
-        ("Music locations", "More folders and NAS shares")]),
+        ("Music locations", "Folders, NAS shares, setup wizard")]),
     ("USB DRIVES", [
         ("Refused?", "some systems let only an"),
         ("", "administrator mount a drive"),
@@ -16158,7 +16158,7 @@ class App:
     def loc_rows(self):
         if self.loc_ui == "list":
             return ["main"] + list(range(len(self.cfg["locations"]))) + \
-                ["+ Add folder", "+ Add NAS share", "Next: sound output" if self.wiz else "Done"]
+                ["+ Add folder", "+ Add NAS share"] + (["Next: sound output"] if self.wiz else ["Run setup wizard", "Done"])
         if self.loc_ui == "pick":
             return ["[Use this folder]"] + ([".."] if self.loc_dir != os.sep else []) + self.loc_dirs
         return [d["key"] for d in self.aud_devs] + ["Pair a Bluetooth speaker", "Finish"]
@@ -16238,7 +16238,10 @@ class App:
             return
         if k not in ("enter", "space"):
             return
-        if r == "main":
+        if r == "Run setup wizard":
+            self.wiz = True
+            self.loc_open()
+        elif r == "main":
             self.toast("Built in: " + MUSIC, 2.5)
         elif isinstance(r, int) and locs[r]["kind"] == "nas":
             self.net_switch(r)
