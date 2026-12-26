@@ -7,7 +7,9 @@ Sources: src/zjchip/zjchip.cpp + src/zjchip/third_party/{libvgm,libsidplayfp,zli
 (see src/zjchip/README.md). Objects are cached in build/zjchip-<target>/ and rebuilt when the source is newer.
 """
 import glob
+import json
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -81,16 +83,31 @@ def main():
         common += ["-D_GNU_SOURCE", "-fno-plt"]
     c, cpp = sources(target)
 
+    def up_to_date(obj, cmd):
+        """0.8.125: the same flags as last time, and newer than the source and every header it read"""
+        try:
+            if open(obj + ".cmd").read() != json.dumps(cmd[1:]):
+                return False
+            t = os.path.getmtime(obj)
+            deps = open(obj + ".d").read().replace("\\\n", " ").split(": ", 1)[1]     # "x.o: src hdr ..."
+            return all(os.path.getmtime(d.replace("\\ ", " ")) <= t for d in re.split(r"(?<!\\)\s+", deps.strip()) if d)
+        except (OSError, IndexError):
+            return False
+
     def compile_one(src, lang):
         rel = os.path.relpath(src, ROOT).replace(os.sep, "_").replace(":", "")
         obj = os.path.join(obj_dir, rel + ".o")
-        if os.path.exists(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
-            return obj, None
         extra = KSS_FLAGS if src.startswith(KSS + os.sep) or src.endswith("zjchip.cpp") else []
         cmd = [zig, "cc" if lang == "c" else "c++", *common, *extra, "-std=gnu11" if lang == "c" else "-std=gnu++17",
-               "-c", src, "-o", obj]
+               "-c", src, "-o", obj, "-MMD", "-MF", obj + ".d"]
+        if up_to_date(obj, cmd):
+            return obj, None
         r = subprocess.run(cmd, capture_output=True, text=True)
-        return obj, (r.stderr if r.returncode else None)
+        if r.returncode:
+            return obj, r.stderr
+        with open(obj + ".cmd", "w", newline="") as f:
+            f.write(json.dumps(cmd[1:]))
+        return obj, None
 
     with ThreadPoolExecutor(jobs) as ex:
         res = list(ex.map(lambda a: compile_one(*a), [(s, "c") for s in c] + [(s, "cpp") for s in cpp]))

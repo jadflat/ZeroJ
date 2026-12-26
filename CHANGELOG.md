@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.125
+
+- Fix: in the controller check page, holding SHIFT while setting a missing SHIFT control (hot cues 1-4,
+  jog back/forward) no longer saves SHIFT itself as that control and loses the SHIFT layer.
+- Fix: a damaged or very short chip-music file can no longer crash the player.
+
 ## 0.8.124
 
 - MIDI files (.mid, .midi, .kar) are no longer played: the SoundFont and MT-32 players and Sound > MIDI synth

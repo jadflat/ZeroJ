@@ -1584,6 +1584,22 @@ def two_cdjs_get_a_deck_each():
             del Z.os.O_NONBLOCK
 
 
+@test
+def edit_shift_extra_keeps_shift():
+    """0.8.125: setting a missing SHIFT control from the check page: SHIFT held is not learned as it"""
+    f, send, wait = wizard(_sh_prof(), go=False, ui="edit")
+    f.cl["i"], f.cl["wait"] = Z.CL_IDS.index("chc10") + 1, True
+    send((0x90, 0x3F, 127))                                      # SHIFT, held first as asked
+    m = f.cl["map"]
+    assert m.get("shift0") == [0x90, 0x3F, "n", 0] and "chc10" not in m, m
+    send((0x90, 0x10, 127))                                      # + the hot cue 1 pad: works already
+    assert "chc10" not in m and m.get("hc10") == [0x90, 0x10, "n", 0], m
+    assert f.cl["msg"] == "SHIFT + pads work already", f.cl["msg"]
+    send((0x90, 0x10, 0), (0x90, 0x3F, 0))
+    send((0x90, 0x30, 127))                                      # a pad of its own
+    assert m.get("chc10") == [0x90, 0x30, "n", 0] and m.get("shift0") == [0x90, 0x3F, "n", 0], m
+
+
 def main():
     failed = 0
     for fn in TESTS:

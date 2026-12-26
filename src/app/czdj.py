@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.124"
+VERSION = "0.8.125"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -15243,7 +15243,7 @@ class App:
         f = CL_FUNCS[cl["i"] - (cl["ui"] == "edit")]
         if self.ctl.go and key in ((0x94, 0), (0x95, 0)):
             return                                  # Mixtrack Go: a MODE tap; SHIFT is MODE held (its own note)
-        if cl["ui"] == "setup":
+        if cl["ui"] in ("setup", "edit"):           # 0.8.125: edit too: SHIFT held for an extra is not the extra
             held, mkey = cl.setdefault("held", {}), None
             for hf in ("shift0", "shift1", "touch0", "touch1"):
                 v = cl["map"].get(hf)
@@ -15252,6 +15252,12 @@ class App:
                     held[hf], mkey = (not on) if v[3] else on, hf
             if mkey and f[0] in CL_EXTRA:           # SHIFT or touch, held for the control asked for
                 return
+            if cl["ui"] == "edit" and f[0] in CL_EXTRA and cl_sect(f[0]) == "sh" + f[0][-1] and (kind != 0x90 or d2) \
+                    and (held.get("shift0") or held.get("shift1")):
+                was = next((k for k, v in cl["map"].items() if cl_key(v[0], v[1]) == key), None)
+                if was and was[:-1] in ("hc1", "hc2", "hc3", "hc4", "loop", "lhalf", "ldbl"):
+                    cl["msg"], cl["msg_t"] = "SHIFT + pads work already", now + 4.0
+                    return                          # not learned: it would take the pad's own job away
         if cl["ui"] == "setup" and now >= cl["t"] and f[0] in CL_EXTRA:
             fid, was = f[0], next((k for k, v in cl["map"].items() if cl_key(v[0], v[1]) == key), None)
             d = fid[-1]

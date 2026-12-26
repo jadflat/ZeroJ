@@ -424,14 +424,15 @@ static std::vector<bool> kss_heard(std::vector<unsigned char> &data, int count) 
 }
 
 static int do_gme(std::vector<unsigned char> &data, bool pcm, bool list, int track, double len, double fade) {
-    if (!list && (!memcmp(data.data(), "KSCC", 4) || !memcmp(data.data(), "KSSX", 4)))
+    bool kss = data.size() >= 4 && (!memcmp(data.data(), "KSCC", 4) || !memcmp(data.data(), "KSSX", 4));
+    if (!list && kss)
         return do_kss(data, pcm, track, len, fade);
     Music_Emu *emu = NULL;
     if (gme_open_data(data.data(), (long)data.size(), &emu, RATE) || !emu) return 4;
     int count = gme_track_count(emu);
     if (list) {                                   // one line: {"tunes": [{"title", "artist", "duration"}, ...]}
         std::string o = "{\"tunes\": [";
-        bool kss = !memcmp(data.data(), "KSCC", 4) || !memcmp(data.data(), "KSSX", 4), first = true;
+        bool first = true;
         std::vector<bool> heard = kss ? kss_heard(data, count) : std::vector<bool>(count, true);
         for (int i = 0; i < count; i++) {
             gme_info_t *in = NULL;
