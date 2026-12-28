@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.127
+
+- Fix: the phones (and master) out of a DJ controller's own sound card were very quiet: the system starts a new card
+  at 50% (-18 dB). ZeroJ now sets the card to 100% the first time it connects (a level you set later is kept); Phones
+  volume and the controller's knobs set the level.
+
+## 0.8.126
+
+- Fix: the progress bar of a loading track (analysing, copying, streaming) ran through its text in the deck's
+  title row; it now sits beside it.
+
 ## 0.8.125
 
 - Fix: in the controller check page, holding SHIFT while setting a missing SHIFT control (hot cues 1-4,

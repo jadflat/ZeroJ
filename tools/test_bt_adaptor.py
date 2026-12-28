@@ -1600,6 +1600,71 @@ def edit_shift_extra_keeps_shift():
     assert m.get("chc10") == [0x90, 0x30, "n", 0] and m.get("shift0") == [0x90, 0x3F, "n", 0], m
 
 
+def _card_full_run(read, cfg=None, obeys=True):
+    """Ctl.audio_job on a fake 4-channel card whose channels are at `read` %; -> (sets, cfg, toasts, ctl)"""
+    import types
+    old = (Z.ctl_sink, Z.subprocess.run, Z.BT._pactl, Z.time.sleep)
+    vol, sets, toasts = {"v": read}, [], []
+
+    def run(cmd, **k):
+        if cmd[1] == "set-sink-volume":
+            sets.append((cmd[2], cmd[3]))
+            if obeys:
+                vol["v"] = [int(cmd[3][:-1])] * 4
+            return types.SimpleNamespace(stdout="", returncode=0)
+        assert cmd[1] == "get-sink-volume", cmd
+        if vol["v"] is None:
+            raise Z.subprocess.TimeoutExpired(cmd, 5)
+        names = ("front-left", "front-right", "rear-left", "rear-right")
+        return types.SimpleNamespace(returncode=0, stdout="Volume: " + ",   ".join(
+            f"{c}: {v * 655} /  {v}% / -1.00 dB" for c, v in zip(names, vol["v"])) + "\n        balance 0.00\n")
+
+    app = types.SimpleNamespace(cfg=cfg if cfg is not None else {}, cfg_dirty=0,
+                                toast=lambda *a: toasts.append(a[0]))
+    f = types.SimpleNamespace(app=app, card=(2, "Go"), cname="Go", mods=[], halves=1, busy=True,
+                              sound=lambda: "manual")
+    f.card_full = lambda s: Z.Ctl.card_full(f, s)
+    try:
+        Z.ctl_sink = lambda card: ("alsa_output.go", 4)
+        Z.BT._pactl = lambda *a, **k: ("7", "", 0)
+        Z.time.sleep = lambda s: None
+        Z.subprocess.run = run
+        Z.Ctl.audio_job(f, True)
+    finally:
+        Z.ctl_sink, Z.subprocess.run, Z.BT._pactl, Z.time.sleep = old
+    assert len(f.mods) == 2 and not f.busy, f.mods
+    return sets, app.cfg, toasts
+
+
+FULL = ("alsa_output.go", "100%")
+
+
+@test
+def controller_card_goes_to_full_once():
+    """0.8.127: a new sound card starts at 50% (-18 dB): the first connect sets it to 100% and says so"""
+    sets, cfg, toasts = _card_full_run([50] * 4)
+    assert sets == [FULL] and cfg["ctl_full"] == ["alsa_output.go"] and len(toasts) == 1, (sets, cfg, toasts)
+    sets, cfg, toasts = _card_full_run([60] * 4, cfg)        # the user turned it down: left alone
+    assert not sets and not toasts, (sets, toasts)
+    sets, cfg, toasts = _card_full_run([100] * 4)            # full already: remembered, no message
+    assert not sets and not toasts and cfg["ctl_full"] == ["alsa_output.go"], (sets, cfg, toasts)
+    assert _card_full_run([50] * 4, {"ctl_full": 7})[1]["ctl_full"] == ["alsa_output.go"]     # damaged setting
+
+
+@test
+def controller_card_checks_the_phones_channels():
+    """0.8.127: the master pair at 100% and the phones pair at 50% is still a quiet card"""
+    assert _card_full_run([100, 100, 50, 50])[0] == [FULL]
+
+
+@test
+def controller_card_volume_failure_is_tried_again():
+    """0.8.127: a set that does not hold, or a read that times out, is retried and not remembered as done"""
+    for read in ([50] * 4, None):
+        sets, cfg, toasts = _card_full_run(read, obeys=False)
+        assert sets == [FULL] * 3 and "ctl_full" not in cfg and not toasts, (read, sets, cfg, toasts)
+
+
 def main():
     failed = 0
     for fn in TESTS:

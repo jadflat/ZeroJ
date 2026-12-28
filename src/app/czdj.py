@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.125"
+VERSION = "0.8.127"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -4078,6 +4078,15 @@ def sink_volume(sink):
         r = subprocess.run(["pactl", "get-sink-volume", sink], capture_output=True, text=True, timeout=5)
         m = re.search(r"(\d+)%", r.stdout)
         return int(m.group(1)) if m else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def sink_volume_low(sink):
+    """0.8.127: a sink's quietest channel in %, or None: a 4-channel card's phones are its rear pair"""
+    try:
+        r = subprocess.run(["pactl", "get-sink-volume", sink], capture_output=True, text=True, timeout=5)
+        return min((int(m) for m in re.findall(r"(\d+)%", r.stdout)), default=None)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -10213,6 +10222,7 @@ class Ctl:
                         self.mods.append(out.strip())
                 if self.sound() == "auto":         # 0.3.190: Manual: the outputs are there to choose
                     self.take_outputs()
+                self.card_full(ddj)
             else:
                 self.unroute()
                 out, _, _ = BT._pactl(["list", "short", "modules"], 6)
@@ -10224,6 +10234,30 @@ class Ctl:
                 self.give_outputs(apply=not quit)
         finally:
             self.busy = False
+
+    def card_full(self, sink):
+        """0.8.127: (thread) the system starts a new card at 50% (-18 dB), under ZeroJ's own master and phones levels:
+        the phones were very quiet at 100%. Each card goes to full once; a level set on it later is the user's"""
+        app = self.app
+        done = app.cfg.get("ctl_full")
+        done = [s for s in done if isinstance(s, str)] if isinstance(done, list) else []
+        if sink in done:
+            return
+        was = sink_volume_low(sink)
+        for _ in range(3):
+            v = sink_volume_low(sink)
+            if v is not None and v >= 100:
+                break
+            set_sink_volume(sink, 100)
+            time.sleep(0.5)                       # the card's stored level may arrive after it: read it back
+        else:
+            v = sink_volume_low(sink)
+            if v is None or v < 100:
+                return                            # not remembered: the next connect tries again
+        app.cfg["ctl_full"] = done + [sink]
+        app.cfg_dirty = time.monotonic()
+        if was is None or was < 100:
+            app.toast("Controller louder: check its knobs", 4)
 
     def take_outputs(self):
         """0.3.189: (thread) the controller's sinks are up: master and phones go to them; the choices before are kept"""
@@ -21154,7 +21188,12 @@ class App:
             pg = (d.progress if d.status == "COPYING" else
                   (self.jobs.prog if self.jobs.cur and self.jobs.cur[0] == getattr(d, "pending", None) else 0.0))
             dr.text((tx0, hy + 1), f"{d.status} {int(pg * 100)}%", font=F7B, fill=CUE_COL)
-            dr.rectangle((tx0, hy + 6, tx0 + int(pg * 120), hy + 7), fill=CUE_COL)
+            # 0.8.126: the bar runs beside the text (it ran through its lower rows), short of the
+            # REC clock or a pop up that ends the row
+            bx = tx0 + 90
+            bw = min(120, tx0 + cells * 6 - 4 - bx)
+            if bw > 0 and pg > 0:
+                dr.rectangle((bx, hy + 4, bx + int(min(pg, 1.0) * bw), hy + 5), fill=CUE_COL)
         elif not d.loaded:
             dr.text((tx0, hy + 1), "empty  -  tab: library", font=F8, fill=DIM)
         else:
