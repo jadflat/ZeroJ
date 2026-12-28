@@ -1636,7 +1636,7 @@ def edit_shift_extra_keeps_shift():
     assert m.get("chc10") == [0x90, 0x30, "n", 0] and m.get("shift0") == [0x90, 0x3F, "n", 0], m
 
 
-def _card_full_run(read, cfg=None, obeys=True):
+def _card_full_run(read, cfg=None, obeys=True, order=None):
     """Ctl.audio_job on a fake 4-channel card whose channels are at `read` %; -> (sets, cfg, toasts, ctl)"""
     import types
     old = (Z.ctl_sink, Z.subprocess.run, Z.BT._pactl, Z.time.sleep)
@@ -1645,6 +1645,8 @@ def _card_full_run(read, cfg=None, obeys=True):
     def run(cmd, **k):
         if cmd[1] == "set-sink-volume":
             sets.append((cmd[2], cmd[3]))
+            if order is not None:
+                order.append("level")
             if obeys:
                 vol["v"] = [int(cmd[3][:-1])] * 4
             return types.SimpleNamespace(stdout="", returncode=0)
@@ -1656,9 +1658,10 @@ def _card_full_run(read, cfg=None, obeys=True):
             f"{c}: {v * 655} /  {v}% / -1.00 dB" for c, v in zip(names, vol["v"])) + "\n        balance 0.00\n")
 
     app = types.SimpleNamespace(cfg=cfg if cfg is not None else {}, cfg_dirty=0,
-                                toast=lambda *a: toasts.append(a[0]))
+                                toast=lambda *a, **k: toasts.append((a[0], k.get("kind"))))
     f = types.SimpleNamespace(app=app, card=(2, "Go"), cname="Go", mods=[], halves=1, busy=True,
-                              sound=lambda: "manual")
+                              sound=lambda: "manual" if order is None else "auto",
+                              take_outputs=lambda: order.append("sound"))
     f.card_full = lambda s: Z.Ctl.card_full(f, s)
     try:
         Z.ctl_sink = lambda card: ("alsa_output.go", 4)
@@ -1679,7 +1682,8 @@ FULL = ("alsa_output.go", "100%")
 def controller_card_goes_to_full_once():
     """0.8.127: a new sound card starts at 50% (-18 dB): the first connect sets it to 100% and says so"""
     sets, cfg, toasts = _card_full_run([50] * 4)
-    assert sets == [FULL] and cfg["ctl_full"] == ["alsa_output.go"] and len(toasts) == 1, (sets, cfg, toasts)
+    assert sets == [FULL] and cfg["ctl_full"] == ["alsa_output.go"] and [k for _, k in toasts] == ["warnings"], (sets, cfg, toasts)
+    assert len(toasts[0][0]) <= 26, toasts                   # beside an empty deck B's text
     sets, cfg, toasts = _card_full_run([60] * 4, cfg)        # the user turned it down: left alone
     assert not sets and not toasts, (sets, toasts)
     sets, cfg, toasts = _card_full_run([100] * 4)            # full already: remembered, no message
@@ -1696,9 +1700,27 @@ def controller_card_checks_the_phones_channels():
 @test
 def controller_card_volume_failure_is_tried_again():
     """0.8.127: a set that does not hold, or a read that times out, is retried and not remembered as done"""
-    for read in ([50] * 4, None):
+    for read, n in (([50] * 4, 3), (None, 0)):
         sets, cfg, toasts = _card_full_run(read, obeys=False)
-        assert sets == [FULL] * 3 and "ctl_full" not in cfg and not toasts, (read, sets, cfg, toasts)
+        assert sets == [FULL] * n and "ctl_full" not in cfg and not toasts, (read, sets, cfg, toasts)
+
+
+@test
+def controller_card_level_the_user_chose_is_kept():
+    """0.8.130: only the system's starting levels go to full; another one was set by hand, before 0.8.127 too"""
+    for v in (0, 25, 39, 61, 85):
+        sets, cfg, toasts = _card_full_run([v] * 4)
+        assert not sets and not toasts and cfg["ctl_full"] == ["alsa_output.go"], (v, sets, cfg, toasts)
+    for v in (40, 50, 60):
+        assert _card_full_run([v] * 4)[0] == [FULL], v
+
+
+@test
+def controller_card_level_is_set_before_sound_goes_there():
+    """0.8.130: no +18 dB step in the middle of a playing track"""
+    order = []
+    _card_full_run([50] * 4, order=order)
+    assert order == ["level", "sound"], order
 
 
 def main():

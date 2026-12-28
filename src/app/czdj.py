@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.129"
+VERSION = "0.8.131"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -4080,6 +4080,9 @@ def sink_volume(sink):
         return int(m.group(1)) if m else None
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+CARD_START = (40, 60)        # 0.8.130: % the system gives a card it has not seen (WirePlumber 40, Pi OS 60, USB often 50)
 
 
 def sink_volume_low(sink):
@@ -10205,6 +10208,7 @@ class Ctl:
                 if not ddj:
                     return
                 CTL_HIDE.add(ddj)
+                louder = self.card_full(ddj)       # 0.8.130: before any sound goes there, not a jump in it
                 self.halves = 2 if chans >= 4 else 1   # 4 channels: master + phones; 2: the master only
                 for s in CTL_SINK[:self.halves]:   # left over from a crash: reuse
                     if s in names:
@@ -10222,7 +10226,9 @@ class Ctl:
                         self.mods.append(out.strip())
                 if self.sound() == "auto":         # 0.3.190: Manual: the outputs are there to choose
                     self.take_outputs()
-                self.card_full(ddj)
+                if louder:                         # after take_outputs' own message
+                    app = self.app
+                    app.toast("Controller louder: 100%", 4, kind="warnings")     # <=26 chars: beside an empty deck B's text
             else:
                 self.unroute()
                 out, _, _ = BT._pactl(["list", "short", "modules"], 6)
@@ -10236,28 +10242,29 @@ class Ctl:
             self.busy = False
 
     def card_full(self, sink):
-        """0.8.127: (thread) the system starts a new card at 50% (-18 dB), under ZeroJ's own master and phones levels:
-        the phones were very quiet at 100%. Each card goes to full once; a level set on it later is the user's"""
+        """0.8.127: (thread) the system starts a new card at about half (50% = -18 dB), under ZeroJ's own master and
+        phones levels: the phones were very quiet at 100%. Each card goes to full once; a level set on it later is the
+        user's. 0.8.130: so is one outside the system's starting levels. -> True: it is louder now"""
         app = self.app
         done = app.cfg.get("ctl_full")
         done = [s for s in done if isinstance(s, str)] if isinstance(done, list) else []
         if sink in done:
-            return
-        was = sink_volume_low(sink)
-        for _ in range(3):
-            v = sink_volume_low(sink)
-            if v is not None and v >= 100:
-                break
-            set_sink_volume(sink, 100)
-            time.sleep(0.5)                       # the card's stored level may arrive after it: read it back
-        else:
-            v = sink_volume_low(sink)
-            if v is None or v < 100:
-                return                            # not remembered: the next connect tries again
+            return False
+        was = v = sink_volume_low(sink)
+        if v is None:
+            return False                          # not known, not remembered: the next connect tries again
+        if CARD_START[0] <= was <= CARD_START[1]:
+            for _ in range(3):
+                set_sink_volume(sink, 100)
+                time.sleep(0.5)                   # the card's stored level may arrive after it: read it back
+                v = sink_volume_low(sink)
+                if v is not None and v >= 100:
+                    break
+            else:
+                return False
         app.cfg["ctl_full"] = done + [sink]
         app.cfg_dirty = time.monotonic()
-        if was is None or was < 100:
-            app.toast("Controller louder: check its knobs", 4)
+        return v > was
 
     def take_outputs(self):
         """0.3.189: (thread) the controller's sinks are up: master and phones go to them; the choices before are kept"""
@@ -19766,7 +19773,7 @@ class App:
         if not show and PTCLR and (clr[0] and clr[1] and clr[2] and clr[3]):
             return                                      # w77: nothing shown and every line is already clear
         marq = getattr(self, "marq", None)
-        top = show and bool(self.vid.saving or self.rec_arm is not None)     # a banner over deck A's title
+        top = show and self.rec_arm is not None     # the REC arm banner over deck A's title
         for d in self.decks:
             k = d.idx * 2                               # the C lanes: two a deck, the second one stays unused
             if not (PTCLR and clr[k + 1]):
@@ -22456,7 +22463,7 @@ class App:
         """the zoomed wave scroll_lanes gives deck d's lane, or None: the lane goes back to the frame"""
         if self.mode != "mix" or self.jog_covered() or not d.loaded:
             return None                         # a dialog can cover a lane (0.8.49: unless C keeps out of it)
-        if d.idx == 0 and (self.vid.saving or self.rec_arm is not None):  # 0.8.48: REC arm banner rows 0-23 too; 0.8.44: the save banner (rows 0-11) covers deck A's title and wave only
+        if d.idx == 0 and self.rec_arm is not None:  # 0.8.48: the REC arm banner, rows 0-23 (0.8.130: saving has none)
             return None
         # 0.8.45: the toast (rows 44-62) covers deck B's wave lane only; hiding every lane left the C clock
         # boxes empty (clock_free still said the lane owned them)
@@ -22521,7 +22528,7 @@ class App:
         show = self.mode == "mix"
         if self.jog_covered():
             show = False                        # a dialog can cover a lane
-        top = bool(self.vid.saving or self.rec_arm is not None)   # 0.8.48: the REC arm banner too; 0.8.44: the save banner (rows 0-11) covers deck A's title and wave only
+        top = self.rec_arm is not None   # 0.8.48: the REC arm banner on deck A's title and wave (0.8.130: saving has none)
         self.scroll_titles(sc, show, top)
         self.scroll_clocks(sc, show)
         ws, self._wskip = self._wskip, (False, False)

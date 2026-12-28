@@ -110,6 +110,15 @@ def main():
     step(6.5)
     assert lane(1) == (17, 33, 316, 42), lane(1)
 
+    vid, was = type(app.vid), type(app.vid).saving
+    vid.saving = True                               # 0.8.130: a video being saved has no banner: nothing gives way
+    app.pf_reset()
+    fr = step(6.6)
+    assert lane(0) == (17, 1, 316, 10) and lit(lane(0)) > 2000, lane(0)
+    assert app.lane_arr(app.decks[0]) is not None, "deck A's wave leaves its lane"
+    pic("6-saving", fr)
+    vid.saving = was
+
     app.rec_arm = object()                          # the banner covers deck A's title
     app.pf_reset()
     app.scroll_lanes()

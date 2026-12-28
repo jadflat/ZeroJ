@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.131
+
+- The controller sound card message fits the built-in display.
+
+## 0.8.130
+
+- Fix: deck A's long track name (and its wave's smooth lane) no longer goes away while a video is being saved.
+- A controller's sound card goes to 100% before ZeroJ sends sound to it, and only from the system's own starting level
+  (40-60%): a level you had set yourself is kept. The message about it now always shows.
+
 ## 0.8.129
 
 - Fix: with HDMI on, artist and track names too long for the title row were missing on the built-in display; they
