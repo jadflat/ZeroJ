@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.129
+
+- Fix: with HDMI on, artist and track names too long for the title row were missing on the built-in display; they
+  scroll there now too.
+
 ## 0.8.128
 
 - Fix: a controller's pitch fader stayed dead after SYNC had put the deck's tempo past the pitch range (such as +10.69%

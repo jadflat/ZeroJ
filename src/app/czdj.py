@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.128"
+VERSION = "0.8.129"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -19751,47 +19751,55 @@ class App:
     _ptsk = [None, None, None, None]             # w79 (CZDJ_PREPLITE): per line (strip, x, y, w, t0) last sent
 
     def panel_titles(self):
-        """0.3.110: the long Twin CDJ title / artist lines on the panel, scrolled by single pixels"""
+        """0.8.129: a Wide title line too long for its cells, on the built-in panel. The HDMI scroller owns that line
+        (wide_header leaves it out), so the panel's own lane draws it: the same line, place and speed as scroll_titles.
+        Without HDMI the frame has the line itself."""
         pm, ok = self.panel_motion()
         if pm is None or not pm.ptitles:
             return
-        show = False                                    # 0.8.2: Wide has no scroll strips
         c = self._ptclr
         if c is None or c[0] is not pm:
             c = self._ptclr = (pm, [False] * 4)         # w76: nothing under this C line yet
             self._ptsk = [None, None, None, None]
         clr = c[1]
-        if self._pf is not None and not show and PTCLR and (clr[0] and clr[1] and clr[2] and clr[3]):
+        show = ok and pm is getattr(self.screen, "scroll", None) and self.mode == "mix" and not self.jog_covered()
+        if not show and PTCLR and (clr[0] and clr[1] and clr[2] and clr[3]):
             return                                      # w77: nothing shown and every line is already clear
         marq = getattr(self, "marq", None)
+        top = show and bool(self.vid.saving or self.rec_arm is not None)     # a banner over deck A's title
         for d in self.decks:
+            k = d.idx * 2                               # the C lanes: two a deck, the second one stays unused
+            if not (PTCLR and clr[k + 1]):
+                pm.ptext(k + 1)
+                clr[k + 1] = True
             names, t0 = marq[d.idx] if marq else (None, 0.0)
-            use = show and names and d.loaded and not d.status and \
-                names == deck_names(d)[0]
-            for j in range(2):
-                k = d.idx * 2 + j
-                if not use or len(names[j]) <= 23:
-                    if not (PTCLR and clr[k]):          # w76: cleared already, and nothing has shown since
-                        pm.ptext(k)
-                        clr[k] = True
-                    if PREPLITE:
-                        self._ptsk[k] = None
-                    continue
-                key = ("lo", names[j], ARTIST_C if j else HDR_C)
-                strip = self.scroll_names.get(key)
-                if strip is None:
-                    if len(self.scroll_names) >= 16:
-                        self.scroll_names = {}
-                    strip = self.scroll_names[key] = title_strip_lo(*key[1:])
-                if PREPLITE:
-                    x, y, w = d.idx * self.TH + 17, j * 9, 23 * 6 - 1
-                    pk = (strip, x, y, w, t0)
-                    if self._ptsk[k] != pk:
-                        self._ptsk[k] = pk
-                        pm.ptext(k, strip, x, y, w, t0)
-                else:
-                    pm.ptext(k, strip, d.idx * self.TH + 17, j * 9, 23 * 6 - 1, t0)
-                clr[k] = False
+            dn, line = deck_names(d) if show and names and d.loaded and not d.status else (None, "")
+            cells = self.title_cells(d.idx) if line else 0
+            if not line or len(line) <= cells or names != dn or (top and d.idx == 0):
+                if not (PTCLR and clr[k]):              # w76: cleared already, and nothing has shown since
+                    pm.ptext(k)
+                    clr[k] = True
+                self._ptsk[k] = None
+                continue
+            ac = ARTIST_C if LIGHT else ART_PINK
+            key = ("lo", dn, ac, HDR_C, DM_BG)
+            strip = self.scroll_names.get(key)
+            if strip is None:
+                if len(self.scroll_names) >= 8:
+                    self.scroll_names = {}
+                strip = self.scroll_names[key] = np.ascontiguousarray(np.concatenate(
+                    [title_strip_lo(dn[1], ac), title_strip_lo("  -  " + dn[0], HDR_C)], axis=1))
+            y = self.WHY[d.idx] + 1
+            h = min(len(strip), 40 - y) if d.idx and self.dialog_up() else len(strip)     # a dialog starts at row 40
+            w = cells * 6 - 1
+            o = self._ptsk[k]
+            if o is not None and o[0] is strip and o[1] == h and o[2] == w and o[3] == t0:
+                continue                                # w76: the same line, at the same t0
+            if o is not None:
+                pm.ptext(k)                             # off and on: C draws all of it again at its new size
+            pm.ptext(k, strip[:h], 17, y, w, t0)
+            self._ptsk[k] = (strip, h, w, t0)
+            clr[k] = False
 
     _jpc = [None, None]          # 0.8.63: per deck: cmix_jog's pointers and the arrays they point into
     _jw = os.environ.get("CZDJ_C_JOGWAVE", "1") == "1"   # w73c: _c_jog/_c_wave skip per-call Skin lookups on a cache hit
