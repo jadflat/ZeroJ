@@ -60,7 +60,7 @@ import rbcue as R                              # read-only Rekordbox cue reader 
 import mixrec                                  # master WAV recorder; writes only under ~/djmix
 import syntunes                                # 0.8.2: the written lead-tune bank
 
-VERSION = "0.8.127"
+VERSION = "0.8.128"
 W, H = 320, 170
 # Native HDMI rendering: keep the 320x170 design grid, but draw text/shapes at full size.
 # Off by default; the live 320x170 app and its framebuffer mirror are unchanged.
@@ -10772,22 +10772,26 @@ class Ctl:
         app = self.app
         d = app.decks[di]
         if what == "tempo":
-            if d.sync and di != app.eng.master:
-                self.pop(f"SYNC on: {d.name} follows other deck")   # 0.8.83 ux: <=29 chars
-                return
             r = RANGES[app.range_i]
             want = (0.5 - v) * 2 * r                # Pioneer: the far end is minus
             if abs(want) < r * 0.004:
                 want = 0.0
+            if d.sync and di != app.eng.master:
+                self.taken[di], self.tprev[di] = False, want    # 0.8.128: where the slider is once SYNC is off
+                self.pop(f"SYNC on: {d.name} follows other deck")   # 0.8.83 ux: <=29 chars
+                return
             if self.tset[di] is None or abs(d.tempo - self.tset[di]) > 1e-6:
                 self.taken[di] = False              # changed elsewhere (keys, auto match): pick it up again
             if not self.taken[di]:
                 p = self.tprev[di]
-                if abs(want - d.tempo) <= max(0.05, r * 0.02) or (p is not None and (p - d.tempo) * (want - d.tempo) <= 0):
+                # 0.8.128: SYNC can leave a tempo past the slider's range (+10.69% at 8%), where the slider never
+                # arrived and stayed dead: its end is where it takes hold then
+                at = min(max(d.tempo, -r), r)
+                if abs(want - at) <= max(0.05, r * 0.02) or (p is not None and (p - at) * (want - at) <= 0):
                     self.taken[di] = True
                 else:
                     self.tprev[di] = want
-                    self.pop(f"Tempo {d.name}: slider to {d.tempo:+.2f}%")   # 0.8.83 ux: <=29 chars
+                    self.pop(f"Tempo {d.name}: slider to {at:+.2f}%")   # 0.8.83 ux: <=29 chars
                     return
             self.tprev[di] = want
             app.set_tempo(d, want)

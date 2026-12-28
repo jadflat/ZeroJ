@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.128
+
+- Fix: a controller's pitch fader stayed dead after SYNC had put the deck's tempo past the pitch range (such as +10.69%
+  at 8%): it waited for a place the fader cannot reach. It now takes hold at that end of the fader.
+- Fix: moving the fader while SYNC was on could make the tempo jump at the first move after SYNC went off.
+
 ## 0.8.127
 
 - Fix: the phones (and master) out of a DJ controller's own sound card were very quiet: the system starts a new card

@@ -1491,6 +1491,42 @@ def cdj_tempo_middle_ends_and_pick_up():
 
 
 @test
+def tempo_slider_takes_hold_past_its_range():
+    """0.8.128: SYNC left the tempo outside the slider's range: its end takes hold, on both sides, from anywhere"""
+    for tempo, path, end in ((10.69, (0.0, 0.3, 0.6, 1.0, 0.5), 4.0), (-12.0, (0.0, -0.5, -1.0, -0.25), -2.0),
+                             (10.69, (0.995, 0.5), 4.0)):
+        app, c = cdj()
+        d = app.decks[0]
+        d.sync, d.tempo = False, tempo
+        for x in path:
+            if abs(x) < 0.9 and not c.taken[0]:
+                c.knob(0, "tempo", 0.5 - x / 2)
+                assert d.tempo == tempo, (x, d.tempo)       # not there yet: no jump
+            else:
+                c.knob(0, "tempo", 0.5 - x / 2)
+        assert abs(d.tempo - end) < 1e-6, (tempo, d.tempo)
+
+
+@test
+def tempo_slider_moved_under_sync_does_not_jump_after():
+    """0.8.128: the slider goes past the synced tempo while SYNC is on; once it is off, no jump to the slider"""
+    app, c = cdj()
+    d = app.decks[0]
+    app.eng.master = 1
+    d.sync, d.tempo = False, 4.0
+    c.knob(0, "tempo", 0.5 + 0.5 / 2)                       # the slider at -4%: waiting
+    d.sync = True
+    c.knob(0, "tempo", 0.5 - 0.9 / 2)                       # to +7.2% while the deck follows
+    assert d.sync and d.tempo == 4.0
+    d.sync = False
+    c.knob(0, "tempo", 0.5 - 0.85 / 2)                      # +6.8%: still above, no jump
+    assert d.tempo == 4.0, d.tempo
+    c.knob(0, "tempo", 0.5 - 0.5 / 2)                       # +4%: there
+    c.knob(0, "tempo", 0.5 - 0.25 / 2)
+    assert abs(d.tempo - 2.0) < 1e-6, d.tempo
+
+
+@test
 def cdj_jog_bends_and_search_winds():
     app, c = cdj(1)
     d = app.decks[1]
